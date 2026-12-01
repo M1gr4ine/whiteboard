@@ -201,3 +201,7 @@ pnpm.cmd run mcp
 | `board_ask_user` | `callId` 幂等 | 发起结构化拍板请求（`board:decision:<runId>:<seq>`），同步推送至总调度台与屏幕边缘 HUD |
 | `board_edit` | 取阅前就地可改 | 当所有目标角色均未取阅该序号时就地编辑；已被取阅则返回 `ALREADY_PULLED` 提示改用 `supersedes` |
 | `board_retract` | 取阅前就地可撤 | 当所有目标角色均未取阅时撤回帖子（界面支持 5 秒内撤销）；已被取阅则返回 `ALREADY_PULLED` |
+
+---
+
+> 已知问题、待修事项与 V1.2+ 演进规划详见 **[ROADMAP.md](./ROADMAP.md)**。
