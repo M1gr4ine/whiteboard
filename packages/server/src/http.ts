@@ -1,0 +1,1081 @@
+import fs from 'node:fs';
+import http, {
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { BoardEngine, BoardEngineError } from '@whiteboard/engine';
+import {
+  formatDecisionId,
+  type AnswerCardRequest,
+  type BoardApiError,
+  type BoardAskUserRequest,
+  type BoardDeltaEvent,
+  type BoardEditRequest,
+  type BoardErrorCode,
+  type BoardListRunsRequest,
+  type BoardPostRequest,
+  type BoardReadRequest,
+  type BoardRetractRequest,
+  type BoardStartRunRequest,
+  type BootstrapResponse,
+  type CallerContext,
+  type DecisionSurface,
+  type DemoAction,
+  type HealthResponse,
+  type RunStatus,
+  type UpdateRoleProfileRequest,
+} from '@whiteboard/protocol';
+import { parseClientKind, resolveDefaultWebDistDir } from './config.js';
+
+export const SERVER_VERSION = '0.1.0';
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const VALID_DEMO_ACTIONS = new Set<DemoAction>([
+  'pull',
+  'join',
+  'decision',
+  'flight',
+  'timeliness',
+  'reset',
+]);
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.map': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+export interface HttpServerOptions {
+  host?: string;
+  port?: number;
+  dbPath?: string;
+  webDistDir?: string;
+  sseKeepaliveMs?: number;
+  walPollIntervalMs?: number;
+  ssePageSize?: number;
+  onError?: (err: unknown) => void;
+}
+
+export interface WhiteboardHttpServer {
+  readonly server: Server;
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly startedAtMs: number;
+  listen(): Promise<{ host: string; port: number; url: string }>;
+  close(): Promise<void>;
+}
+
+class HttpRouteError extends Error {
+  readonly statusCode: number;
+  readonly code: BoardErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    statusCode: number,
+    code: BoardErrorCode,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'HttpRouteError';
+    this.statusCode = statusCode;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+  const origin = req.headers.origin;
+  if (
+    origin &&
+    /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin)
+  ) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  res.setHeader(
+    'Access-Control-Allow-Methods',
+    'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+  );
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Accept, Last-Event-ID, X-Call-Id, X-Whiteboard-Caller, X-Whiteboard-Role, X-Whiteboard-Client',
+  );
+}
+
+function sendJson(
+  req: IncomingMessage,
+  res: ServerResponse,
+  statusCode: number,
+  payload: unknown,
+): void {
+  applyCorsHeaders(req, res);
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        reject(
+          new HttpRouteError(
+            413,
+            'INVALID_ARGUMENT',
+            `Request body exceeds ${MAX_BODY_BYTES} bytes`,
+          ),
+        );
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (chunks.length === 0) {
+        resolve({});
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(
+            new HttpRouteError(
+              400,
+              'INVALID_ARGUMENT',
+              'JSON request body must be an object',
+            ),
+          );
+          return;
+        }
+        resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(
+          new HttpRouteError(
+            400,
+            'INVALID_ARGUMENT',
+            'Invalid JSON request body',
+          ),
+        );
+      }
+    });
+
+    req.on('error', (err) => reject(err));
+  });
+}
+
+function parsePositiveInt(raw: string, fieldName: string): number {
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < 1 || String(parsed) !== raw) {
+    throw new HttpRouteError(
+      400,
+      'INVALID_ARGUMENT',
+      `Invalid positive integer parameter: ${fieldName}`,
+    );
+  }
+  return parsed;
+}
+
+function resolveHttpCaller(
+  req: IncomingMessage,
+  body: Record<string, unknown>,
+  queryRoleId?: string | null,
+  allowSimulationRole = false,
+  engine?: BoardEngine,
+  runId?: string,
+): CallerContext {
+  const headerCaller =
+    typeof req.headers['x-whiteboard-caller'] === 'string'
+      ? req.headers['x-whiteboard-caller'].trim()
+      : undefined;
+  if (headerCaller && headerCaller !== 'user') {
+    throw new HttpRouteError(403, 'NOT_AUTHOR', 'HTTP callers cannot supply a participant identity');
+  }
+
+  const headerRole =
+    typeof req.headers['x-whiteboard-role'] === 'string'
+      ? req.headers['x-whiteboard-role'].trim()
+      : undefined;
+  const bodyRole =
+    typeof body.asRoleId === 'string' && body.asRoleId.trim()
+      ? body.asRoleId.trim()
+      : undefined;
+  const roleId = bodyRole || queryRoleId?.trim() || headerRole || 'user';
+  const client = parseClientKind(req.headers['x-whiteboard-client']);
+
+  if (roleId !== 'user') {
+    if (!allowSimulationRole || !runId || !engine?.store.isDemoRun(runId)) {
+      throw new HttpRouteError(403, 'NOT_AUTHOR', 'Role simulation is available only for demo runs');
+    }
+    return {
+      participantKey: `sim:${roleId}`,
+      roleId,
+      ...(client ? { client } : {}),
+    };
+  }
+
+  return {
+    participantKey: 'user',
+    roleId: 'user',
+    ...(client ? { client } : {}),
+  };
+}
+
+function resolveCallId(
+  req: IncomingMessage,
+  body: Record<string, unknown>,
+): string | undefined {
+  const raw =
+    body.callId ??
+    (typeof req.headers['x-call-id'] === 'string'
+      ? req.headers['x-call-id']
+      : undefined);
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return raw.trim();
+  }
+  return undefined;
+}
+
+const ENGINE_ERROR_STATUS: Record<BoardErrorCode, number> = {
+  RUN_NOT_FOUND: 404,
+  POST_NOT_FOUND: 404,
+  INVALID_ARGUMENT: 400,
+  AMBIGUOUS_RUN: 400,
+  CALL_ID_REQUIRED: 400,
+  NOT_AUTHOR: 403,
+  ALREADY_PULLED: 409,
+  DECISION_ALREADY_RESOLVED: 409,
+  IDEMPOTENCY_CONFLICT: 409,
+  STALE_STAGE: 409,
+  UNDO_WINDOW_EXPIRED: 409,
+  ROLE_DISABLED_IN_WORKFLOW: 409,
+  UNREAD_BOARD_UPDATES: 409,
+};
+
+function mapEngineError(err: unknown): {
+  statusCode: number;
+  payload: BoardApiError;
+} {
+  if (err instanceof HttpRouteError) {
+    return {
+      statusCode: err.statusCode,
+      payload: {
+        ok: false,
+        code: err.code,
+        message: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      },
+    };
+  }
+
+  if (err instanceof BoardEngineError) {
+    return {
+      statusCode: ENGINE_ERROR_STATUS[err.code] ?? 400,
+      payload: err.toApiError(),
+    };
+  }
+
+  const maybe = err as { code?: unknown; message?: unknown; details?: unknown };
+  const message =
+    typeof maybe?.message === 'string' ? maybe.message : String(err);
+  if (typeof maybe?.code === 'string' && maybe.code in ENGINE_ERROR_STATUS) {
+    const code = maybe.code as BoardErrorCode;
+    return {
+      statusCode: ENGINE_ERROR_STATUS[code],
+      payload: {
+        ok: false,
+        code,
+        message,
+        ...(maybe.details && typeof maybe.details === 'object'
+          ? { details: maybe.details as Record<string, unknown> }
+          : {}),
+      },
+    };
+  }
+
+  return {
+    statusCode: 500,
+    payload: {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: message || 'Internal server error',
+    },
+  };
+}
+
+function serveStaticAsset(
+  req: IncomingMessage,
+  res: ServerResponse,
+  webDistDir: string,
+  pathname: string,
+): boolean {
+  const indexPath = path.join(webDistDir, 'index.html');
+  if (!fs.existsSync(indexPath)) {
+    return false;
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    sendJson(req, res, 400, {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: 'Malformed URL path',
+    });
+    return true;
+  }
+
+  const normalizedRoot = path.resolve(webDistDir);
+  const relative = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+  const candidate = path.resolve(normalizedRoot, relative);
+
+  if (
+    candidate !== normalizedRoot &&
+    !candidate.startsWith(`${normalizedRoot}${path.sep}`)
+  ) {
+    sendJson(req, res, 403, {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: 'Forbidden path',
+    });
+    return true;
+  }
+
+  let targetFile: string | null = null;
+  if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+    targetFile = candidate;
+  } else {
+    // SPA fallback for client routes (avoid serving index.html for missing .js/.css/asset files)
+    const ext = path.extname(relative);
+    if (!ext || ext === '.html') {
+      targetFile = indexPath;
+    }
+  }
+
+  if (!targetFile) {
+    return false;
+  }
+
+  const ext = path.extname(targetFile).toLowerCase();
+  const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+  const isImmutableAsset =
+    targetFile !== indexPath &&
+    (relative.startsWith('assets/') || relative.startsWith(`assets${path.sep}`));
+
+  const fileBytes = fs.readFileSync(targetFile);
+  applyCorsHeaders(req, res);
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': fileBytes.length,
+    'Cache-Control': isImmutableAsset
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache',
+  });
+
+  if (req.method === 'HEAD') {
+    res.end();
+  } else {
+    res.end(fileBytes);
+  }
+  return true;
+}
+
+interface SseClientEntry {
+  res: ServerResponse;
+  clientRevision: number;
+  waitingForDrain: boolean;
+}
+
+export function createHttpServer(
+  engine: BoardEngine,
+  options: HttpServerOptions = {},
+): WhiteboardHttpServer {
+  const host = options.host ?? '127.0.0.1';
+  let boundPort = options.port ?? 4318;
+  const dbPath = options.dbPath ?? engine.dbPath ?? ':memory:';
+  const webDistDir = options.webDistDir ?? resolveDefaultWebDistDir();
+  const sseKeepaliveMs = options.sseKeepaliveMs ?? 15_000;
+  const walPollIntervalMs = options.walPollIntervalMs ?? 500;
+  const ssePageSize = Math.max(
+    1,
+    Math.min(500, Math.floor(options.ssePageSize ?? 200)),
+  );
+  const startedAtMs = Date.now();
+
+  const sseClients = new Set<SseClientEntry>();
+  let flushing = false;
+  let flushQueued = false;
+
+  /**
+   * Paginates `board_changes` strictly from one client's private `clientRevision`
+   * cursor up to the current WAL tip — never truncating at 500 rows and never
+   * mutating any other client's watermark.
+   */
+  const flushClient = (entry: SseClientEntry): void => {
+    if (entry.res.writableEnded || entry.res.destroyed) {
+      sseClients.delete(entry);
+      return;
+    }
+    if (entry.waitingForDrain) return;
+    const latest = engine.getLatestChangeRevision();
+    if (entry.clientRevision >= latest) {
+      return;
+    }
+
+    while (
+      sseClients.has(entry) &&
+      !entry.res.writableEnded &&
+      !entry.res.destroyed
+    ) {
+      const page = engine.getChangesSince(entry.clientRevision, ssePageSize);
+      if (page.length === 0) {
+        break;
+      }
+      let advanced = false;
+      for (const change of page) {
+        if (change.revision > latest) return;
+        if (change.revision <= entry.clientRevision) {
+          continue;
+        }
+        const delta: BoardDeltaEvent = {
+          ...change.delta,
+          revision: change.revision,
+        };
+        try {
+          const writable = entry.res.write(
+            `id: ${change.revision}\ndata: ${JSON.stringify(delta)}\n\n`,
+          );
+          entry.clientRevision = change.revision;
+          if (!writable) {
+            entry.waitingForDrain = true;
+            entry.res.once('drain', () => {
+              entry.waitingForDrain = false;
+              if (sseClients.has(entry)) flushAllClients();
+            });
+            return;
+          }
+          advanced = true;
+        } catch {
+          sseClients.delete(entry);
+          return;
+        }
+      }
+      if (!advanced || page.length < ssePageSize) {
+        break;
+      }
+    }
+  };
+
+  /**
+   * Unified catch-up flush for all connected SSE clients. Triggered by BOTH
+   * in-process `engine.subscribe` notifications and periodic WAL polling so
+   * interleaved external MCP (R) + local HTTP (R+1) commits always stream in
+   * exact ascending `revision` order with zero gaps or duplicates.
+   */
+  const flushAllClients = (): void => {
+    if (sseClients.size === 0) {
+      return;
+    }
+    if (flushing) {
+      flushQueued = true;
+      return;
+    }
+    flushing = true;
+    try {
+      do {
+        flushQueued = false;
+        const latest = engine.getLatestChangeRevision();
+        for (const entry of Array.from(sseClients)) {
+          if (entry.clientRevision < latest) {
+            flushClient(entry);
+          }
+        }
+      } while (flushQueued && sseClients.size > 0);
+    } catch (err) {
+      options.onError?.(err);
+    } finally {
+      flushing = false;
+    }
+  };
+
+  const unsubscribeEngine = engine.subscribe(flushAllClients);
+
+  const keepaliveTimer = setInterval(() => {
+    if (sseClients.size === 0) {
+      return;
+    }
+    for (const entry of Array.from(sseClients)) {
+      if (entry.waitingForDrain) continue;
+      try {
+        entry.res.write(': keepalive\n\n');
+      } catch {
+        sseClients.delete(entry);
+      }
+    }
+  }, sseKeepaliveMs);
+  keepaliveTimer.unref();
+
+  const walPollTimer = setInterval(flushAllClients, walPollIntervalMs);
+  walPollTimer.unref();
+
+  const handleRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> => {
+    const method = (req.method ?? 'GET').toUpperCase();
+
+    if (method === 'OPTIONS') {
+      applyCorsHeaders(req, res);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(
+      req.url ?? '/',
+      `http://${req.headers.host ?? `${host}:${boundPort}`}`,
+    );
+    const pathname = url.pathname;
+
+    // -----------------------------------------------------------------------
+    // SSE Stream: GET /events (supports ?since=<rev> and Last-Event-ID)
+    // -----------------------------------------------------------------------
+    if (method === 'GET' && pathname === '/events') {
+      applyCorsHeaders(req, res);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      res.write(': connected\n\n');
+
+      const rawSince =
+        (typeof req.headers['last-event-id'] === 'string'
+          ? req.headers['last-event-id']
+          : null) ??
+        url.searchParams.get('since') ??
+        url.searchParams.get('lastEventId');
+
+      const latest = engine.getLatestChangeRevision();
+      const parsedSince = rawSince !== null && /^\d+$/.test(rawSince)
+        ? Number(rawSince) : NaN;
+      const hasExplicitSince = Number.isSafeInteger(parsedSince) && parsedSince <= latest;
+      const entry: SseClientEntry = {
+        res,
+        clientRevision: hasExplicitSince ? parsedSince : latest,
+        waitingForDrain: false,
+      };
+      sseClients.add(entry);
+
+      if (hasExplicitSince) {
+        flushClient(entry);
+      } else if (rawSince !== null) {
+        const reset: BoardDeltaEvent = {
+          type: 'SnapshotReset', reason: 'reconnect', revision: latest,
+          globalRevision: engine.getGlobalRevision(), timestampMs: engine.getNowMs(),
+        };
+        res.write(`id: ${latest}\ndata: ${JSON.stringify(reset)}\n\n`);
+      }
+
+      const cleanup = () => {
+        sseClients.delete(entry);
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // REST API: /api/*
+    // -----------------------------------------------------------------------
+    if (pathname.startsWith('/api/') || pathname === '/api') {
+      try {
+        // GET /api/health
+        if (method === 'GET' && pathname === '/api/health') {
+          const payload: HealthResponse = {
+            ok: true,
+            dbPath,
+            uptimeMs: Date.now() - startedAtMs,
+            globalRevision: engine.getGlobalRevision(),
+          };
+          sendJson(req, res, 200, payload);
+          return;
+        }
+
+        // GET /api/bootstrap (atomic snapshot + revision watermark in 1 SQLite read tx)
+        if (method === 'GET' && pathname === '/api/bootstrap') {
+          const requestedRunId = url.searchParams.get('runId') ?? undefined;
+          const snap = engine.getSnapshotWithRevision(requestedRunId);
+          const payload: BootstrapResponse = {
+            revision: snap.revision,
+            workflows: snap.workflows,
+            roles: snap.roles,
+            providers: snap.providers,
+            offeredProjects: snap.offeredProjects,
+            dispatcher: snap.dispatcher,
+            runs: snap.runs,
+            activeRunDetail: snap.activeRunDetail,
+            projection: snap.projection,
+            standaloneSessions: snap.standaloneSessions,
+            serverInfo: {
+              dbPath,
+              uptimeMs: Date.now() - startedAtMs,
+              globalRevision: snap.globalRevision,
+              platform: process.platform,
+              version: SERVER_VERSION,
+            },
+          };
+          sendJson(req, res, 200, payload);
+          return;
+        }
+
+        // GET /api/dispatcher
+        if (method === 'GET' && pathname === '/api/dispatcher') {
+          sendJson(req, res, 200, engine.getDispatcherSummary());
+          return;
+        }
+
+        // GET /api/projection
+        if (method === 'GET' && pathname === '/api/projection') {
+          sendJson(req, res, 200, engine.getProjection());
+          return;
+        }
+
+        // GET /api/workflows
+        if (method === 'GET' && pathname === '/api/workflows') {
+          const includeDisabledParam = url.searchParams.get(
+            'includeDisabledRoles',
+          );
+          const includeDisabledRoles = includeDisabledParam !== 'false';
+          const wf = engine.listWorkflows({ includeDisabledRoles });
+          sendJson(req, res, 200, {
+            ...wf,
+            workflows: wf.presets,
+          });
+          return;
+        }
+
+        // GET /api/models
+        if (method === 'GET' && pathname === '/api/models') {
+          const client = parseClientKind(url.searchParams.get('client'));
+          const refresh = url.searchParams.get('refresh') === 'true';
+          sendJson(req, res, 200, engine.listModels({ client, refresh }));
+          return;
+        }
+
+        // PATCH /api/roles/:roleId
+        const roleMatch = pathname.match(/^\/api\/roles\/([^/]+)$/);
+        if (method === 'PATCH' && roleMatch) {
+          const roleId = decodeURIComponent(roleMatch[1]);
+          const body = await readJsonBody(req);
+          const payload: UpdateRoleProfileRequest = {
+            ...(body as Omit<UpdateRoleProfileRequest, 'roleId'>),
+            roleId,
+            callId: resolveCallId(req, body),
+          };
+          const updated = engine.updateRoleProfile(payload);
+          sendJson(req, res, 200, updated);
+          return;
+        }
+
+        // POST /api/demo/:action
+        const demoMatch = pathname.match(/^\/api\/demo\/([^/]+)$/);
+        if (method === 'POST' && demoMatch) {
+          const action = decodeURIComponent(demoMatch[1]) as DemoAction;
+          if (!VALID_DEMO_ACTIONS.has(action)) {
+            throw new HttpRouteError(
+              400,
+              'INVALID_ARGUMENT',
+              `Unknown demo action: ${action}. Expected one of: pull, join, decision, flight, timeliness, reset`,
+            );
+          }
+          const body = await readJsonBody(req);
+          const runId =
+            typeof body.runId === 'string' && body.runId.trim().length > 0
+              ? body.runId.trim()
+              : undefined;
+          const result = engine.runDemoAction(action, runId);
+          sendJson(req, res, 200, result);
+          return;
+        }
+
+        // GET /api/runs
+        if (method === 'GET' && pathname === '/api/runs') {
+          const project = url.searchParams.get('project') ?? undefined;
+          const status = (url.searchParams.get('status') ?? undefined) as
+            | RunStatus
+            | 'active'
+            | undefined;
+          const onlyMine =
+            url.searchParams.get('onlyMine') === 'true' ||
+            url.searchParams.get('onlyMine') === '1';
+          const rawLimit = url.searchParams.get('limit');
+          const limit = rawLimit
+            ? parsePositiveInt(rawLimit, 'limit')
+            : undefined;
+
+          const reqPayload: BoardListRunsRequest = {
+            project,
+            status,
+            onlyMine,
+            limit,
+          };
+          const caller = resolveHttpCaller(req, {});
+          sendJson(req, res, 200, engine.listRuns(reqPayload, caller));
+          return;
+        }
+
+        // POST /api/runs
+        if (method === 'POST' && pathname === '/api/runs') {
+          const body = await readJsonBody(req);
+          const caller = resolveHttpCaller(req, body);
+          const startReq: BoardStartRunRequest = {
+            ...(body as unknown as BoardStartRunRequest),
+            originSurface:
+              (body.originSurface as BoardStartRunRequest['originSurface']) ??
+              'hub_sheet',
+            callId: resolveCallId(req, body),
+          };
+          const started = engine.startRun(startReq, caller);
+          sendJson(req, res, started.idempotentReplay ? 200 : 201, started);
+          return;
+        }
+
+        // GET /api/runs/:runId
+        const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+        if (method === 'GET' && runDetailMatch) {
+          const runId = decodeURIComponent(runDetailMatch[1]);
+          const detail = engine.getRunDetail(runId);
+          if (!detail) {
+            throw new HttpRouteError(
+              404,
+              'RUN_NOT_FOUND',
+              `Run not found: ${runId}`,
+            );
+          }
+          sendJson(req, res, 200, detail);
+          return;
+        }
+
+        // POST /api/runs/:runId/posts
+        const postCreateMatch = pathname.match(/^\/api\/runs\/([^/]+)\/posts$/);
+        if (method === 'POST' && postCreateMatch) {
+          const runId = decodeURIComponent(postCreateMatch[1]);
+          const body = await readJsonBody(req);
+          const caller = resolveHttpCaller(req, body, null, true, engine, runId);
+          const postReq: BoardPostRequest = {
+            ...(body as unknown as Omit<BoardPostRequest, 'runId'>),
+            runId,
+            expectedStageEpoch:
+              typeof body.expectedStageEpoch === 'number' &&
+              Number.isInteger(body.expectedStageEpoch)
+                ? body.expectedStageEpoch
+                : undefined,
+            pullAckToken:
+              typeof body.pullAckToken === 'string' &&
+              body.pullAckToken.trim().length > 0
+                ? body.pullAckToken.trim()
+                : undefined,
+            attachments: Array.isArray(body.attachments)
+              ? (body.attachments as BoardPostRequest['attachments'])
+              : undefined,
+            asRoleId:
+              typeof body.asRoleId === 'string' ? body.asRoleId : undefined,
+            callId: resolveCallId(req, body),
+          };
+          const result = engine.post(postReq, caller);
+          sendJson(req, res, result.posted ? 201 : 200, result);
+          return;
+        }
+
+        // POST /api/runs/:runId/posts/:seq/undo
+        const undoMatch = pathname.match(
+          /^\/api\/runs\/([^/]+)\/posts\/([^/]+)\/undo$/,
+        );
+        if (method === 'POST' && undoMatch) {
+          const runId = decodeURIComponent(undoMatch[1]);
+          const seq = parsePositiveInt(decodeURIComponent(undoMatch[2]), 'seq');
+          const body = await readJsonBody(req);
+          const result = engine.undoRetract({
+            runId,
+            seq,
+            callId: resolveCallId(req, body),
+          });
+          sendJson(req, res, 200, result);
+          return;
+        }
+
+        // PATCH /api/runs/:runId/posts/:seq & DELETE /api/runs/:runId/posts/:seq
+        const postItemMatch = pathname.match(
+          /^\/api\/runs\/([^/]+)\/posts\/([^/]+)$/,
+        );
+        if (postItemMatch && method === 'PATCH') {
+          const runId = decodeURIComponent(postItemMatch[1]);
+          const seq = parsePositiveInt(
+            decodeURIComponent(postItemMatch[2]),
+            'seq',
+          );
+          const body = await readJsonBody(req);
+          const caller = resolveHttpCaller(req, body, null, true, engine, runId);
+          const editReq: BoardEditRequest = {
+            runId,
+            seq,
+            text: body.text as string,
+            asRoleId:
+              typeof body.asRoleId === 'string' ? body.asRoleId : undefined,
+            callId: resolveCallId(req, body),
+          };
+          sendJson(req, res, 200, engine.edit(editReq, caller));
+          return;
+        }
+
+        if (postItemMatch && method === 'DELETE') {
+          const runId = decodeURIComponent(postItemMatch[1]);
+          const seq = parsePositiveInt(
+            decodeURIComponent(postItemMatch[2]),
+            'seq',
+          );
+          const body = await readJsonBody(req);
+          const queryRole = url.searchParams.get('asRoleId');
+          const caller = resolveHttpCaller(req, body, queryRole, true, engine, runId);
+          const retractReq: BoardRetractRequest = {
+            runId,
+            seq,
+            asRoleId:
+              typeof body.asRoleId === 'string'
+                ? body.asRoleId
+                : queryRole ?? undefined,
+            callId: resolveCallId(req, body),
+          };
+          sendJson(req, res, 200, engine.retract(retractReq, caller));
+          return;
+        }
+
+        // POST /api/runs/:runId/read
+        const readMatch = pathname.match(/^\/api\/runs\/([^/]+)\/read$/);
+        if (method === 'POST' && readMatch) {
+          const runId = decodeURIComponent(readMatch[1]);
+          const body = await readJsonBody(req);
+          const caller = resolveHttpCaller(req, body, null, true, engine, runId);
+          const readReq: BoardReadRequest = {
+            runId,
+            since: typeof body.since === 'number' ? body.since : undefined,
+            seqs: Array.isArray(body.seqs)
+              ? body.seqs.filter((n): n is number => typeof n === 'number')
+              : undefined,
+            limit: typeof body.limit === 'number' ? body.limit : undefined,
+            asRoleId:
+              typeof body.asRoleId === 'string' ? body.asRoleId : undefined,
+          };
+          sendJson(req, res, 200, engine.read(readReq, caller));
+          return;
+        }
+
+        // POST /api/runs/:runId/decisions
+        const askMatch = pathname.match(/^\/api\/runs\/([^/]+)\/decisions$/);
+        if (method === 'POST' && askMatch) {
+          const runId = decodeURIComponent(askMatch[1]);
+          const body = await readJsonBody(req);
+          const caller = resolveHttpCaller(req, body, null, true, engine, runId);
+          const askReq: BoardAskUserRequest = {
+            ...(body as unknown as Omit<BoardAskUserRequest, 'runId'>),
+            runId,
+            whyAsking:
+              typeof body.whyAsking === 'string' ? body.whyAsking : '',
+            asRoleId:
+              typeof body.asRoleId === 'string' ? body.asRoleId : undefined,
+            callId: resolveCallId(req, body),
+          };
+          sendJson(req, res, 201, engine.askUser(askReq, caller));
+          return;
+        }
+
+        // POST /api/runs/:runId/decisions/:seq/answer
+        const answerMatch = pathname.match(
+          /^\/api\/runs\/([^/]+)\/decisions\/([^/]+)\/answer$/,
+        );
+        if (method === 'POST' && answerMatch) {
+          const runId = decodeURIComponent(answerMatch[1]);
+          const seq = parsePositiveInt(
+            decodeURIComponent(answerMatch[2]),
+            'seq',
+          );
+          const body = await readJsonBody(req);
+          const selectedOptionIds = Array.isArray(body.selectedOptionIds)
+            ? body.selectedOptionIds.filter(
+                (v): v is string => typeof v === 'string',
+              )
+            : [];
+          const answerReq: AnswerCardRequest = {
+            decisionId: formatDecisionId(runId, seq),
+            runId,
+            seq,
+            selectedOptionIds,
+            freeformText:
+              typeof body.freeformText === 'string'
+                ? body.freeformText
+                : undefined,
+            surface:
+              typeof body.surface === 'string'
+                ? (body.surface as DecisionSurface)
+                : 'hub',
+            callId: resolveCallId(req, body),
+          };
+          sendJson(req, res, 200, engine.answerCard(answerReq));
+          return;
+        }
+
+        sendJson(req, res, 404, {
+          ok: false,
+          code: 'INVALID_ARGUMENT',
+          message: `Unknown API route: ${method} ${pathname}`,
+        });
+        return;
+      } catch (err) {
+        options.onError?.(err);
+        const mapped = mapEngineError(err);
+        sendJson(req, res, mapped.statusCode, mapped.payload);
+        return;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Static Web UI Assets + SPA Fallback
+    // -----------------------------------------------------------------------
+    if (method === 'GET' || method === 'HEAD') {
+      if (serveStaticAsset(req, res, webDistDir, pathname)) {
+        return;
+      }
+
+      if (pathname === '/') {
+        const html = [
+          '<!doctype html>',
+          '<html lang="zh-CN"><head><meta charset="utf-8"><title>白板 Whiteboard Server</title></head>',
+          '<body style="font-family:system-ui,sans-serif;background:#0B0E14;color:#E2E8F0;padding:32px;line-height:1.6">',
+          '<h1>白板 (Whiteboard) Server Running</h1>',
+          `<p>API &amp; SSE active on <code>http://${host}:${boundPort}</code> (SQLite WAL: <code>${dbPath}</code>).</p>`,
+          '<p>Web UI dist not built yet. Run <code>pnpm.cmd build</code> to serve the production UI here, or open the Vite dev server at <code>http://localhost:5173</code>.</p>',
+          '<p><a style="color:#3B82F6" href="/api/health">/api/health</a> · <a style="color:#3B82F6" href="/api/bootstrap">/api/bootstrap</a></p>',
+          '</body></html>',
+        ].join('');
+        applyCorsHeaders(req, res);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html),
+        });
+        if (method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(html);
+        }
+        return;
+      }
+    }
+
+    sendJson(req, res, 404, {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: `Not found: ${method} ${pathname}`,
+    });
+  };
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res);
+  });
+
+  return {
+    server,
+    get host() {
+      return host;
+    },
+    get port() {
+      return boundPort;
+    },
+    get url() {
+      return `http://${host}:${boundPort}`;
+    },
+    startedAtMs,
+    listen: () =>
+      new Promise((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          const addr = server.address() as AddressInfo | null;
+          if (addr && typeof addr.port === 'number') {
+            boundPort = addr.port;
+          }
+          resolve({
+            host,
+            port: boundPort,
+            url: `http://${host}:${boundPort}`,
+          });
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(boundPort, host);
+      }),
+    close: () =>
+      new Promise((resolve) => {
+        clearInterval(keepaliveTimer);
+        clearInterval(walPollTimer);
+        unsubscribeEngine();
+        for (const entry of sseClients) {
+          try {
+            entry.res.end();
+          } catch {
+            // ignore
+          }
+        }
+        sseClients.clear();
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
+}

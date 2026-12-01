@@ -1,0 +1,22 @@
+{
+  "name": "whiteboard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "白板 (Whiteboard) — Cross-client multi-agent Kanban Board, Group Chat & Super-Workflow Hub",
+  "type": "module",
+  "packageManager": "pnpm@12.3.4",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @whiteboard/server --filter @whiteboard/web dev",
+    "build": "pnpm -r build",
+    "test": "pnpm -r --if-present test",
+    "typecheck": "pnpm -r typecheck",
+    "mcp": "pnpm --filter @whiteboard/server mcp",
+    "start": "pnpm --filter @whiteboard/server start"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  }
+}

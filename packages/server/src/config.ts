@@ -1,0 +1,161 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { CallerContext, ClientKind } from '@whiteboard/protocol';
+
+const VALID_CLIENTS = new Set<ClientKind>([
+  'claude',
+  'codex',
+  'antigravity',
+  'deepseek',
+  'pi',
+  'opencode',
+]);
+
+export interface ServerConfig {
+  host: string;
+  port: number;
+  dbPath: string;
+  webDistDir: string;
+  autoSeed: boolean;
+  sseKeepaliveMs: number;
+  walPollIntervalMs: number;
+}
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+export function findWorkspaceRoot(startDir: string = MODULE_DIR): string {
+  const candidates = [path.resolve(startDir), path.resolve(process.cwd())];
+  for (const base of candidates) {
+    let dir = base;
+    for (let i = 0; i < 8; i += 1) {
+      if (fs.existsSync(path.join(dir, 'pnpm-workspace.yaml'))) {
+        return dir;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) {
+        break;
+      }
+      dir = parent;
+    }
+  }
+  return path.resolve(MODULE_DIR, '..', '..', '..');
+}
+
+export function resolveWorkspaceRoot(): string {
+  const envRoot = process.env.WHITEBOARD_WORKSPACE_ROOT?.trim();
+  return envRoot ? path.resolve(envRoot) : findWorkspaceRoot(MODULE_DIR);
+}
+
+export function resolveDbPath(overridePath?: string): string {
+  const workspaceRoot = resolveWorkspaceRoot();
+  const configured = overridePath ?? process.env.WHITEBOARD_DB_PATH;
+  if (configured && configured.trim().length > 0) {
+    const trimmed = configured.trim();
+    if (trimmed === ':memory:') {
+      return trimmed;
+    }
+    return path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(workspaceRoot, trimmed);
+  }
+  return path.resolve(workspaceRoot, '.whiteboard', 'whiteboard.sqlite');
+}
+
+export function isExecutedDirectly(metaUrl: string): boolean {
+  const entry = process.argv[1];
+  if (!entry) {
+    return false;
+  }
+  let selfPath: string;
+  let argPath: string;
+  try {
+    selfPath = fs.realpathSync(fileURLToPath(metaUrl));
+    argPath = fs.realpathSync(path.resolve(entry));
+  } catch {
+    selfPath = path.resolve(fileURLToPath(metaUrl));
+    argPath = path.resolve(entry);
+  }
+  return process.platform === 'win32'
+    ? selfPath.toLowerCase() === argPath.toLowerCase()
+    : selfPath === argPath;
+}
+
+export function resolveDefaultWebDistDir(): string {
+  const workspaceRoot = resolveWorkspaceRoot();
+  const envDir = process.env.WHITEBOARD_WEB_DIST;
+  if (envDir && envDir.trim().length > 0) {
+    const trimmed = envDir.trim();
+    return path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(workspaceRoot, trimmed);
+  }
+
+  const siblingDist = path.resolve(MODULE_DIR, '../../web/dist');
+  if (fs.existsSync(path.join(siblingDist, 'index.html'))) {
+    return siblingDist;
+  }
+
+  return path.join(workspaceRoot, 'packages', 'web', 'dist');
+}
+
+export function parseClientKind(raw: unknown): ClientKind | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase() as ClientKind;
+  return VALID_CLIENTS.has(normalized) ? normalized : undefined;
+}
+
+export function resolveMcpCallerFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): CallerContext {
+  const client = parseClientKind(env.WHITEBOARD_CALLER_CLIENT);
+  const roleId = env.WHITEBOARD_CALLER_ROLE?.trim() || undefined;
+  const rawParticipantKey = env.WHITEBOARD_PARTICIPANT_KEY?.trim();
+
+  if (rawParticipantKey) {
+    const inferredClient =
+      client ?? parseClientKind(rawParticipantKey.split(':')[0]);
+    return {
+      participantKey: rawParticipantKey,
+      ...(roleId ? { roleId } : {}),
+      ...(inferredClient ? { client: inferredClient } : {}),
+    };
+  }
+
+  const fallbackClient: ClientKind = client ?? 'antigravity';
+  const suffix = roleId ? `role-${roleId}` : `pid-${process.pid}`;
+  return {
+    participantKey: `${fallbackClient}:${suffix}`,
+    ...(roleId ? { roleId } : {}),
+    client: fallbackClient,
+  };
+}
+
+export function resolveServerConfig(
+  overrides: Partial<ServerConfig> = {},
+): ServerConfig {
+  const rawPort = process.env.WHITEBOARD_PORT ?? process.env.PORT ?? '4318';
+  const parsedPort = Number.parseInt(rawPort, 10);
+  const port =
+    overrides.port !== undefined
+      ? overrides.port
+      : Number.isFinite(parsedPort) && parsedPort >= 0
+        ? parsedPort
+        : 4318;
+
+  return {
+    host: overrides.host ?? process.env.WHITEBOARD_HOST ?? '127.0.0.1',
+    port,
+    dbPath: resolveDbPath(overrides.dbPath),
+    webDistDir: overrides.webDistDir !== undefined
+      ? path.resolve(resolveWorkspaceRoot(), overrides.webDistDir)
+      : resolveDefaultWebDistDir(),
+    autoSeed:
+      overrides.autoSeed ??
+      process.env.WHITEBOARD_AUTO_SEED?.toLowerCase() !== 'false',
+    sseKeepaliveMs: overrides.sseKeepaliveMs ?? 15_000,
+    walPollIntervalMs: overrides.walPollIntervalMs ?? 500,
+  };
+}

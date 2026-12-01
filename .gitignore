@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# SQLite databases & WAL sidecars
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.whiteboard/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS junk
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Local agent harness scratch/state
+.agents/

@@ -1,0 +1,1331 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import {
+  DEFAULT_OFFERED_PROJECTS,
+  type BoardAttachment,
+  type BoardChangeRecord,
+  type BoardDecisionSpec,
+  type BoardDeltaEvent,
+  type BoardPost,
+  type BoardRun,
+  type BoardRunMember,
+  type ClientKind,
+  type CodexLaunchMode,
+  type Materialization,
+  type OfferedProject,
+  type OriginSurface,
+  type PostKind,
+  type PostStatus,
+  type RoleProfile,
+  type RunStatus,
+  type SessionRunState,
+  type StatusTag,
+  type WorkflowPreset,
+  type WorkflowStage,
+  type WorkspaceMode,
+} from '@whiteboard/protocol';
+import { initDatabase } from './schema.js';
+
+export interface StoredBoardPost extends BoardPost {
+  priorStatus: PostStatus | null;
+  retractedAtMs: number | null;
+}
+
+export interface StoredBoardMember extends BoardRunMember {
+  pendingPullAckToken: string | null;
+  pendingPullAckSeqs: number[];
+}
+
+export interface OutboxRecord {
+  eventId: string;
+  runId: string;
+  roleId: string;
+  targetSeq: number;
+  kind: 'doorbell' | 'spawn' | 'decision_resume';
+  payloadText: string;
+  status: 'pending' | 'leased' | 'delivered' | 'failed';
+  leaseUntilMs: number | null;
+  leaseToken: string | null;
+  countTowardAutonomousBudget: boolean;
+  createdAtMs: number;
+  deliveredAtMs: number | null;
+}
+
+export type IdempotencyLookupResult<T> =
+  | { status: 'miss' }
+  | { status: 'hit'; response: T }
+  | { status: 'conflict'; message: string };
+
+interface RunRow {
+  run_id: string;
+  project_id: string;
+  workspace_cwd: string;
+  title: string;
+  preset_id: string;
+  current_stage_id: string | null;
+  stage_epoch: number;
+  stage_started_seq: number;
+  status: string;
+  origin_surface: string;
+  parent_run_id: string | null;
+  next_seq: number;
+  autonomous_wakes_since_user: number;
+  max_autonomous_turns: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+interface PostRow {
+  run_id: string;
+  seq: number;
+  global_revision: number;
+  stage_epoch: number;
+  root_seq: number;
+  reply_to_seq: number | null;
+  supersedes_seq: number | null;
+  superseded_by_seq: number | null;
+  author_role: string;
+  author_key: string;
+  body: string;
+  mentions_json: string;
+  kind: string;
+  status_tag: string | null;
+  decision_json: string | null;
+  attachments_json: string | null;
+  status: string;
+  prior_status: string | null;
+  retracted_at_ms: number | null;
+  expires_at_ms: number | null;
+  expire_after_stage_id: string | null;
+  expire_after_stage_epoch: number | null;
+  call_id: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+interface MemberRow {
+  run_id: string;
+  role_id: string;
+  participant_key: string | null;
+  effective_client: string;
+  effective_model: string | null;
+  workspace_cwd: string;
+  materialization: string;
+  last_pulled_seq: number;
+  point_pulled_seqs_json: string;
+  pending_pull_ack_token: string | null;
+  pending_pull_ack_seqs_json: string;
+  doorbell_seq: number;
+  spawn_request_id: string | null;
+  tokens_total: number;
+  cost_micros_usd: number;
+  status_reason: string | null;
+  session_state: string | null;
+  current_activity: string | null;
+  context_usage_pct: number | null;
+  updated_at_ms: number;
+}
+
+interface RoleRow {
+  role_id: string;
+  title: string;
+  responsibilities: string;
+  client: string;
+  model: string | null;
+  codex_launch_mode: string;
+  workspace_mode: string;
+  enabled: number;
+  sort_order: number;
+  accent_color: string | null;
+}
+
+interface PresetRow {
+  preset_id: string;
+  name: string;
+  description: string | null;
+  builtin: number;
+  max_autonomous_turns: number;
+  stages_json: string;
+}
+
+interface IdempotencyRow {
+  call_id: string;
+  principal: string;
+  tool_name: string;
+  run_id: string | null;
+  params_hash: string;
+  response_json: string;
+  created_at_ms: number;
+}
+
+interface OutboxRow {
+  event_id: string;
+  run_id: string;
+  role_id: string;
+  target_seq: number;
+  kind: string;
+  payload_text: string;
+  status: string;
+  lease_until_ms: number | null;
+  lease_token: string | null;
+  count_toward_autonomous_budget: number;
+  created_at_ms: number;
+  delivered_at_ms: number | null;
+}
+
+interface ChangeRow {
+  revision: number;
+  run_id: string | null;
+  delta_json: string;
+  created_at_ms: number;
+}
+
+function safeJsonParse<T>(raw: string | null, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
+    .join(',')}}`;
+}
+
+export function hashCallParams(params: unknown): string {
+  return crypto
+    .createHash('sha256')
+    .update(canonicalJson(params))
+    .digest('hex');
+}
+
+function mapRunRow(row: RunRow): BoardRun {
+  return {
+    runId: row.run_id,
+    projectId: row.project_id,
+    workspaceCwd: row.workspace_cwd,
+    title: row.title,
+    presetId: row.preset_id,
+    currentStageId: row.current_stage_id,
+    stageEpoch: row.stage_epoch,
+    stageStartedSeq: row.stage_started_seq,
+    status: row.status as RunStatus,
+    originSurface: row.origin_surface as OriginSurface,
+    parentRunId: row.parent_run_id,
+    nextSeq: row.next_seq,
+    autonomousWakesSinceUser: row.autonomous_wakes_since_user,
+    maxAutonomousTurns: row.max_autonomous_turns,
+    createdAtMs: row.created_at_ms,
+    updatedAtMs: row.updated_at_ms,
+  };
+}
+
+function mapPostRow(row: PostRow): StoredBoardPost {
+  return {
+    runId: row.run_id,
+    seq: row.seq,
+    globalRevision: row.global_revision,
+    stageEpoch: row.stage_epoch,
+    rootSeq: row.root_seq,
+    replyToSeq: row.reply_to_seq,
+    supersedesSeq: row.supersedes_seq,
+    supersededBySeq: row.superseded_by_seq,
+    authorRole: row.author_role,
+    authorKey: row.author_key,
+    body: row.body,
+    mentions: safeJsonParse<string[]>(row.mentions_json, []),
+    kind: row.kind as PostKind,
+    statusTag: (row.status_tag as StatusTag | null) ?? null,
+    decision: safeJsonParse<BoardDecisionSpec | null>(row.decision_json, null),
+    attachments: safeJsonParse<BoardAttachment[]>(row.attachments_json, []),
+    status: row.status as PostStatus,
+    priorStatus: (row.prior_status as PostStatus | null) ?? null,
+    retractedAtMs: row.retracted_at_ms,
+    expiresAtMs: row.expires_at_ms,
+    expireAfterStageId: row.expire_after_stage_id,
+    expireAfterStageEpoch: row.expire_after_stage_epoch,
+    callId: row.call_id,
+    createdAtMs: row.created_at_ms,
+    updatedAtMs: row.updated_at_ms,
+  };
+}
+
+export function stripStoredPostMeta(post: StoredBoardPost): BoardPost {
+  const { priorStatus: _p, retractedAtMs: _r, ...publicPost } = post;
+  return publicPost;
+}
+
+function mapMemberRow(row: MemberRow): StoredBoardMember {
+  return {
+    runId: row.run_id,
+    roleId: row.role_id,
+    participantKey: row.participant_key,
+    effectiveClient: row.effective_client as ClientKind,
+    effectiveModel: row.effective_model,
+    workspaceCwd: row.workspace_cwd,
+    materialization: row.materialization as Materialization,
+    lastPulledSeq: row.last_pulled_seq,
+    pointPulledSeqs: safeJsonParse<number[]>(row.point_pulled_seqs_json, []),
+    pendingPullAckToken: row.pending_pull_ack_token,
+    pendingPullAckSeqs: safeJsonParse<number[]>(row.pending_pull_ack_seqs_json, []),
+    doorbellSeq: row.doorbell_seq,
+    spawnRequestId: row.spawn_request_id,
+    tokensTotal: row.tokens_total,
+    costMicrosUsd: row.cost_micros_usd,
+    statusReason: row.status_reason,
+    sessionState: (row.session_state as SessionRunState | null) ?? 'offline',
+    currentActivity: row.current_activity,
+    contextUsagePct: row.context_usage_pct ?? 0,
+    updatedAtMs: row.updated_at_ms,
+  };
+}
+
+export function stripStoredMemberMeta(member: StoredBoardMember): BoardRunMember {
+  const { pendingPullAckToken: _t, pendingPullAckSeqs: _s, ...publicMember } = member;
+  return publicMember;
+}
+
+function mapRoleRow(row: RoleRow): RoleProfile {
+  return {
+    roleId: row.role_id,
+    title: row.title,
+    responsibilities: row.responsibilities,
+    client: row.client as ClientKind,
+    model: row.model,
+    codexLaunchMode: row.codex_launch_mode as CodexLaunchMode,
+    workspaceMode: row.workspace_mode as WorkspaceMode,
+    enabled: row.enabled !== 0,
+    sortOrder: row.sort_order,
+    accentColor: row.accent_color ?? undefined,
+  };
+}
+
+function mapPresetRow(row: PresetRow): WorkflowPreset {
+  return {
+    presetId: row.preset_id,
+    name: row.name,
+    description: row.description ?? undefined,
+    builtin: row.builtin !== 0,
+    maxAutonomousTurns: row.max_autonomous_turns,
+    stages: safeJsonParse<WorkflowStage[]>(row.stages_json, []),
+  };
+}
+
+function mapOutboxRow(row: OutboxRow): OutboxRecord {
+  return {
+    eventId: row.event_id,
+    runId: row.run_id,
+    roleId: row.role_id,
+    targetSeq: row.target_seq,
+    kind: row.kind as OutboxRecord['kind'],
+    payloadText: row.payload_text,
+    status: row.status as OutboxRecord['status'],
+    leaseUntilMs: row.lease_until_ms,
+    leaseToken: row.lease_token,
+    countTowardAutonomousBudget: row.count_toward_autonomous_budget !== 0,
+    createdAtMs: row.created_at_ms,
+    deliveredAtMs: row.delivered_at_ms,
+  };
+}
+
+export function canonicalizeProject(
+  projectInput: string | undefined,
+  offeredProjects: OfferedProject[] = DEFAULT_OFFERED_PROJECTS,
+): OfferedProject {
+  if (!projectInput || !projectInput.trim()) {
+    return (
+      offeredProjects[0] ?? {
+        projectId: 'whiteboard',
+        name: 'whiteboard',
+        workspaceCwd: process.cwd(),
+      }
+    );
+  }
+
+  const trimmed = projectInput.trim();
+  const normalizedLower = trimmed
+    .toLowerCase()
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '');
+
+  for (const offered of offeredProjects) {
+    const offeredCwdNorm = offered.workspaceCwd
+      .toLowerCase()
+      .replace(/\\/g, '/')
+      .replace(/\/+$/, '');
+    if (
+      offered.projectId.toLowerCase() === normalizedLower ||
+      offered.name.toLowerCase() === normalizedLower ||
+      offeredCwdNorm === normalizedLower
+    ) {
+      return offered;
+    }
+  }
+
+  const looksLikePath =
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    /^[a-zA-Z]:/.test(trimmed);
+  const baseName = looksLikePath
+    ? path.basename(trimmed.replace(/[\\/]+$/, ''))
+    : trimmed;
+  const slug =
+    baseName
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'project';
+
+  return {
+    projectId: slug,
+    name: baseName || slug,
+    workspaceCwd: looksLikePath ? trimmed : path.resolve(process.cwd(), slug),
+  };
+}
+
+export class BoardStore {
+  readonly db: DatabaseSync;
+  readonly dbPath: string;
+  private txDepth = 0;
+
+  constructor(dbPath: string) {
+    this.dbPath = dbPath;
+    this.db = initDatabase(dbPath);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  /**
+   * Executes a strict short (<10ms) BEGIN IMMEDIATE ... COMMIT write transaction.
+   * Never blocks on I/O or external waits inside the transaction.
+   */
+  withWriteTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback error if already rolled back
+      }
+      throw err;
+    } finally {
+      this.txDepth = 0;
+    }
+  }
+
+  /**
+   * Executes a consistent point-in-time read snapshot transaction (e.g. for atomic
+   * bootstrap snapshot + board_changes revision watermark).
+   */
+  withReadTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
+    this.db.exec('BEGIN DEFERRED');
+    this.txDepth = 1;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore
+      }
+      throw err;
+    } finally {
+      this.txDepth = 0;
+    }
+  }
+
+  getGlobalRevision(): number {
+    const row = this.db
+      .prepare(`SELECT value FROM board_meta WHERE key = 'global_revision'`)
+      .get() as { value: string } | undefined;
+    return row ? Number.parseInt(row.value, 10) || 0 : 0;
+  }
+
+  nextGlobalRevision(): number {
+    const next = this.getGlobalRevision() + 1;
+    this.db
+      .prepare(
+        `INSERT INTO board_meta (key, value) VALUES ('global_revision', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(String(next));
+    return next;
+  }
+
+  /* --------------------------- Call Idempotency ----------------------------- */
+
+  lookupIdempotentRunId(callId: string, principal: string, toolName: string): string | undefined {
+    const row = this.db.prepare(
+      'SELECT run_id FROM board_call_idempotency WHERE call_id = ? AND principal = ? AND tool_name = ?'
+    ).get(callId, principal, toolName) as { run_id: string | null } | undefined;
+    return row?.run_id ?? undefined;
+  }
+
+  lookupIdempotentResponse<T>(
+    callId: string,
+    principal: string,
+    toolName: string,
+    paramsHash: string,
+  ): IdempotencyLookupResult<T> {
+    const row = this.db
+      .prepare(`SELECT * FROM board_call_idempotency WHERE call_id = ?`)
+      .get(callId) as unknown as IdempotencyRow | undefined;
+
+    if (!row) {
+      return { status: 'miss' };
+    }
+
+    if (
+      row.principal !== principal ||
+      row.tool_name !== toolName ||
+      row.params_hash !== paramsHash
+    ) {
+      return {
+        status: 'conflict',
+        message: `call_id '${callId}' was already used for a different principal, tool, or parameter set`,
+      };
+    }
+
+    const parsed = safeJsonParse<T | null>(row.response_json, null);
+    if (parsed === null) {
+      return { status: 'miss' };
+    }
+    return { status: 'hit', response: parsed };
+  }
+
+  saveIdempotentResponse(params: {
+    callId: string;
+    principal: string;
+    toolName: string;
+    runId: string | null;
+    paramsHash: string;
+    response: unknown;
+    nowMs: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO board_call_idempotency
+         (call_id, principal, tool_name, run_id, params_hash, response_json, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.callId,
+        params.principal,
+        params.toolName,
+        params.runId,
+        params.paramsHash,
+        JSON.stringify(params.response),
+        params.nowMs,
+      );
+  }
+
+  /* --------------------------- Board Changes Ledger ------------------------- */
+
+  appendChange(
+    runId: string | null,
+    delta: BoardDeltaEvent,
+    nowMs: number,
+  ): BoardDeltaEvent {
+    const res = this.db
+      .prepare(
+        `INSERT INTO board_changes (run_id, delta_json, created_at_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(runId, JSON.stringify(delta), nowMs);
+
+    const revision = Number(res.lastInsertRowid);
+    return {
+      ...delta,
+      revision,
+    };
+  }
+
+  getLatestChangeRevision(): number {
+    const row = this.db
+      .prepare(`SELECT COALESCE(MAX(revision), 0) AS rev FROM board_changes`)
+      .get() as { rev: number };
+    return row.rev;
+  }
+
+  getChangesSince(revision: number, limit = 500): BoardChangeRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT revision, run_id, delta_json, created_at_ms
+         FROM board_changes
+         WHERE revision > ?
+         ORDER BY revision ASC
+         LIMIT ?`,
+      )
+      .all(revision, Math.max(1, Math.floor(limit))) as unknown as ChangeRow[];
+
+    const records: BoardChangeRecord[] = [];
+    for (const row of rows) {
+      const parsed = safeJsonParse<BoardDeltaEvent | null>(
+        row.delta_json,
+        null,
+      );
+      if (!parsed) continue;
+      records.push({
+        revision: row.revision,
+        runId: row.run_id,
+        delta: { ...parsed, revision: row.revision },
+        createdAtMs: row.created_at_ms,
+      });
+    }
+    return records;
+  }
+
+  /* --------------------------- Doorbell Outbox ------------------------------ */
+
+  enqueueOutbox(record: {
+    eventId?: string;
+    runId: string;
+    roleId: string;
+    targetSeq: number;
+    kind: OutboxRecord['kind'];
+    payloadText: string;
+    nowMs: number;
+    countTowardAutonomousBudget?: boolean;
+  }): OutboxRecord {
+    const eventId =
+      record.eventId ?? `obx_${crypto.randomBytes(8).toString('hex')}`;
+    this.db
+      .prepare(
+        `INSERT INTO board_doorbell_outbox (
+           event_id, run_id, role_id, target_seq, kind, payload_text,
+           status, lease_until_ms, created_at_ms, delivered_at_ms, count_toward_autonomous_budget
+         ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, ?)`,
+      )
+      .run(
+        eventId,
+        record.runId,
+        record.roleId,
+        record.targetSeq,
+        record.kind,
+        record.payloadText,
+        record.nowMs,
+        (record.countTowardAutonomousBudget ?? record.kind !== 'decision_resume') ? 1 : 0,
+      );
+    return this.getOutboxRecord(eventId)!;
+  }
+
+  getOutboxRecord(eventId: string): OutboxRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM board_doorbell_outbox WHERE event_id = ?`)
+      .get(eventId) as unknown as OutboxRow | undefined;
+    return row ? mapOutboxRow(row) : null;
+  }
+
+  listOutboxRecords(filters?: {
+    runId?: string;
+    status?: OutboxRecord['status'];
+  }): OutboxRecord[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filters?.runId) {
+      clauses.push('run_id = ?');
+      params.push(filters.runId);
+    }
+    if (filters?.status) {
+      clauses.push('status = ?');
+      params.push(filters.status);
+    }
+    const whereSql =
+      clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM board_doorbell_outbox ${whereSql} ORDER BY created_at_ms ASC`,
+      )
+      .all(...params) as unknown as OutboxRow[];
+    return rows.map(mapOutboxRow);
+  }
+
+  listReadyOutbox(now: number, runId?: string, roleId?: string): OutboxRecord[] {
+    const rows = this.db.prepare(`SELECT * FROM board_doorbell_outbox
+      WHERE (status='pending' OR (status='leased' AND COALESCE(lease_until_ms,0)<=?))
+      AND (? IS NULL OR run_id=?) AND (? IS NULL OR role_id=?)
+      ORDER BY target_seq,created_at_ms,rowid`).all(now,runId??null,runId??null,roleId??null,roleId??null);
+    return rows.map(row=>mapOutboxRow(row as unknown as OutboxRow));
+  }
+
+  leaseOutboxRecord(eventId: string, leaseUntilMs: number, nowMs: number): string | null {
+    const token = crypto.randomBytes(16).toString('hex');
+    const result = this.db.prepare(
+      `UPDATE board_doorbell_outbox AS target
+       SET status = 'leased', lease_until_ms = ?, lease_token = ?
+       WHERE event_id = ?
+         AND (status = 'pending' OR (status = 'leased' AND (lease_until_ms IS NULL OR lease_until_ms <= ?)))
+         AND NOT EXISTS (
+           SELECT 1 FROM board_doorbell_outbox AS other
+           WHERE other.run_id = target.run_id AND other.role_id = target.role_id
+             AND other.event_id != target.event_id AND other.status = 'leased'
+             AND other.lease_until_ms > ?
+         )`
+    ).run(leaseUntilMs, token, eventId, nowMs, nowMs);
+    return result.changes ? token : null;
+  }
+
+  markOutboxDelivered(eventId: string, token: string, nowMs: number): boolean {
+    const result = this.db.prepare(
+      `UPDATE board_doorbell_outbox
+       SET status = 'delivered', lease_until_ms = NULL, lease_token = NULL, delivered_at_ms = ?
+       WHERE event_id = ? AND status = 'leased' AND lease_token = ? AND lease_until_ms > ?`
+    ).run(nowMs, eventId, token, nowMs);
+    return result.changes > 0;
+  }
+
+  releaseOutboxLease(eventId: string, token: string, nowMs: number): boolean {
+    const result = this.db.prepare(
+      `UPDATE board_doorbell_outbox SET status = 'pending', lease_until_ms = NULL, lease_token = NULL
+       WHERE event_id = ? AND status = 'leased' AND lease_token = ? AND lease_until_ms > ?`
+    ).run(eventId, token, nowMs);
+    return result.changes > 0;
+  }
+
+  supersedePendingOutbox(runId: string, roleId: string, beforeSeq: number, nowMs: number): void {
+    this.db.prepare(
+      `UPDATE board_doorbell_outbox
+       SET status = 'delivered', lease_until_ms = NULL, lease_token = NULL, delivered_at_ms = ?
+       WHERE run_id = ? AND role_id = ? AND target_seq < ?
+         AND (status = 'pending' OR (status = 'leased' AND COALESCE(lease_until_ms, 0) <= ?))`
+    ).run(nowMs, runId, roleId, beforeSeq, nowMs);
+  }
+
+  markDemoRun(runId: string): void {
+    this.db.prepare('INSERT OR IGNORE INTO board_demo_runs (run_id) VALUES (?)').run(runId);
+  }
+
+  isDemoRun(runId: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM board_demo_runs WHERE run_id = ?').get(runId));
+  }
+
+  listDemoRunIds(): string[] {
+    return (this.db.prepare('SELECT run_id FROM board_demo_runs ORDER BY run_id').all() as unknown as {run_id: string}[]).map((r) => r.run_id);
+  }
+
+  clearDemoRunData(): void {
+    this.withWriteTransaction(() => {
+      this.db.exec('PRAGMA defer_foreign_keys = ON');
+      this.db.exec(`DELETE FROM board_call_idempotency WHERE run_id IN (SELECT run_id FROM board_demo_runs)`);
+      this.db.exec(`DELETE FROM board_runs WHERE run_id IN (SELECT run_id FROM board_demo_runs)`);
+      this.nextGlobalRevision();
+    });
+  }
+
+  /* ------------------------------ Role Profiles ----------------------------- */
+
+  listRoleProfiles(includeDisabled = true): RoleProfile[] {
+    const sql = includeDisabled
+      ? `SELECT * FROM board_role_profiles ORDER BY sort_order ASC, role_id ASC`
+      : `SELECT * FROM board_role_profiles WHERE enabled = 1 ORDER BY sort_order ASC, role_id ASC`;
+    const rows = this.db.prepare(sql).all() as unknown as RoleRow[];
+    return rows.map(mapRoleRow);
+  }
+
+  getRoleProfile(roleId: string): RoleProfile | null {
+    const row = this.db
+      .prepare(`SELECT * FROM board_role_profiles WHERE role_id = ?`)
+      .get(roleId) as unknown as RoleRow | undefined;
+    return row ? mapRoleRow(row) : null;
+  }
+
+  upsertRoleProfile(profile: RoleProfile): RoleProfile {
+    this.db
+      .prepare(
+        `INSERT INTO board_role_profiles (
+           role_id, title, responsibilities, client, model,
+           codex_launch_mode, workspace_mode, enabled, sort_order, accent_color
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(role_id) DO UPDATE SET
+           title = excluded.title,
+           responsibilities = excluded.responsibilities,
+           client = excluded.client,
+           model = excluded.model,
+           codex_launch_mode = excluded.codex_launch_mode,
+           workspace_mode = excluded.workspace_mode,
+           enabled = excluded.enabled,
+           sort_order = excluded.sort_order,
+           accent_color = excluded.accent_color`,
+      )
+      .run(
+        profile.roleId,
+        profile.title,
+        profile.responsibilities,
+        profile.client,
+        profile.model,
+        profile.codexLaunchMode,
+        profile.workspaceMode,
+        profile.enabled ? 1 : 0,
+        profile.sortOrder,
+        profile.accentColor ?? null,
+      );
+    return this.getRoleProfile(profile.roleId)!;
+  }
+
+  /* ---------------------------- Workflow Presets ---------------------------- */
+
+  listWorkflowPresets(): WorkflowPreset[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM board_workflow_presets ORDER BY builtin DESC, preset_id ASC`,
+      )
+      .all() as unknown as PresetRow[];
+    return rows.map(mapPresetRow);
+  }
+
+  getWorkflowPreset(presetId: string): WorkflowPreset | null {
+    const row = this.db
+      .prepare(`SELECT * FROM board_workflow_presets WHERE preset_id = ?`)
+      .get(presetId) as unknown as PresetRow | undefined;
+    return row ? mapPresetRow(row) : null;
+  }
+
+  /* ---------------------------------- Runs ---------------------------------- */
+
+  insertRun(run: BoardRun): void {
+    this.db
+      .prepare(
+        `INSERT INTO board_runs (
+           run_id, project_id, workspace_cwd, title, preset_id,
+           current_stage_id, stage_epoch, stage_started_seq, status, origin_surface,
+           parent_run_id, next_seq, autonomous_wakes_since_user,
+           max_autonomous_turns, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        run.runId,
+        run.projectId,
+        run.workspaceCwd,
+        run.title,
+        run.presetId,
+        run.currentStageId,
+        run.stageEpoch,
+        run.stageStartedSeq,
+        run.status,
+        run.originSurface,
+        run.parentRunId,
+        run.nextSeq,
+        run.autonomousWakesSinceUser,
+        run.maxAutonomousTurns,
+        run.createdAtMs,
+        run.updatedAtMs,
+      );
+  }
+
+  getRun(runId: string): BoardRun | null {
+    const row = this.db
+      .prepare(`SELECT * FROM board_runs WHERE run_id = ?`)
+      .get(runId) as unknown as RunRow | undefined;
+    return row ? mapRunRow(row) : null;
+  }
+
+  listRuns(filters?: {
+    projectId?: string;
+    status?: RunStatus | 'active';
+    participantKey?: string;
+    limit?: number;
+  }): BoardRun[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (filters?.projectId) {
+      clauses.push('r.project_id = ?');
+      params.push(filters.projectId);
+    }
+
+    if (filters?.status === 'active') {
+      clauses.push(`r.status IN ('running', 'waiting_decision', 'paused')`);
+    } else if (filters?.status) {
+      clauses.push('r.status = ?');
+      params.push(filters.status);
+    }
+
+    let joinSql = '';
+    if (filters?.participantKey) {
+      joinSql = 'INNER JOIN board_run_members m ON m.run_id = r.run_id';
+      clauses.push('m.participant_key = ?');
+      params.push(filters.participantKey);
+    }
+
+    const whereSql =
+      clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limitSql =
+      filters?.limit && filters.limit > 0
+        ? `LIMIT ${Math.floor(filters.limit)}`
+        : '';
+
+    const sql = `
+      SELECT DISTINCT r.*
+      FROM board_runs r
+      ${joinSql}
+      ${whereSql}
+      ORDER BY r.updated_at_ms DESC, r.created_at_ms DESC
+      ${limitSql}
+    `;
+
+    const rows = this.db.prepare(sql).all(...params) as unknown as RunRow[];
+    return rows.map(mapRunRow);
+  }
+
+  countRuns(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM board_runs`)
+      .get() as { cnt: number };
+    return row.cnt;
+  }
+
+  updateRun(
+    runId: string,
+    patch: Partial<{
+      currentStageId: string | null;
+      stageEpoch: number;
+      stageStartedSeq: number;
+      status: RunStatus;
+      nextSeq: number;
+      autonomousWakesSinceUser: number;
+      updatedAtMs: number;
+    }>,
+  ): BoardRun {
+    const sets: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if ('currentStageId' in patch) {
+      sets.push('current_stage_id = ?');
+      params.push(patch.currentStageId ?? null);
+    }
+    if (patch.stageEpoch !== undefined) {
+      sets.push('stage_epoch = ?');
+      params.push(patch.stageEpoch);
+    }
+    if (patch.stageStartedSeq !== undefined) {
+      sets.push('stage_started_seq = ?');
+      params.push(patch.stageStartedSeq);
+    }
+    if (patch.status !== undefined) {
+      sets.push('status = ?');
+      params.push(patch.status);
+    }
+    if (patch.nextSeq !== undefined) {
+      sets.push('next_seq = ?');
+      params.push(patch.nextSeq);
+    }
+    if (patch.autonomousWakesSinceUser !== undefined) {
+      sets.push('autonomous_wakes_since_user = ?');
+      params.push(patch.autonomousWakesSinceUser);
+    }
+    if (patch.updatedAtMs !== undefined) {
+      sets.push('updated_at_ms = ?');
+      params.push(patch.updatedAtMs);
+    }
+
+    if (sets.length > 0) {
+      params.push(runId);
+      this.db
+        .prepare(`UPDATE board_runs SET ${sets.join(', ')} WHERE run_id = ?`)
+        .run(...params);
+    }
+
+    return this.getRun(runId)!;
+  }
+
+  /* --------------------------------- Members -------------------------------- */
+
+  insertMember(member: BoardRunMember & { pendingPullAckToken?: string | null; pendingPullAckSeqs?: number[] }): void {
+    this.db
+      .prepare(
+        `INSERT INTO board_run_members (
+           run_id, role_id, participant_key, effective_client, effective_model,
+           workspace_cwd, materialization, last_pulled_seq, point_pulled_seqs_json,
+           pending_pull_ack_token, pending_pull_ack_seqs_json,
+           doorbell_seq, spawn_request_id, tokens_total, cost_micros_usd,
+           status_reason, session_state, current_activity, context_usage_pct,
+           updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        member.runId,
+        member.roleId,
+        member.participantKey,
+        member.effectiveClient,
+        member.effectiveModel,
+        member.workspaceCwd,
+        member.materialization,
+        member.lastPulledSeq,
+        JSON.stringify(member.pointPulledSeqs),
+        member.pendingPullAckToken ?? null,
+        JSON.stringify(member.pendingPullAckSeqs ?? []),
+        member.doorbellSeq,
+        member.spawnRequestId,
+        member.tokensTotal,
+        member.costMicrosUsd,
+        member.statusReason,
+        member.sessionState ?? 'offline',
+        member.currentActivity ?? null,
+        member.contextUsagePct ?? 0,
+        member.updatedAtMs,
+      );
+  }
+
+  listMembers(runId: string): StoredBoardMember[] {
+    const rows = this.db
+      .prepare(
+        `SELECT m.*
+         FROM board_run_members m
+         LEFT JOIN board_role_profiles p ON p.role_id = m.role_id
+         WHERE m.run_id = ?
+         ORDER BY COALESCE(p.sort_order, 999) ASC, m.role_id ASC`,
+      )
+      .all(runId) as unknown as MemberRow[];
+    return rows.map(mapMemberRow);
+  }
+
+  listAllBoundMembers(): StoredBoardMember[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM board_run_members
+         WHERE materialization = 'bound' AND participant_key IS NOT NULL`,
+      )
+      .all() as unknown as MemberRow[];
+    return rows.map(mapMemberRow);
+  }
+
+  getMember(runId: string, roleId: string): StoredBoardMember | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM board_run_members WHERE run_id = ? AND role_id = ?`,
+      )
+      .get(runId, roleId) as unknown as MemberRow | undefined;
+    return row ? mapMemberRow(row) : null;
+  }
+
+  findActiveMembersByParticipant(participantKey: string): StoredBoardMember[] {
+    const rows = this.db
+      .prepare(
+        `SELECT m.*
+         FROM board_run_members m
+         INNER JOIN board_runs r ON r.run_id = m.run_id
+         WHERE m.participant_key = ?
+           AND r.status IN ('running', 'waiting_decision', 'paused')
+         ORDER BY r.updated_at_ms DESC`,
+      )
+      .all(participantKey) as unknown as MemberRow[];
+    return rows.map(mapMemberRow);
+  }
+
+  updateMember(
+    runId: string,
+    roleId: string,
+    patch: Partial<{
+      participantKey: string | null;
+      materialization: Materialization;
+      lastPulledSeq: number;
+      pointPulledSeqs: number[];
+      pendingPullAckToken: string | null;
+      pendingPullAckSeqs: number[];
+      doorbellSeq: number;
+      spawnRequestId: string | null;
+      tokensTotal: number;
+      costMicrosUsd: number;
+      statusReason: string | null;
+      sessionState: SessionRunState;
+      currentActivity: string | null;
+      contextUsagePct: number;
+      updatedAtMs: number;
+    }>,
+  ): StoredBoardMember {
+    const sets: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if ('participantKey' in patch) {
+      sets.push('participant_key = ?');
+      params.push(patch.participantKey ?? null);
+    }
+    if (patch.materialization !== undefined) {
+      sets.push('materialization = ?');
+      params.push(patch.materialization);
+    }
+    if (patch.lastPulledSeq !== undefined) {
+      sets.push('last_pulled_seq = ?');
+      params.push(patch.lastPulledSeq);
+    }
+    if (patch.pointPulledSeqs !== undefined) {
+      sets.push('point_pulled_seqs_json = ?');
+      params.push(JSON.stringify(patch.pointPulledSeqs));
+    }
+    if ('pendingPullAckToken' in patch) {
+      sets.push('pending_pull_ack_token = ?');
+      params.push(patch.pendingPullAckToken ?? null);
+    }
+    if (patch.pendingPullAckSeqs !== undefined) {
+      sets.push('pending_pull_ack_seqs_json = ?');
+      params.push(JSON.stringify(patch.pendingPullAckSeqs));
+    }
+    if (patch.doorbellSeq !== undefined) {
+      sets.push('doorbell_seq = ?');
+      params.push(patch.doorbellSeq);
+    }
+    if ('spawnRequestId' in patch) {
+      sets.push('spawn_request_id = ?');
+      params.push(patch.spawnRequestId ?? null);
+    }
+    if (patch.tokensTotal !== undefined) {
+      sets.push('tokens_total = ?');
+      params.push(patch.tokensTotal);
+    }
+    if (patch.costMicrosUsd !== undefined) {
+      sets.push('cost_micros_usd = ?');
+      params.push(patch.costMicrosUsd);
+    }
+    if ('statusReason' in patch) {
+      sets.push('status_reason = ?');
+      params.push(patch.statusReason ?? null);
+    }
+    if (patch.sessionState !== undefined) {
+      sets.push('session_state = ?');
+      params.push(patch.sessionState);
+    }
+    if ('currentActivity' in patch) {
+      sets.push('current_activity = ?');
+      params.push(patch.currentActivity ?? null);
+    }
+    if (patch.contextUsagePct !== undefined) {
+      sets.push('context_usage_pct = ?');
+      params.push(patch.contextUsagePct);
+    }
+    if (patch.updatedAtMs !== undefined) {
+      sets.push('updated_at_ms = ?');
+      params.push(patch.updatedAtMs);
+    }
+
+    if (sets.length > 0) {
+      params.push(runId, roleId);
+      this.db
+        .prepare(
+          `UPDATE board_run_members SET ${sets.join(', ')}
+           WHERE run_id = ? AND role_id = ?`,
+        )
+        .run(...params);
+    }
+
+    return this.getMember(runId, roleId)!;
+  }
+
+  /* ---------------------------------- Posts --------------------------------- */
+
+  insertPost(post: StoredBoardPost): void {
+    this.db
+      .prepare(
+        `INSERT INTO board_posts (
+           run_id, seq, global_revision, stage_epoch, root_seq, reply_to_seq,
+           supersedes_seq, superseded_by_seq, author_role, author_key,
+           body, mentions_json, kind, status_tag, decision_json,
+           attachments_json, status, prior_status, retracted_at_ms,
+           expires_at_ms, expire_after_stage_id, expire_after_stage_epoch,
+           call_id, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        post.runId,
+        post.seq,
+        post.globalRevision,
+        post.stageEpoch,
+        post.rootSeq,
+        post.replyToSeq,
+        post.supersedesSeq,
+        post.supersededBySeq,
+        post.authorRole,
+        post.authorKey,
+        post.body,
+        JSON.stringify(post.mentions),
+        post.kind,
+        post.statusTag,
+        post.decision ? JSON.stringify(post.decision) : null,
+        JSON.stringify(post.attachments),
+        post.status,
+        post.priorStatus,
+        post.retractedAtMs,
+        post.expiresAtMs,
+        post.expireAfterStageId,
+        post.expireAfterStageEpoch ?? null,
+        post.callId,
+        post.createdAtMs,
+        post.updatedAtMs,
+      );
+  }
+
+  getPost(runId: string, seq: number): StoredBoardPost | null {
+    const row = this.db
+      .prepare(`SELECT * FROM board_posts WHERE run_id = ? AND seq = ?`)
+      .get(runId, seq) as unknown as PostRow | undefined;
+    return row ? mapPostRow(row) : null;
+  }
+
+  listPosts(runId: string): StoredBoardPost[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM board_posts WHERE run_id = ? ORDER BY seq ASC`)
+      .all(runId) as unknown as PostRow[];
+    return rows.map(mapPostRow);
+  }
+
+  /**
+   * Conditional supersede update guaranteeing a supersede chain can NEVER branch.
+   * Returns true iff the target post was a live non-superseded leaf.
+   */
+  markPostSupersededConditionally(params: {
+    runId: string;
+    targetSeq: number;
+    supersededBySeq: number;
+    globalRevision: number;
+    nowMs: number;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE board_posts
+         SET status = 'superseded',
+             superseded_by_seq = ?,
+             global_revision = ?,
+             updated_at_ms = ?
+         WHERE run_id = ?
+           AND seq = ?
+           AND superseded_by_seq IS NULL
+           AND status IN ('active', 'edited')
+           AND kind NOT IN ('spec', 'decision')`,
+      )
+      .run(
+        params.supersededBySeq,
+        params.globalRevision,
+        params.nowMs,
+        params.runId,
+        params.targetSeq,
+      );
+    return res.changes === 1;
+  }
+
+  /**
+   * Conditional atomic decision resolution update guaranteeing a single winner.
+   * Returns true iff the decision was still unresolved at write time.
+   */
+  resolveDecisionConditionally(params: {
+    runId: string;
+    seq: number;
+    updatedSpec: BoardDecisionSpec;
+    globalRevision: number;
+    nowMs: number;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE board_posts
+         SET decision_json = ?,
+             global_revision = ?,
+             updated_at_ms = ?
+         WHERE run_id = ?
+           AND seq = ?
+           AND kind = 'decision'
+           AND decision_json IS NOT NULL
+           AND json_extract(decision_json, '$.resolution') IS NULL`,
+      )
+      .run(
+        JSON.stringify(params.updatedSpec),
+        params.globalRevision,
+        params.nowMs,
+        params.runId,
+        params.seq,
+      );
+    return res.changes === 1;
+  }
+
+  updatePost(
+    runId: string,
+    seq: number,
+    patch: Partial<{
+      globalRevision: number;
+      supersededBySeq: number | null;
+      body: string;
+      mentions: string[];
+      decision: BoardDecisionSpec | null;
+      status: PostStatus;
+      priorStatus: PostStatus | null;
+      retractedAtMs: number | null;
+      updatedAtMs: number;
+    }>,
+  ): StoredBoardPost {
+    const sets: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (patch.globalRevision !== undefined) {
+      sets.push('global_revision = ?');
+      params.push(patch.globalRevision);
+    }
+    if ('supersededBySeq' in patch) {
+      sets.push('superseded_by_seq = ?');
+      params.push(patch.supersededBySeq ?? null);
+    }
+    if (patch.body !== undefined) {
+      sets.push('body = ?');
+      params.push(patch.body);
+    }
+    if (patch.mentions !== undefined) {
+      sets.push('mentions_json = ?');
+      params.push(JSON.stringify(patch.mentions));
+    }
+    if ('decision' in patch) {
+      sets.push('decision_json = ?');
+      params.push(patch.decision ? JSON.stringify(patch.decision) : null);
+    }
+    if (patch.status !== undefined) {
+      sets.push('status = ?');
+      params.push(patch.status);
+    }
+    if ('priorStatus' in patch) {
+      sets.push('prior_status = ?');
+      params.push(patch.priorStatus ?? null);
+    }
+    if ('retractedAtMs' in patch) {
+      sets.push('retracted_at_ms = ?');
+      params.push(patch.retractedAtMs ?? null);
+    }
+    if (patch.updatedAtMs !== undefined) {
+      sets.push('updated_at_ms = ?');
+      params.push(patch.updatedAtMs);
+    }
+
+    if (sets.length > 0) {
+      params.push(runId, seq);
+      this.db
+        .prepare(
+          `UPDATE board_posts SET ${sets.join(', ')}
+           WHERE run_id = ? AND seq = ?`,
+        )
+        .run(...params);
+    }
+
+    return this.getPost(runId, seq)!;
+  }
+}

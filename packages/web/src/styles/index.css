@@ -1,0 +1,279 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ==========================================================================
+ * 白板 (Whiteboard) Design System — Obsidian Studio (Dark) & Paper (Light)
+ * HARD INVARIANT: ZERO animated filter / backdrop-filter / box-shadow blur!
+ * Animate exclusively transform, opacity, clip-path, stroke-dashoffset,
+ * and grid-template-rows.
+ * ========================================================================== */
+
+:root,
+html.dark {
+  color-scheme: dark;
+  --wb-canvas: #0b0e14;
+  --wb-rail: #121620;
+  --wb-surface: #151a24;
+  --wb-elevated: #181d29;
+  --wb-card-subtle: #131822;
+  --wb-hover: rgba(255, 255, 255, 0.045);
+  --wb-active: rgba(255, 255, 255, 0.085);
+  --wb-border: rgba(255, 255, 255, 0.08);
+  --wb-border-strong: rgba(255, 255, 255, 0.15);
+
+  --wb-text: #f1f5f9;
+  --wb-text-secondary: #94a3b8;
+  --wb-text-muted: #64748b;
+
+  --wb-emerald: #10b981;
+  --wb-emerald-soft: rgba(16, 185, 129, 0.14);
+  --wb-emerald-border: rgba(16, 185, 129, 0.32);
+
+  --wb-amber: #f59e0b;
+  --wb-amber-soft: rgba(245, 158, 11, 0.14);
+  --wb-amber-border: rgba(245, 158, 11, 0.34);
+
+  --wb-cobalt: #3b82f6;
+  --wb-cobalt-soft: rgba(59, 130, 246, 0.14);
+  --wb-cobalt-border: rgba(59, 130, 246, 0.34);
+
+  --wb-rose: #f43f5e;
+  --wb-rose-soft: rgba(244, 63, 94, 0.13);
+  --wb-rose-border: rgba(244, 63, 94, 0.3);
+
+  --wb-hud-bg: #0f131c;
+  --wb-hud-surface: #171d2b;
+  --wb-hud-border: rgba(255, 255, 255, 0.14);
+  --wb-hud-text: #f8fafc;
+  --wb-hud-muted: #94a3b8;
+
+  --wb-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --wb-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.38);
+  --wb-shadow-hud: 0 14px 40px rgba(0, 0, 0, 0.55);
+}
+
+html.light {
+  color-scheme: light;
+  --wb-canvas: #f5f7fa;
+  --wb-rail: #eef2f7;
+  --wb-surface: #ffffff;
+  --wb-elevated: #ffffff;
+  --wb-card-subtle: #f8fafc;
+  --wb-hover: rgba(15, 23, 42, 0.045);
+  --wb-active: rgba(15, 23, 42, 0.085);
+  --wb-border: rgba(15, 23, 42, 0.09);
+  --wb-border-strong: rgba(15, 23, 42, 0.17);
+
+  --wb-text: #0f172a;
+  --wb-text-secondary: #475569;
+  --wb-text-muted: #64748b;
+
+  --wb-emerald: #059669;
+  --wb-emerald-soft: rgba(5, 150, 105, 0.1);
+  --wb-emerald-border: rgba(5, 150, 105, 0.28);
+
+  --wb-amber: #d97706;
+  --wb-amber-soft: rgba(217, 119, 6, 0.11);
+  --wb-amber-border: rgba(217, 119, 6, 0.3);
+
+  --wb-cobalt: #2563eb;
+  --wb-cobalt-soft: rgba(37, 99, 235, 0.1);
+  --wb-cobalt-border: rgba(37, 99, 235, 0.28);
+
+  --wb-rose: #e11d48;
+  --wb-rose-soft: rgba(225, 29, 72, 0.1);
+  --wb-rose-border: rgba(225, 29, 72, 0.26);
+
+  --wb-hud-bg: #111827;
+  --wb-hud-surface: #1b2434;
+  --wb-hud-border: rgba(255, 255, 255, 0.14);
+  --wb-hud-text: #f8fafc;
+  --wb-hud-muted: #94a3b8;
+
+  --wb-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --wb-shadow-md: 0 10px 26px rgba(15, 23, 42, 0.09);
+  --wb-shadow-hud: 0 14px 36px rgba(15, 23, 42, 0.26);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--wb-canvas);
+  color: var(--wb-text);
+  font-family:
+    'Inter',
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    'PingFang SC',
+    'Microsoft YaHei UI',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.wb-mono {
+  font-family:
+    'JetBrains Mono',
+    'Cascadia Code',
+    'Fira Code',
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp studio scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--wb-border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--wb-text-muted);
+}
+
+/* ==========================================================================
+ * GPU-Composited Keyframes (transform + opacity ONLY)
+ * ========================================================================== */
+
+@keyframes wb-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes wb-pulse-ring {
+  0% {
+    opacity: 0.65;
+    transform: scale(0.95);
+  }
+  75%,
+  100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+@keyframes wb-sheen {
+  0% {
+    opacity: 0;
+    transform: translateX(-110%);
+  }
+  30% {
+    opacity: 0.55;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(110%);
+  }
+}
+
+@keyframes wb-ripple {
+  0% {
+    opacity: 0.8;
+    transform: scale(0.5);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.45);
+  }
+}
+
+@keyframes wb-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.wb-animate-breathe {
+  animation: wb-breathe 2.4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.wb-animate-pulse-ring {
+  animation: wb-pulse-ring 2s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+}
+
+.wb-animate-sheen {
+  animation: wb-sheen 360ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+}
+
+.wb-animate-ripple {
+  animation: wb-ripple 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.wb-animate-spin {
+  animation: wb-spin 1s linear infinite;
+}
+
+/* Accessible Reduced-Motion override (OS preference OR in-app live toggle) */
+@media (prefers-reduced-motion: reduce) {
+  .wb-animate-breathe,
+  .wb-animate-pulse-ring,
+  .wb-animate-sheen,
+  .wb-animate-ripple {
+    animation: none !important;
+  }
+}
+
+[data-reduced-motion='true'] .wb-animate-breathe,
+[data-reduced-motion='true'] .wb-animate-pulse-ring,
+[data-reduced-motion='true'] .wb-animate-sheen,
+[data-reduced-motion='true'] .wb-animate-ripple {
+  animation: none !important;
+}
+
+/* Grid-template-rows smooth accordion helper (Motion #2) */
+.wb-accordion {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition:
+    grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease-out;
+}
+
+.wb-accordion[data-collapsed='true'] {
+  grid-template-rows: 0fr;
+}
+
+.wb-accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Subtle dot-grid surface texture for empty canvas & Paper Whiteboard feel */
+.wb-dot-grid {
+  background-image: radial-gradient(var(--wb-border) 1px, transparent 1px);
+  background-size: 20px 20px;
+}

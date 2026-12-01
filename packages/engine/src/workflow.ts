@@ -1,0 +1,261 @@
+import type {
+  BoardRun,
+  BoardRunMember,
+  JoinBarrierBranch,
+  JoinBarrierState,
+  RoleProfile,
+  StageProgress,
+  StatusTag,
+  WorkflowPreset,
+  WorkflowStage,
+} from '@whiteboard/protocol';
+import type { StoredBoardPost } from './store.js';
+import type { SupersedeChainAnalysis } from './timeliness.js';
+
+/**
+ * Disabled Role Guard:
+ * Checks whether any mentioned `@roleId` refers to a known role profile that is
+ * globally disabled or not enrolled in the current workflow run.
+ */
+export function findDisabledMentionedRoles(
+  mentions: string[],
+  allRoleProfiles: RoleProfile[],
+  enrolledMembers: BoardRunMember[],
+): string[] {
+  const profileMap = new Map(allRoleProfiles.map((p) => [p.roleId, p]));
+  const enrolledSet = new Set(enrolledMembers.map((m) => m.roleId));
+  const disabled = new Set<string>();
+
+  for (const token of mentions) {
+    if (!token.startsWith('@')) continue;
+    const roleId = token.slice(1).toLowerCase();
+    if (roleId === 'user' || roleId === 'all') continue;
+    const profile = profileMap.get(roleId);
+    if (!profile) continue;
+    if (!profile.enabled || !enrolledSet.has(roleId)) {
+      disabled.add(roleId);
+    }
+  }
+
+  return Array.from(disabled);
+}
+
+/**
+ * Finds the caller's latest active/edited `kind === 'status'` post in the current stage
+ * and `stage_epoch` for automatic status superseding.
+ */
+export function findPreviousStatusPostInStage(
+  posts: StoredBoardPost[],
+  authorRole: string,
+  stageStartedSeq: number,
+  stageEpoch: number,
+): StoredBoardPost | null {
+  let latest: StoredBoardPost | null = null;
+  for (const post of posts) {
+    if (
+      post.authorRole === authorRole &&
+      post.kind === 'status' &&
+      post.stageEpoch === stageEpoch &&
+      post.seq >= stageStartedSeq &&
+      (post.status === 'active' || post.status === 'edited') &&
+      post.supersededBySeq === null
+    ) {
+      latest = post;
+    }
+  }
+  return latest;
+}
+
+/**
+ * Computes the Parallel Stage Join Barrier state for the run's current stage.
+ * A stage completes iff ALL required roles in `stage.roleIds` have posted a live
+ * terminal-leaf `[done]` or `[approved]` post with `stage_epoch == run.stage_epoch`
+ * AND `seq > run.stage_started_seq`.
+ */
+export function computeJoinBarrierState(
+  run: BoardRun,
+  preset: WorkflowPreset,
+  posts: StoredBoardPost[],
+  members: BoardRunMember[],
+  analysis: SupersedeChainAnalysis,
+): JoinBarrierState | null {
+  if (
+    !run.currentStageId ||
+    run.status === 'completed' ||
+    run.status === 'archived'
+  ) {
+    return null;
+  }
+
+  const stageIdx = preset.stages.findIndex((s) => s.id === run.currentStageId);
+  if (stageIdx < 0) {
+    return null;
+  }
+
+  const stage = preset.stages[stageIdx];
+  const enrolledSet = new Set(members.map((m) => m.roleId));
+  const filteredRoleIds = stage.roleIds.filter((roleId) =>
+    enrolledSet.has(roleId),
+  );
+  const requiredRoleIds =
+    filteredRoleIds.length > 0 ? filteredRoleIds : [...stage.roleIds];
+
+  const branches: JoinBarrierBranch[] = [];
+  const completedRoleIds: string[] = [];
+  const pendingRoleIds: string[] = [];
+
+  for (const roleId of requiredRoleIds) {
+    let qualifyingPost: StoredBoardPost | null = null;
+    for (const post of posts) {
+      if (
+        post.stageEpoch === run.stageEpoch &&
+        post.seq > run.stageStartedSeq &&
+        post.authorRole === roleId &&
+        analysis.isLiveLeaf(post) &&
+        post.statusTag !== null
+      ) {
+        qualifyingPost = post;
+      }
+    }
+
+    if (qualifyingPost && (qualifyingPost.statusTag === 'done' || qualifyingPost.statusTag === 'approved')) {
+      completedRoleIds.push(roleId);
+      branches.push({
+        roleId,
+        completed: true,
+        completedSeq: qualifyingPost.seq,
+        statusTag: qualifyingPost.statusTag as StatusTag,
+      });
+    } else {
+      pendingRoleIds.push(roleId);
+      branches.push({
+        roleId,
+        completed: false,
+        completedSeq: null,
+        statusTag: null,
+      });
+    }
+  }
+
+  const nextStageId =
+    stageIdx + 1 < preset.stages.length ? preset.stages[stageIdx + 1].id : null;
+
+  return {
+    stageId: stage.id,
+    stageTitle: stage.title,
+    stageEpoch: run.stageEpoch,
+    isParallel: requiredRoleIds.length > 1,
+    requiredRoleIds,
+    completedRoleIds,
+    pendingRoleIds,
+    branches,
+    isUnlocked: requiredRoleIds.length > 0 && pendingRoleIds.length === 0,
+    handoff: stage.handoff,
+    nextStageId,
+  };
+}
+
+/**
+ * Computes per-stage progress across the entire workflow preset for UI pipeline rendering.
+ */
+export function computeStagesProgress(
+  run: BoardRun,
+  preset: WorkflowPreset,
+  posts: StoredBoardPost[],
+  analysis: SupersedeChainAnalysis,
+): StageProgress[] {
+  const isFinished = run.status === 'completed' || run.status === 'archived';
+  const currentIdx = run.currentStageId
+    ? preset.stages.findIndex((s) => s.id === run.currentStageId)
+    : -1;
+
+  return preset.stages.map((stage, index) => {
+    let status: StageProgress['status'];
+    if (isFinished || (currentIdx >= 0 && index < currentIdx)) {
+      status = 'completed';
+    } else if (index === currentIdx) {
+      status = 'active';
+    } else {
+      status = 'pending';
+    }
+
+    const completedSeqs: Record<string, number> = {};
+    for (const roleId of stage.roleIds) {
+      let latestPost: StoredBoardPost | null = null;
+      for (const post of posts) {
+        if (
+          post.authorRole === roleId &&
+          analysis.isLiveLeaf(post) &&
+          post.statusTag !== null
+        ) {
+          if (
+            status === 'active' &&
+            (post.stageEpoch !== run.stageEpoch ||
+              post.seq <= run.stageStartedSeq)
+          ) {
+            continue;
+          }
+          if (status === 'pending') {
+            continue;
+          }
+          latestPost = post;
+        }
+      }
+      if (latestPost && (latestPost.statusTag === 'done' || latestPost.statusTag === 'approved')) {
+        completedSeqs[roleId] = latestPost.seq;
+      }
+    }
+
+    return {
+      stage,
+      index,
+      status,
+      completedSeqs,
+    };
+  });
+}
+
+/**
+ * Resolves the target earlier stage when a reviewer or QA posts `[changes-requested]`.
+ */
+export function findReentryStage(
+  run: BoardRun,
+  preset: WorkflowPreset,
+  mentions: string[],
+): WorkflowStage | null {
+  if (!run.currentStageId) return null;
+  const currentIdx = preset.stages.findIndex((s) => s.id === run.currentStageId);
+  if (currentIdx <= 0) return null;
+
+  const mentionedRoleIds = new Set(
+    mentions
+      .filter((m) => m.startsWith('@'))
+      .map((m) => m.slice(1).toLowerCase()),
+  );
+
+  for (let i = currentIdx - 1; i >= 0; i--) {
+    const stage = preset.stages[i];
+    if (stage.roleIds.some((r) => mentionedRoleIds.has(r))) {
+      return stage;
+    }
+  }
+
+  return preset.stages[currentIdx - 1] ?? null;
+}
+
+/**
+ * Collects unique role IDs belonging to a workflow preset's stages.
+ */
+export function collectPresetRoleIds(preset: WorkflowPreset): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const stage of preset.stages) {
+    for (const roleId of stage.roleIds) {
+      if (!seen.has(roleId)) {
+        seen.add(roleId);
+        ordered.push(roleId);
+      }
+    }
+  }
+  return ordered;
+}

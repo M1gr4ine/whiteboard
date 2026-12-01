@@ -1,0 +1,424 @@
+import crypto from 'node:crypto';
+import {
+  DEFAULT_PROVIDER_CAPABILITIES,
+  type BoardDeltaEvent,
+  type BoardRunMember,
+  type ClientKind,
+  type CodexLaunchMode,
+  type ProviderCapability,
+  type SessionRunState,
+  type StandaloneSessionInfo,
+} from '@whiteboard/protocol';
+import {
+  type BoardStore,
+  type OutboxRecord,
+  stripStoredMemberMeta,
+} from './store.js';
+
+export interface DoorbellDeliveryPayload {
+  eventId?: string;
+  runId: string;
+  runTitle: string;
+  roleId: string;
+  participantKey: string | null;
+  client: ClientKind;
+  model: string | null;
+  codexLaunchMode: CodexLaunchMode;
+  workspaceCwd: string;
+  throughSeq: number;
+  lastPulledSeq: number;
+  doorbellText: string;
+  isLazySpawn: boolean;
+}
+
+export interface SpawnResult {
+  participantKey: string;
+  initialState?: SessionRunState;
+}
+
+export interface DoorbellTransport {
+  spawnSession(
+    payload: DoorbellDeliveryPayload,
+  ): Promise<SpawnResult> | SpawnResult;
+  enqueueDoorbell(payload: DoorbellDeliveryPayload): Promise<void> | void;
+}
+
+export interface SessionLiveState {
+  participantKey: string;
+  client: ClientKind;
+  model?: string;
+  projectName?: string;
+  workspaceCwd?: string;
+  state: SessionRunState;
+  openRequestCount: number;
+  activeSubagentCount: number;
+  tokensTotal?: number;
+  costMicrosUsd?: number;
+  lastActiveAtMs?: number;
+}
+
+export type DoorbellNotifyOutcome =
+  | { status: 'fired'; isLazySpawn: boolean; payload: DoorbellDeliveryPayload }
+  | { status: 'deferred'; reason: string }
+  | { status: 'skipped'; reason: string }
+  | {
+      status: 'hold_confirm';
+      roleId: string;
+      requestedModel: string;
+      defaultModel: string;
+    }
+  | { status: 'turn_budget_exceeded'; roleId: string };
+
+/**
+ * Formats the strictly text-free Idle Doorbell notification.
+ * Carries ZERO post prose so 100% of post custody stays editable/retractable
+ * in SQLite until the target agent actually executes `board_read`.
+ */
+export function formatDoorbellText(params: {
+  runId: string;
+  runTitle: string;
+  roleId: string;
+  throughSeq: number;
+  lastPulledSeq: number;
+}): string {
+  return `[Whiteboard · Run ${params.runId} (${params.runTitle}) · @${params.roleId}] Updates through #${params.throughSeq}. Call board_read(runId: '${params.runId}', since: ${params.lastPulledSeq}) to pull context.`;
+}
+
+/**
+ * Strict verified-idle gate:
+ * NEVER treat `"unverified"`, `"working"`, or `"offline"` as `"idle"`.
+ * Also refuses to fire while open requests or active subagents exist.
+ */
+export function isVerifiedIdle(
+  liveState:
+    | Pick<
+        SessionLiveState,
+        'state' | 'openRequestCount' | 'activeSubagentCount'
+      >
+    | null
+    | undefined,
+): boolean {
+  if (!liveState) return false;
+  return (
+    liveState.state === 'idle' &&
+    liveState.openRequestCount === 0 &&
+    liveState.activeSubagentCount === 0
+  );
+}
+
+/**
+ * Default in-memory transport recording every lazy spawn and doorbell delivery.
+ * Deduplicates enqueues by `eventId`.
+ */
+export class InMemoryDoorbellTransport implements DoorbellTransport {
+  readonly spawns: DoorbellDeliveryPayload[] = [];
+  readonly deliveries: DoorbellDeliveryPayload[] = [];
+  private readonly seenEventIds = new Set<string>();
+  private readonly spawnResults = new Map<string,SpawnResult>();
+
+  spawnSession(payload: DoorbellDeliveryPayload): SpawnResult {
+    const prior = payload.eventId && this.spawnResults.get(payload.eventId);
+    if (prior) return prior;
+    this.spawns.push(payload);
+    this.deliveries.push(payload);
+    if (payload.eventId) {
+      this.seenEventIds.add(payload.eventId);
+    }
+    const shortId = crypto.randomBytes(4).toString('hex');
+    const result: SpawnResult = { participantKey: `${payload.client}:${payload.roleId}-${shortId}`, initialState: 'working' };
+    if (payload.eventId) this.spawnResults.set(payload.eventId,result);
+    return result;
+  }
+
+  enqueueDoorbell(payload: DoorbellDeliveryPayload): void {
+    if (payload.eventId && this.seenEventIds.has(payload.eventId)) {
+      return;
+    }
+    if (payload.eventId) {
+      this.seenEventIds.add(payload.eventId);
+    }
+    this.deliveries.push(payload);
+  }
+}
+
+export interface DoorbellManagerOptions {
+  store: BoardStore;
+  transport?: DoorbellTransport | null;
+  platform?: NodeJS.Platform;
+  providers?: ProviderCapability[];
+  now: () => number;
+  emit: (event: BoardDeltaEvent) => void;
+  onHold?: (record: OutboxRecord, outcome: DoorbellNotifyOutcome) => void;
+}
+
+function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'then' in value &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+export class DoorbellManager {
+  private readonly store: BoardStore;
+  readonly transport: DoorbellTransport;
+  readonly platform: NodeJS.Platform;
+  private readonly providers: Map<ClientKind, ProviderCapability>;
+  private readonly now: () => number;
+  private readonly emit: (event: BoardDeltaEvent) => void;
+
+  private readonly observedSessions = new Map<string, SessionLiveState>();
+  private readonly inFlight = new Set<Promise<void>>();
+  private readonly demoTransport = new InMemoryDoorbellTransport();
+  private readonly onHold?: DoorbellManagerOptions['onHold'];
+  private timer?: ReturnType<typeof setInterval>;
+  private closed = false;
+  private readonly hasHostTransport: boolean;
+
+  constructor(options: DoorbellManagerOptions) {
+    this.store = options.store;
+    this.onHold = options.onHold;
+    this.hasHostTransport = options.transport !== null;
+    this.transport = options.transport ?? new InMemoryDoorbellTransport();
+    this.platform = options.platform ?? process.platform;
+    this.now = options.now;
+    this.emit = options.emit;
+    this.providers = new Map(
+      (options.providers ?? DEFAULT_PROVIDER_CAPABILITIES).map((p) => [
+        p.client,
+        p,
+      ]),
+    );
+  }
+
+  /**
+   * Registers or updates live session state from an external observer.
+   * Standalone sessions NEVER enter board_runs or receive doorbells.
+   * Enrolled sessions transitioning into verified `idle` flush queued doorbells & outbox rows.
+   */
+  observeSession(state: SessionLiveState, demoRunId?: string): DoorbellNotifyOutcome[] {
+    if (demoRunId && !this.store.isDemoRun(demoRunId)) return [];
+    const observationKey = demoRunId ? `${demoRunId}/${state.participantKey}` : state.participantKey;
+    this.observedSessions.set(observationKey, {
+      ...state,
+      lastActiveAtMs: state.lastActiveAtMs ?? this.now(),
+    });
+
+    // Strict opt-in isolation: check if this participantKey is enrolled in any active run
+    const enrolled = demoRunId ? this.store.listMembers(demoRunId).filter(m=>m.participantKey===state.participantKey)
+      : this.store.findActiveMembersByParticipant(state.participantKey);
+    if (enrolled.length === 0) {
+      return [];
+    }
+
+    const nowMs = this.now();
+    const outcomes: DoorbellNotifyOutcome[] = [];
+
+    for (const member of enrolled) {
+      const change = this.store.withWriteTransaction(() => {
+        const current = this.store.getMember(member.runId, member.roleId);
+        if (!current || current.participantKey !== state.participantKey || current.sessionState === state.state) return;
+        const updated = this.store.updateMember(member.runId, member.roleId, {
+          sessionState: state.state,
+          updatedAtMs: nowMs,
+        });
+        return this.store.appendChange(member.runId, {
+          type: 'MemberUpdated', runId: member.runId, timestampMs: nowMs,
+          globalRevision: this.store.nextGlobalRevision(), member: stripStoredMemberMeta(updated),
+        }, nowMs);
+      });
+      if (change) this.emit(change);
+
+      if (!isVerifiedIdle(state)) {
+        continue;
+      }
+
+      outcomes.push(...this.recover(member.runId,member.roleId));
+    }
+
+    return outcomes;
+  }
+
+  /**
+   * Returns strictly isolated standalone sessions (never enrolled in any board run).
+   */
+  getStandaloneSessions(): StandaloneSessionInfo[] {
+    const enrolledKeys = new Set(
+      this.store
+        .listAllBoundMembers()
+        .map((m) => m.participantKey)
+        .filter((k): k is string => Boolean(k)),
+    );
+
+    const standalone: StandaloneSessionInfo[] = [];
+    for (const [key, session] of this.observedSessions) {
+      if (key !== session.participantKey || enrolledKeys.has(session.participantKey)) {
+        continue;
+      }
+      const provider = this.providers.get(session.client);
+      standalone.push({
+        participantKey: session.participantKey,
+        client: session.client,
+        model: session.model ?? provider?.defaultModel ?? 'default',
+        projectName: session.projectName ?? 'workspace',
+        workspaceCwd: session.workspaceCwd ?? process.cwd(),
+        state: session.state,
+        isolatedFromBoards: true,
+        tokensTotal: session.tokensTotal ?? 0,
+        costMicrosUsd: session.costMicrosUsd ?? 0,
+        lastActiveAtMs: session.lastActiveAtMs ?? this.now(),
+      });
+    }
+
+    return standalone.sort((a, b) => b.lastActiveAtMs - a.lastActiveAtMs);
+  }
+
+  clearPendingForRun(runId: string): void {
+    for (const member of this.store.listMembers(runId)) {
+      if (member.participantKey) this.observedSessions.delete(`${runId}/${member.participantKey}`);
+    }
+  }
+
+  startRecovery(): void {
+    if (this.timer || this.closed) return;
+    const tick = () => {
+      try { this.recover(); }
+      catch (error) { process.emitWarning(String(error), 'WhiteboardOutboxRecovery'); }
+    };
+    this.timer = setInterval(tick, 1000);
+    this.timer.unref();
+    tick();
+  }
+
+  recover(runId?: string, roleId?: string): DoorbellNotifyOutcome[] {
+    if (this.closed) return [];
+    return this.store.listReadyOutbox(this.now(), runId, roleId).map(record => {
+      const result = this.dispatchOutboxRecord(record);
+      if (result.status === 'hold_confirm' || result.status === 'turn_budget_exceeded') {
+        this.onHold?.(record, result);
+      }
+      return result;
+    });
+  }
+
+  async drain(): Promise<void> {
+    while (this.inFlight.size) await Promise.all([...this.inFlight]);
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  dispatchOutboxRecord(record: OutboxRecord, options?: {countTowardAutonomousBudget?: boolean}): DoorbellNotifyOutcome {
+    if (this.closed) return {status:'deferred',reason:'closed'};
+    const {eventId,runId,roleId,targetSeq} = record;
+    const countBudget = options?.countTowardAutonomousBudget ?? record.countTowardAutonomousBudget;
+    const claim = this.store.withWriteTransaction(() => {
+      const now = this.now();
+      const demo = this.store.isDemoRun(runId);
+      if (!demo && !this.hasHostTransport) return { outcome: {status:'deferred',reason:'host_transport_unavailable'} as DoorbellNotifyOutcome };
+      const token = this.store.leaseOutboxRecord(eventId, now + 10000, now);
+      if (!token) return { outcome: {status:'skipped',reason:'already_leased_or_delivered'} as DoorbellNotifyOutcome };
+      const run = this.store.getRun(runId);
+      const member = this.store.getMember(runId,roleId);
+      if (!run || !member || run.status === 'completed' || run.status === 'archived' ||
+          member.doorbellSeq >= targetSeq || member.lastPulledSeq >= targetSeq || member.pointPulledSeqs.includes(targetSeq)) {
+        this.store.markOutboxDelivered(eventId,token,now);
+        return {outcome:{status:'skipped',reason:'already_handled_or_terminal'} as DoorbellNotifyOutcome};
+      }
+      const defer = (outcome:DoorbellNotifyOutcome) => {
+        this.store.releaseOutboxLease(eventId,token,now);
+        return {outcome};
+      };
+      if (run.status !== 'running') return defer({status:'deferred',reason:run.status});
+      const spawn = member.materialization === 'standby' || (member.materialization === 'spawning' && !member.participantKey);
+      const observed = member.participantKey ? (demo ? this.observedSessions.get(`${runId}/${member.participantKey}`) : undefined) ??
+        this.observedSessions.get(member.participantKey) : undefined;
+      if (!spawn && (!member.participantKey || member.sessionState !== 'idle' || !isVerifiedIdle(observed))) {
+        return defer({status:'deferred',reason:'requires_verified_idle'});
+      }
+      const defaultModel = this.providers.get('codex')?.defaultModel ?? 'gpt-6.2-astra';
+      if (spawn && this.platform === 'win32' && member.effectiveClient === 'codex' && member.effectiveModel && member.effectiveModel !== defaultModel) {
+        return defer({status:'hold_confirm',roleId,requestedModel:member.effectiveModel,defaultModel});
+      }
+      if (countBudget) {
+        const reservations = this.store.db.prepare("SELECT count(*) AS n FROM board_doorbell_outbox WHERE run_id=? AND event_id<>? AND status='leased' AND lease_until_ms>? AND count_toward_autonomous_budget=1")
+          .get(runId,eventId,now) as {n:number};
+        if (run.autonomousWakesSinceUser >= run.maxAutonomousTurns) return defer({status:'turn_budget_exceeded',roleId});
+        if (run.autonomousWakesSinceUser + reservations.n >= run.maxAutonomousTurns) return defer({status:'deferred',reason:'budget_reserved'});
+      }
+      const payload: DoorbellDeliveryPayload = {
+        eventId,runId,roleId,runTitle:run.title,participantKey:member.participantKey,
+        client:member.effectiveClient,model:this.resolveDeliveryModel(member),
+        codexLaunchMode:this.store.getRoleProfile(roleId)?.codexLaunchMode ?? 'auto',
+        workspaceCwd:member.workspaceCwd,throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq,
+        doorbellText:formatDoorbellText({runId,runTitle:run.title,roleId,throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq}),
+        isLazySpawn:spawn,
+      };
+      return {token, payload, demo};
+    });
+    if (claim.outcome) return claim.outcome;
+    const {token, payload} = claim;
+    const fail = () => {
+      if (this.closed) return;
+      this.store.withWriteTransaction(() => {
+        this.store.releaseOutboxLease(eventId, token, this.now());
+      });
+    };
+    const acknowledge = (result?: SpawnResult | void) => {
+      if (this.closed) return;
+      const now = this.now();
+      const changes = this.store.withWriteTransaction(():BoardDeltaEvent[] => {
+        if (!this.store.markOutboxDelivered(eventId,token,now)) return [];
+        const current = this.store.getMember(runId,roleId)!;
+        const run = this.store.getRun(runId)!;
+        if (countBudget) this.store.updateRun(runId,{autonomousWakesSinceUser:run.autonomousWakesSinceUser+1,updatedAtMs:now});
+        const member = this.store.updateMember(runId,roleId,{
+          doorbellSeq:Math.max(targetSeq,current.doorbellSeq),updatedAtMs:now,
+          ...(result ? {participantKey:result.participantKey, materialization:'bound' as const,sessionState:result.initialState ?? 'working',spawnRequestId:eventId} : {}),
+        });
+        const globalRevision = this.store.nextGlobalRevision();
+        return [
+          this.store.appendChange(runId,{type:'MemberUpdated',runId,globalRevision,timestampMs:now,member:stripStoredMemberMeta(member)},now),
+          this.store.appendChange(runId,{type:'DoorbellFired',runId,roleId,globalRevision,timestampMs:now,client:payload.client,model:payload.model,
+            throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq,doorbellText:payload.doorbellText,isLazySpawn:payload.isLazySpawn},now),
+        ];
+      });
+      for (const change of changes) this.emit(change);
+    };
+    try {
+      const adapter = claim.demo ? this.demoTransport : this.transport;
+      const delivery = payload.isLazySpawn ? adapter.spawnSession(payload) : adapter.enqueueDoorbell(payload);
+      if (isPromiseLike(delivery)) {
+        const task = Promise.resolve(delivery).then(acknowledge).catch(fail);
+        this.inFlight.add(task);
+        void task.finally(() => this.inFlight.delete(task)).catch(error => process.emitWarning(String(error)));
+        return {status:'deferred',reason:'awaiting_confirmation'};
+      }
+      acknowledge(delivery);
+      return {status:'fired',isLazySpawn:payload.isLazySpawn,payload};
+    } catch {
+      fail();
+      return {status:'deferred',reason:'transport_or_ack_failed'};
+    }
+  }
+
+  resolveDeliveryModel(
+    member: Pick<BoardRunMember, 'effectiveClient' | 'effectiveModel'>,
+  ): string | null {
+    const provider = this.providers.get(member.effectiveClient);
+    if (
+      member.effectiveClient === 'antigravity' ||
+      member.effectiveClient === 'deepseek'
+    ) {
+      return member.effectiveModel ?? provider?.defaultModel ?? null;
+    }
+    if (member.effectiveClient === 'codex' && this.platform === 'win32') {
+      return null;
+    }
+    return member.effectiveModel;
+  }
+
+}
