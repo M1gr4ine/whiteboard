@@ -7,6 +7,12 @@ dist/
 build/
 *.tsbuildinfo
 
+# Desktop release bundles & Tauri build artifacts
+release/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/resources/
+apps/desktop/src-tauri/gen/
+
 # SQLite databases & WAL sidecars
 *.sqlite
 *.sqlite-wal

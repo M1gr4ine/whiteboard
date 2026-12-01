@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>白板 · Whiteboard</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background-color: #0b0e14;
+        color: #e2e8f0;
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+          'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+
+      .stage {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background:
+          radial-gradient(
+            620px 360px at 50% 42%,
+            rgba(16, 185, 129, 0.08),
+            transparent 70%
+          ),
+          radial-gradient(
+            560px 320px at 56% 56%,
+            rgba(59, 130, 246, 0.09),
+            transparent 72%
+          ),
+          #0b0e14;
+      }
+
+      .card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 18px;
+        padding: 36px 44px;
+        border-radius: 20px;
+        background: rgba(15, 20, 30, 0.86);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+        max-width: 520px;
+        width: calc(100% - 48px);
+        text-align: center;
+      }
+
+      .logo-wrap {
+        position: relative;
+        width: 64px;
+        height: 64px;
+        display: grid;
+        place-items: center;
+      }
+
+      .logo-ring {
+        position: absolute;
+        inset: -8px;
+        border-radius: 22px;
+        border: 1.5px solid rgba(16, 185, 129, 0.35);
+        animation: ring-pulse 2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+        will-change: transform, opacity;
+      }
+
+      .title {
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        color: #f8fafc;
+      }
+
+      .title span {
+        color: #64748b;
+        font-weight: 400;
+        margin: 0 6px;
+      }
+
+      .status-row {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        padding: 7px 14px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(51, 65, 85, 0.65);
+        font-size: 13px;
+        color: #94a3b8;
+      }
+
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #10b981;
+        animation: dot-pulse 1.2s ease-in-out infinite;
+        will-change: transform, opacity;
+      }
+
+      .detail {
+        display: none;
+        width: 100%;
+        text-align: left;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        line-height: 1.55;
+        color: #fca5a5;
+        background: rgba(127, 29, 29, 0.22);
+        border: 1px solid rgba(248, 113, 113, 0.28);
+        border-radius: 10px;
+        padding: 12px 14px;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 220px;
+        overflow-y: auto;
+        user-select: text;
+      }
+
+      .is-error .logo-ring {
+        animation: none;
+        border-color: rgba(248, 113, 113, 0.45);
+        opacity: 0.8;
+      }
+
+      .is-error .status-row {
+        color: #fecaca;
+        border-color: rgba(248, 113, 113, 0.35);
+        background: rgba(127, 29, 29, 0.28);
+      }
+
+      .is-error .dot {
+        animation: none;
+        background: #f87171;
+      }
+
+      .is-error .detail {
+        display: block;
+      }
+
+      @keyframes ring-pulse {
+        0% {
+          transform: scale(0.94);
+          opacity: 0.55;
+        }
+        65% {
+          transform: scale(1.1);
+          opacity: 0;
+        }
+        100% {
+          transform: scale(1.1);
+          opacity: 0;
+        }
+      }
+
+      @keyframes dot-pulse {
+        0%,
+        100% {
+          transform: scale(0.85);
+          opacity: 0.5;
+        }
+        50% {
+          transform: scale(1.15);
+          opacity: 1;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="stage" class="stage">
+      <section class="card">
+        <div class="logo-wrap" aria-hidden="true">
+          <div class="logo-ring"></div>
+          <svg
+            width="64"
+            height="64"
+            viewBox="0 0 64 64"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <defs>
+              <linearGradient
+                id="bg"
+                x1="8"
+                y1="4"
+                x2="56"
+                y2="60"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stop-color="#172033" />
+                <stop offset="100%" stop-color="#0D121C" />
+              </linearGradient>
+              <linearGradient
+                id="plane"
+                x1="28"
+                y1="44"
+                x2="52"
+                y2="24"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stop-color="#10B981" />
+                <stop offset="100%" stop-color="#3B82F6" />
+              </linearGradient>
+            </defs>
+            <rect
+              x="2"
+              y="2"
+              width="60"
+              height="60"
+              rx="15"
+              fill="url(#bg)"
+              stroke="#26344E"
+              stroke-width="1.5"
+            />
+            <rect
+              x="11"
+              y="13"
+              width="12"
+              height="36"
+              rx="3.5"
+              fill="#111827"
+              stroke="#1F2937"
+            />
+            <rect x="13" y="16" width="8" height="3.5" rx="1.75" fill="#10B981" />
+            <rect x="13" y="23" width="8" height="8" rx="2" fill="#1E293B" />
+            <rect x="13" y="34" width="8" height="10" rx="2" fill="#1E293B" />
+
+            <rect
+              x="26"
+              y="13"
+              width="12"
+              height="36"
+              rx="3.5"
+              fill="#111827"
+              stroke="#1F2937"
+            />
+            <rect x="28" y="16" width="8" height="3.5" rx="1.75" fill="#3B82F6" />
+            <rect
+              x="28"
+              y="23"
+              width="8"
+              height="10"
+              rx="2"
+              fill="#1D4ED8"
+              fill-opacity="0.45"
+              stroke="#60A5FA"
+              stroke-width="0.9"
+            />
+            <rect x="28" y="36" width="8" height="8" rx="2" fill="#1E293B" />
+
+            <rect
+              x="41"
+              y="13"
+              width="12"
+              height="24"
+              rx="3.5"
+              fill="#111827"
+              stroke="#1F2937"
+            />
+            <rect x="43" y="16" width="8" height="3.5" rx="1.75" fill="#38BDF8" />
+            <rect x="43" y="23" width="8" height="9" rx="2" fill="#1E293B" />
+
+            <path
+              d="M32 45.5L53.5 34.5L44.5 53L41 46.2L32 45.5Z"
+              fill="url(#plane)"
+            />
+            <path d="M41 46.2L53.5 34.5" stroke="#E0F2FE" stroke-width="1.2" />
+          </svg>
+        </div>
+
+        <h1 class="title">白板<span>·</span>Whiteboard</h1>
+
+        <div class="status-row">
+          <span class="dot" id="status-dot"></span>
+          <span id="status-text">正在启动本地工作台引擎…</span>
+        </div>
+
+        <pre id="error-detail" class="detail"></pre>
+      </section>
+    </main>
+
+    <script>
+      window.__WHITEBOARD_SHOW_ERROR__ = function (title, detail) {
+        var stage = document.getElementById('stage');
+        var statusText = document.getElementById('status-text');
+        var errorDetail = document.getElementById('error-detail');
+        if (stage) stage.classList.add('is-error');
+        if (statusText) statusText.textContent = title || '本地服务启动失败';
+        if (errorDetail) {
+          errorDetail.textContent = detail || '请检查本地运行环境后重试。';
+        }
+      };
+    </script>
+  </body>
+</html>
