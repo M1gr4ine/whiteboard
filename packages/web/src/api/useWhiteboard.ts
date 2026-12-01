@@ -430,7 +430,7 @@ export function useWhiteboard() {
       if (res.ok) {
         selectedRunIdRef.current = res.run.runId;
         setSelectedRunIdState(res.run.runId);
-        showToast(`已创建需求「${res.run.title}」并写入 #1 规格卡`, 'emerald');
+        showToast(`已新建「${res.run.title}」`, 'emerald');
         await refreshAll(res.run.runId);
       }
       return res;
@@ -450,18 +450,15 @@ export function useWhiteboard() {
             res.code === 'UNREAD_BOARD_UPDATES' &&
             Array.isArray(res.unreadPosts)
           ) {
-            showToast(
-              `已拦截提前交活：先取阅 ${res.unreadPosts.length} 条未读看板更新 (#${res.lastPulledSeq})`,
-              'amber',
-            );
+            showToast(`还有 ${res.unreadPosts.length} 条新消息未读`, 'amber');
           } else {
-            showToast(res.message || '消息发送被协议拦截', 'amber');
+            showToast(res.message || '消息未能发送', 'amber');
           }
         }
         await refreshAll(runId);
         return res;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '发送消息失败', 'rose');
+        showToast(err instanceof Error ? err.message : '发送失败', 'rose');
         return null;
       }
     },
@@ -477,25 +474,18 @@ export function useWhiteboard() {
       try {
         const res = await whiteboardApi.editPost(runId, seq, text);
         if (!res.ok) {
-          if (
-            res.code === 'ALREADY_PULLED' &&
-            Array.isArray(res.pulledByRoleIds) &&
-            res.pulledByRoleIds.length > 0
-          ) {
-            showToast(
-              `#${seq} 已被 ${res.pulledByRoleIds.map((r) => `@${r}`).join(', ')} 取阅，请使用覆盖更新 (Supersede)`,
-              'amber',
-            );
+          if (res.code === 'ALREADY_PULLED') {
+            showToast('成员已读，请使用更新', 'amber');
           } else {
-            showToast(res.message || `无法原地修改 #${seq}`, 'amber');
+            showToast(res.message || '无法编辑该消息', 'amber');
           }
         } else {
-          showToast(`已原地修改 #${seq}（取阅前生效）`, 'emerald');
+          showToast('已保存修改', 'emerald');
         }
         await refreshAll(runId);
         return res;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : `修改 #${seq} 失败`, 'rose');
+        showToast(err instanceof Error ? err.message : '编辑失败', 'rose');
         return null;
       }
     },
@@ -515,17 +505,14 @@ export function useWhiteboard() {
             },
           }));
         } else if (res.code === 'ALREADY_PULLED') {
-          showToast(
-            `#${seq} 已被取阅，无法原地撤回，请发送覆盖更新 (Supersede)`,
-            'amber',
-          );
+          showToast('成员已读，无法撤回', 'amber');
         } else {
-          showToast(res.message || `无法撤回 #${seq}`, 'amber');
+          showToast(res.message || '无法撤回', 'amber');
         }
         await refreshAll(runId);
         return res;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : `撤回 #${seq} 失败`, 'rose');
+        showToast(err instanceof Error ? err.message : '撤回失败', 'rose');
         return null;
       }
     },
@@ -545,14 +532,14 @@ export function useWhiteboard() {
             delete map[seq];
             return { ...prev, [runId]: map };
           });
-          showToast(`已撤销撤回，#${seq} 恢复可见`, 'emerald');
+          showToast('已恢复消息', 'emerald');
         } else {
-          showToast(res.message || `无法撤销 #${seq} 撤回`, 'amber');
+          showToast(res.message || '已超过撤销时间', 'amber');
         }
         await refreshAll(runId);
         return res;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : `撤销 #${seq} 失败`, 'rose');
+        showToast(err instanceof Error ? err.message : '撤销失败', 'rose');
         return null;
       }
     },
@@ -564,19 +551,17 @@ export function useWhiteboard() {
       try {
         const res = await whiteboardApi.pullBoard(runId, { asRoleId: roleId });
         if (res.ok) {
-          if (res.lastPulledSeq > res.prevLastPulledSeq) {
-            showToast(
-              `@${roleId} 主动取阅至 #${res.lastPulledSeq}（未打断运行中回合）`,
-              'info',
-            );
-          } else {
-            showToast(`@${roleId} 已处于最新取阅位置 #${res.lastPulledSeq}`, 'info');
-          }
+          showToast(
+            res.lastPulledSeq > res.prevLastPulledSeq
+              ? `${roleId} 已读最新消息`
+              : `${roleId} 已读全部消息`,
+            'info',
+          );
         }
         await refreshAll(runId);
         return res;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : `@${roleId} 取阅失败`, 'rose');
+        showToast(err instanceof Error ? err.message : '同步失败', 'rose');
         return null;
       }
     },
@@ -598,28 +583,19 @@ export function useWhiteboard() {
           surface,
         });
         if (res.ok) {
-          const replySeq = res.replyPost?.seq ?? res.resolution?.replySeq;
-          showToast(
-            replySeq
-              ? `✓ 已在 #${replySeq} 拍板 · 后台自驱已自动续跑`
-              : '✓ 已完成拍板 · 后台自驱已自动续跑',
-            'emerald',
-          );
+          showToast('已提交选择', 'emerald');
         } else {
-          const resolvedSeq = res.existingResolution?.replySeq ?? res.replySeq;
-          if (res.code === 'DECISION_ALREADY_RESOLVED' && resolvedSeq) {
-            showToast(
-              `该决策已在 #${resolvedSeq} 完成拍板（单赢家并发保护）`,
-              'amber',
-            );
-          } else {
-            showToast(res.message || '拍板请求未生效', 'amber');
-          }
+          showToast(
+            res.code === 'DECISION_ALREADY_RESOLVED'
+              ? '该决策已处理'
+              : res.message || '提交未生效',
+            'amber',
+          );
         }
         await refreshAll(selectedRunIdRef.current ?? runId);
         return res;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '拍板提交失败', 'rose');
+        showToast(err instanceof Error ? err.message : '提交失败', 'rose');
         return null;
       }
     },
@@ -634,12 +610,12 @@ export function useWhiteboard() {
       try {
         const res = await whiteboardApi.updateRole(roleId, patch);
         if (res.ok) {
-          showToast(`已更新 @${roleId} 配置`, 'emerald');
+          showToast('已保存配置', 'emerald');
           await refreshAll();
         }
         return res;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : `更新 @${roleId} 失败`, 'rose');
+        showToast(err instanceof Error ? err.message : '保存失败', 'rose');
         return null;
       }
     },
@@ -675,16 +651,24 @@ export function useWhiteboard() {
         if (res.runDetail) {
           setActiveRunDetail(res.runDetail);
         }
+        const demoLabel: Record<DemoAction, string> = {
+          pull: '已同步阅读进度',
+          join: '已推进并行阶段',
+          decision: '已发起待确认决策',
+          flight: '已发送交接消息',
+          timeliness: '已演示编辑与更新',
+          reset: '已重置演示数据',
+        };
         showToast(
-          res.summary || `已完成演示动作 ${action}`,
+          demoLabel[action],
           action === 'reset' ? 'info' : 'emerald',
-          3800,
+          2800,
         );
         await refreshAll(res.runId ?? selectedRunIdRef.current);
         return res;
       } catch (err) {
         showToast(
-          err instanceof Error ? err.message : `演示操作 ${action} 失败`,
+          err instanceof Error ? err.message : '操作失败',
           'rose',
         );
         return null;

@@ -631,6 +631,49 @@ function prepareRustAndMsvcEnv() {
   return { cargoExe, env };
 }
 
+function cleanupStaleParkedBinaries() {
+  const releaseParent = path.dirname(RELEASE_DIR);
+  if (!fs.existsSync(releaseParent)) return;
+  for (const name of fs.readdirSync(releaseParent)) {
+    if (!name.startsWith('.Whiteboard-prev-')) continue;
+    try {
+      fs.rmSync(path.join(releaseParent, name), { force: true });
+    } catch {
+      // Still running; will be cleaned on a future build after user closes old window.
+    }
+  }
+}
+
+function copyFileSafe(src, dst, label, allowWindowsHotSwap = false) {
+  try {
+    fs.copyFileSync(src, dst);
+    return;
+  } catch (err) {
+    if (err && (err.code === 'EBUSY' || err.code === 'EPERM')) {
+      if (allowWindowsHotSwap && process.platform === 'win32' && fs.existsSync(dst)) {
+        const parked = path.join(
+          path.dirname(RELEASE_DIR),
+          `.Whiteboard-prev-${Date.now()}.exe`,
+        );
+        try {
+          fs.renameSync(dst, parked);
+          fs.copyFileSync(src, dst);
+          console.log(
+            `[release] 检测到旧版 ${label} 正在运行，已安全热替换为新版（旧镜像暂存至 ${path.relative(REPO_ROOT, parked)}，关闭旧窗口后将自动清理）`,
+          );
+          return;
+        } catch {
+          // Fall through to helpful error below
+        }
+      }
+      throw new Error(
+        `无法覆盖 ${label} (${dst}): 文件正被占用。请先关闭正在运行的 Whiteboard.exe 后重试。`,
+      );
+    }
+    throw err;
+  }
+}
+
 function assemblePortableRelease() {
   console.log('\n==> 组装独立便携桌面端 release/Whiteboard/');
   const exeName = process.platform === 'win32' ? 'Whiteboard.exe' : 'Whiteboard';
@@ -639,31 +682,37 @@ function assemblePortableRelease() {
     throw new Error(`未找到编译产物: ${builtExe}`);
   }
 
-  fs.rmSync(RELEASE_DIR, { recursive: true, force: true });
+  cleanupStaleParkedBinaries();
   fs.mkdirSync(path.join(RELEASE_RESOURCES_DIR, 'server'), { recursive: true });
-  fs.mkdirSync(path.join(RELEASE_RESOURCES_DIR, 'web'), { recursive: true });
   fs.mkdirSync(path.join(RELEASE_RESOURCES_DIR, 'runtime'), { recursive: true });
 
   const dstExe = path.join(RELEASE_DIR, exeName);
-  fs.copyFileSync(builtExe, dstExe);
+  copyFileSafe(builtExe, dstExe, exeName, true);
 
-  fs.copyFileSync(
+  copyFileSafe(
     path.join(RESOURCES_SERVER_DIR, 'whiteboard-server.mjs'),
     path.join(RELEASE_RESOURCES_DIR, 'server', 'whiteboard-server.mjs'),
+    'whiteboard-server.mjs',
   );
-  fs.copyFileSync(
+  copyFileSafe(
     path.join(RESOURCES_SERVER_DIR, 'whiteboard-mcp.mjs'),
     path.join(RELEASE_RESOURCES_DIR, 'server', 'whiteboard-mcp.mjs'),
+    'whiteboard-mcp.mjs',
   );
-  fs.cpSync(
-    RESOURCES_WEB_DIR,
-    path.join(RELEASE_RESOURCES_DIR, 'web'),
-    { recursive: true },
-  );
+
+  const releaseWebDir = path.join(RELEASE_RESOURCES_DIR, 'web');
+  fs.rmSync(releaseWebDir, { recursive: true, force: true });
+  fs.mkdirSync(releaseWebDir, { recursive: true });
+  fs.cpSync(RESOURCES_WEB_DIR, releaseWebDir, { recursive: true });
 
   const runtimeName = process.platform === 'win32' ? 'node.exe' : 'node';
   const dstNode = path.join(RELEASE_RESOURCES_DIR, 'runtime', runtimeName);
-  fs.copyFileSync(process.execPath, dstNode);
+  const srcNodeSize = fs.statSync(process.execPath).size;
+  const needCopyNode =
+    !fs.existsSync(dstNode) || fs.statSync(dstNode).size !== srcNodeSize;
+  if (needCopyNode) {
+    copyFileSafe(process.execPath, dstNode, runtimeName);
+  }
 
   return {
     exePath: dstExe,

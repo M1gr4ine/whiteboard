@@ -2,11 +2,140 @@
 
 mod sidecar;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use tauri::{AppHandle, Manager, RunEvent, Url};
+use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, RunEvent, State, Url};
 
 use crate::sidecar::SidecarManager;
+
+const NORMAL_WIDTH: f64 = 1360.0;
+const NORMAL_HEIGHT: f64 = 860.0;
+const NORMAL_MIN_WIDTH: f64 = 960.0;
+const NORMAL_MIN_HEIGHT: f64 = 620.0;
+
+const HUD_WIDTH: f64 = 440.0;
+const HUD_COLLAPSED_HEIGHT: f64 = 68.0;
+const HUD_EXPANDED_HEIGHT: f64 = 436.0;
+const HUD_MIN_WIDTH: f64 = 320.0;
+const HUD_MIN_HEIGHT: f64 = 56.0;
+const HUD_TOP_MARGIN_LOGICAL: f64 = 14.0;
+
+struct HudModeState {
+    in_hud: Mutex<bool>,
+}
+
+impl HudModeState {
+    fn new() -> Self {
+        Self {
+            in_hud: Mutex::new(false),
+        }
+    }
+}
+
+#[tauri::command]
+fn set_hud_mode(
+    window: tauri::WebviewWindow,
+    hud_state: State<'_, HudModeState>,
+    hud: bool,
+    expanded: bool,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<(), String> {
+    let mut in_hud = hud_state.in_hud.lock().unwrap_or_else(|e| e.into_inner());
+
+    if hud {
+        let target_w = width
+            .filter(|v| v.is_finite() && *v >= HUD_MIN_WIDTH)
+            .unwrap_or(HUD_WIDTH);
+        let default_h = if expanded {
+            HUD_EXPANDED_HEIGHT
+        } else {
+            HUD_COLLAPSED_HEIGHT
+        };
+        let target_h = height
+            .filter(|v| v.is_finite() && *v >= HUD_MIN_HEIGHT)
+            .unwrap_or(default_h);
+
+        let entering_hud = !*in_hud;
+
+        if entering_hud && window.is_maximized().unwrap_or(false) {
+            let _ = window.unmaximize();
+        }
+
+        // Lower minimum size BEFORE shrinking the window so Win32 never clamps to 960x620.
+        window
+            .set_min_size(Some(LogicalSize::new(HUD_MIN_WIDTH, HUD_MIN_HEIGHT)))
+            .map_err(|err| format!("set_min_size failed: {err}"))?;
+
+        if entering_hud {
+            window
+                .set_decorations(false)
+                .map_err(|err| format!("set_decorations(false) failed: {err}"))?;
+            window
+                .set_always_on_top(true)
+                .map_err(|err| format!("set_always_on_top(true) failed: {err}"))?;
+            window
+                .set_resizable(false)
+                .map_err(|err| format!("set_resizable(false) failed: {err}"))?;
+        }
+
+        window
+            .set_size(LogicalSize::new(target_w, target_h))
+            .map_err(|err| format!("set_size(hud) failed: {err}"))?;
+
+        let active_monitor = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.primary_monitor().ok().flatten());
+
+        if let Some(monitor) = active_monitor {
+            let scale = monitor.scale_factor();
+            let work = monitor.work_area();
+            let phys_w = (target_w * scale).round() as i32;
+            let phys_h = (target_h * scale).round() as i32;
+
+            if entering_hud {
+                let x = work.position.x + ((work.size.width as i32 - phys_w) / 2).max(0);
+                let y = work.position.y + (HUD_TOP_MARGIN_LOGICAL * scale).round() as i32;
+                let _ = window.set_position(PhysicalPosition::new(x, y));
+            } else if let Ok(pos) = window.outer_position() {
+                // Keep user's dragged HUD position, clamping gently if expanding past work-area bottom.
+                let work_bottom = work.position.y + work.size.height as i32;
+                let margin = (HUD_TOP_MARGIN_LOGICAL * scale).round() as i32;
+                if pos.y + phys_h > work_bottom - margin {
+                    let clamped_y = (work_bottom - phys_h - margin).max(work.position.y + margin);
+                    let _ = window.set_position(PhysicalPosition::new(pos.x, clamped_y));
+                }
+            }
+        }
+
+        *in_hud = true;
+    } else {
+        window
+            .set_always_on_top(false)
+            .map_err(|err| format!("set_always_on_top(false) failed: {err}"))?;
+        window
+            .set_decorations(true)
+            .map_err(|err| format!("set_decorations(true) failed: {err}"))?;
+        window
+            .set_resizable(true)
+            .map_err(|err| format!("set_resizable(true) failed: {err}"))?;
+        window
+            .set_min_size(Some(LogicalSize::new(NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)))
+            .map_err(|err| format!("set_min_size(normal) failed: {err}"))?;
+        window
+            .set_size(LogicalSize::new(NORMAL_WIDTH, NORMAL_HEIGHT))
+            .map_err(|err| format!("set_size(normal) failed: {err}"))?;
+        window
+            .center()
+            .map_err(|err| format!("center failed: {err}"))?;
+
+        *in_hud = false;
+    }
+
+    Ok(())
+}
 
 fn js_string_literal(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
@@ -67,6 +196,8 @@ fn main() {
 
     let app = tauri::Builder::default()
         .manage(sidecar)
+        .manage(HudModeState::new())
+        .invoke_handler(tauri::generate_handler![set_hud_mode])
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let manager = sidecar_for_setup.clone();

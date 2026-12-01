@@ -1,0 +1,383 @@
+import { useState } from 'react';
+import { motion } from 'motion/react';
+import { Check, Loader2 } from 'lucide-react';
+import type { BoardDecisionSpec, ClientKind } from '@whiteboard/protocol';
+import { AgentBotAvatar } from '../../hud-bots';
+
+export interface InlineDecisionCardProps {
+  seq: number;
+  decision: BoardDecisionSpec;
+  speakerName: string;
+  authorClient: ClientKind | string;
+  timeLabel?: string;
+  isLight: boolean;
+  reducedMotion: boolean;
+  onAnswerDecision: (
+    seq: number,
+    selectedOptionIds: string[],
+    freeformText?: string,
+  ) => Promise<unknown>;
+}
+
+export function InlineDecisionCard({
+  seq,
+  decision,
+  speakerName,
+  authorClient,
+  timeLabel,
+  isLight,
+  reducedMotion,
+  onAnswerDecision,
+}: InlineDecisionCardProps) {
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    const rec = decision.options.find((o) => o.recommended);
+    return decision.multiSelect && rec ? [rec.id] : [];
+  });
+  const [freeform, setFreeform] = useState('');
+  const [submittingKey, setSubmittingKey] = useState<string | null>(null);
+  const [rippleState, setRippleState] = useState<{
+    key: string;
+    tick: number;
+  } | null>(null);
+
+  const resolution = decision.resolution;
+  const isResolved = Boolean(resolution);
+  const chosenSet = new Set(resolution?.selectedOptionIds ?? []);
+
+  const chosenLabels = decision.options
+    .filter((o) => chosenSet.has(o.id))
+    .map((o) => o.label);
+
+  const submitAnswer = async (optionIds: string[], triggerKey: string) => {
+    if (isResolved || submittingKey) return;
+    setSubmittingKey(triggerKey);
+    setRippleState((prev) => ({
+      key: triggerKey,
+      tick: (prev?.tick ?? 0) + 1,
+    }));
+    try {
+      await onAnswerDecision(
+        seq,
+        optionIds,
+        freeform.trim() ? freeform.trim() : undefined,
+      );
+    } finally {
+      setSubmittingKey(null);
+    }
+  };
+
+  const handleOptionClick = (optionId: string) => {
+    if (isResolved || submittingKey) return;
+    if (decision.multiSelect) {
+      setSelectedIds((prev) =>
+        prev.includes(optionId)
+          ? prev.filter((id) => id !== optionId)
+          : [...prev, optionId],
+      );
+    } else {
+      void submitAnswer([optionId], optionId);
+    }
+  };
+
+  return (
+    <div
+      className="mt-1.5 overflow-hidden rounded-[20px] p-4"
+      style={{
+        backgroundColor: isResolved
+          ? 'var(--md-sys-color-surface-container-low)'
+          : 'var(--md-sys-color-surface-container-high)',
+        border: '1px solid var(--md-sys-color-outline-variant)',
+        boxShadow: isResolved
+          ? 'var(--md-sys-elevation-level0)'
+          : 'var(--md-sys-elevation-level1)',
+      }}
+    >
+      {/* Header: animated AgentBotAvatar + speaker + calm state chip */}
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[16px]"
+            style={{
+              backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+              border: '1px solid var(--md-sys-color-outline-variant)',
+            }}
+          >
+            <AgentBotAvatar
+              client={authorClient}
+              size={24}
+              activity={isResolved ? 'done' : 'waiting'}
+              light={isLight}
+              reducedMotion={reducedMotion}
+            />
+          </div>
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className="truncate text-[13px] font-medium"
+              style={{ color: 'var(--md-sys-color-on-surface)' }}
+            >
+              {speakerName}
+            </span>
+            {timeLabel ? (
+              <span
+                className="shrink-0 text-[11.5px]"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                {timeLabel}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <span
+          className="shrink-0 rounded-[8px] px-2 py-0.5 text-[11px] font-medium"
+          style={{
+            backgroundColor: isResolved
+              ? 'var(--m3-status-done-container)'
+              : 'var(--m3-status-waiting-container)',
+            color: isResolved
+              ? 'var(--m3-status-done)'
+              : 'var(--m3-status-waiting)',
+          }}
+        >
+          {isResolved ? '已确认' : '待确认'}
+        </span>
+      </div>
+
+      {/* Question & short context */}
+      <h4
+        className="mt-3 text-[14.5px] font-medium leading-snug"
+        style={{ color: 'var(--md-sys-color-on-surface)' }}
+      >
+        {decision.question}
+      </h4>
+      {decision.whyAsking ? (
+        <p
+          className="mt-1 text-[13px] leading-relaxed"
+          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+        >
+          {decision.whyAsking}
+        </p>
+      ) : null}
+
+      {/* Selectable option rows — unchosen options fold cleanly once resolved */}
+      <div className="mt-3 space-y-2">
+        {decision.options.map((opt) => {
+          const isChosen = chosenSet.has(opt.id);
+          const isMultiSelected = selectedIds.includes(opt.id);
+          const collapseOut = isResolved && !isChosen;
+          const isBusy = submittingKey === opt.id;
+          const showRipple = rippleState?.key === opt.id && !reducedMotion;
+
+          return (
+            <div
+              key={opt.id}
+              className="wb-accordion"
+              data-collapsed={collapseOut ? 'true' : 'false'}
+              style={{ opacity: collapseOut ? 0 : 1 }}
+              aria-hidden={collapseOut}
+            >
+              <div className="wb-accordion-inner">
+                <motion.button
+                  type="button"
+                  disabled={isResolved || Boolean(submittingKey)}
+                  whileTap={
+                    !isResolved && !reducedMotion ? { scale: 0.985 } : undefined
+                  }
+                  transition={{ duration: 0.08 }}
+                  onClick={() => handleOptionClick(opt.id)}
+                  className="m3-interactive relative flex w-full items-start justify-between gap-3 overflow-hidden rounded-[14px] px-3.5 py-2.5 text-left"
+                  style={{
+                    backgroundColor: isChosen
+                      ? 'var(--m3-status-done-container)'
+                      : isMultiSelected
+                        ? 'var(--md-sys-color-secondary-container)'
+                        : 'var(--md-sys-color-surface-container-lowest)',
+                    border: `1px solid ${
+                      isChosen
+                        ? 'var(--m3-status-done)'
+                        : isMultiSelected
+                          ? 'var(--md-sys-color-primary)'
+                          : 'var(--md-sys-color-outline-variant)'
+                    }`,
+                  }}
+                >
+                  {/* GPU-only ripple ring (scale 0.5 -> 1.45, opacity -> 0, 280ms) */}
+                  {showRipple && (
+                    <motion.span
+                      key={`ripple-${rippleState.tick}`}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute left-1/2 top-1/2 h-24 w-24 -translate-x-1/2 -translate-y-1/2 rounded-[48px]"
+                      style={{
+                        border: '2px solid var(--md-sys-color-primary)',
+                        backgroundColor: 'var(--md-sys-color-primary-container)',
+                      }}
+                      initial={{ scale: 0.5, opacity: 0.72 }}
+                      animate={{ scale: 1.45, opacity: 0 }}
+                      transition={{
+                        duration: 0.28,
+                        ease: [0.22, 1, 0.36, 1],
+                      }}
+                    />
+                  )}
+
+                  <div className="relative min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className="text-[13.5px] font-medium leading-snug"
+                        style={{
+                          color: isChosen
+                            ? 'var(--m3-status-done)'
+                            : isMultiSelected
+                              ? 'var(--md-sys-color-on-secondary-container)'
+                              : 'var(--md-sys-color-on-surface)',
+                        }}
+                      >
+                        {opt.label}
+                      </span>
+
+                      {opt.recommended && !isResolved && (
+                        <span
+                          className="rounded-[6px] px-1.5 py-0.5 text-[10.5px] font-medium"
+                          style={{
+                            backgroundColor:
+                              'var(--md-sys-color-secondary-container)',
+                            color: 'var(--md-sys-color-on-secondary-container)',
+                          }}
+                        >
+                          推荐
+                        </span>
+                      )}
+                    </div>
+
+                    {opt.description ? (
+                      <p
+                        className="mt-0.5 text-[12.5px] leading-snug"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {opt.description}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  {/* Subtle trailing state icon */}
+                  <div className="relative mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center">
+                    {isBusy ? (
+                      <Loader2
+                        size={15}
+                        className="wb-animate-spin"
+                        style={{ color: 'var(--md-sys-color-primary)' }}
+                      />
+                    ) : isChosen ? (
+                      <Check
+                        size={16}
+                        strokeWidth={2.5}
+                        style={{ color: 'var(--m3-status-done)' }}
+                      />
+                    ) : decision.multiSelect ? (
+                      <span
+                        className="flex h-4 w-4 items-center justify-center rounded-[4px]"
+                        style={{
+                          backgroundColor: isMultiSelected
+                            ? 'var(--md-sys-color-primary)'
+                            : 'transparent',
+                          border: `1.5px solid ${
+                            isMultiSelected
+                              ? 'var(--md-sys-color-primary)'
+                              : 'var(--md-sys-color-outline)'
+                          }`,
+                          color: 'var(--md-sys-color-on-primary)',
+                        }}
+                      >
+                        {isMultiSelected ? (
+                          <Check size={11} strokeWidth={3} />
+                        ) : null}
+                      </span>
+                    ) : null}
+                  </div>
+                </motion.button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Freeform input / multi-select confirm */}
+      {!isResolved && (decision.freeformAllowed || decision.multiSelect) ? (
+        <div className="mt-3 flex items-center gap-2">
+          {decision.freeformAllowed ? (
+            <input
+              type="text"
+              value={freeform}
+              onChange={(e) => setFreeform(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  (freeform.trim() || selectedIds.length > 0)
+                ) {
+                  e.preventDefault();
+                  void submitAnswer(selectedIds, '__freeform__');
+                }
+              }}
+              placeholder="补充说明…"
+              className="flex-1 rounded-[12px] px-3 py-2 text-[13px] outline-none"
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
+                color: 'var(--md-sys-color-on-surface)',
+                border: '1px solid var(--md-sys-color-outline-variant)',
+              }}
+            />
+          ) : null}
+
+          <button
+            type="button"
+            disabled={
+              Boolean(submittingKey) ||
+              (selectedIds.length === 0 && !freeform.trim())
+            }
+            onClick={() => void submitAnswer(selectedIds, '__confirm__')}
+            className="m3-interactive shrink-0 rounded-[18px] px-4 py-2 text-[13px] font-medium disabled:opacity-40"
+            style={{
+              backgroundColor: 'var(--md-sys-color-primary)',
+              color: 'var(--md-sys-color-on-primary)',
+            }}
+          >
+            {submittingKey ? '提交中…' : '确认'}
+          </button>
+        </div>
+      ) : null}
+
+      {/* Calm resolved summary line */}
+      {isResolved && resolution ? (
+        <motion.div
+          initial={reducedMotion ? false : { opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: reducedMotion ? 0 : 0.2 }}
+          className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[12.5px]"
+          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+        >
+          <Check
+            size={14}
+            strokeWidth={2.4}
+            style={{ color: 'var(--m3-status-done)' }}
+          />
+          <span>
+            已选择：
+            <strong
+              className="font-medium"
+              style={{ color: 'var(--md-sys-color-on-surface)' }}
+            >
+              {chosenLabels.length > 0
+                ? chosenLabels.join('、')
+                : resolution.freeformText || '已确认'}
+            </strong>
+          </span>
+          {chosenLabels.length > 0 && resolution.freeformText ? (
+            <span>· {resolution.freeformText}</span>
+          ) : null}
+        </motion.div>
+      ) : null}
+    </div>
+  );
+}

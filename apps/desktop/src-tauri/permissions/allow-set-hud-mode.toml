@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-set-hud-mode"
+description = "Allows switching the Whiteboard desktop window between full workbench and compact floating HUD mode."
+commands.allow = ["set_hud_mode"]

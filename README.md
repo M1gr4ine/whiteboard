@@ -1,12 +1,12 @@
 # 白板 · Whiteboard
 
-**白板（Whiteboard）** 是一款从零设计、无历史包袱的跨客户端多智能体协作桌面工作台——集 **独立桌面客户端（`Whiteboard.exe`）**、**按需求隔离的任务看板（Kanban）+ 群聊流（Group Chat）**、**跨项目总调度台（Master Dispatcher）**、**屏幕边缘悬浮 HUD 拍板卡** 与 **`<10ms` 标准输入输出 MCP 服务端** 于一体。
+**白板（Whiteboard）** 是一款跨客户端多智能体协作桌面应用，集 **独立桌面客户端（`Whiteboard.exe`）**、**Material Design 3 双栏群聊工作台**、**一键切换的紧凑原生悬浮 HUD 模式** 与 **`<10ms` stdio MCP 服务端** 于一体。
 
-彻底摒弃旧式点对点 1:1 盲推消息与中途强插（`steer`）设计，围绕三条核心原则构建真实软件工程多角色协作体验：
+摒弃旧式点对点 1:1 盲推消息与中途强插（`steer`）设计，围绕三条核心原则组织多角色软件工程协作：
 
-1. **严格按需建群，普通会话零打扰**：你在 Claude Code、Codex、Antigravity、DeepSeek、Pi 或 OpenCode 中的日常单聊会话完全隔离，永不自动闯入看板；仅当通过 `board_start_run` 或「+ 新建需求」主动发起一个需求时，才为该需求创建独立的协作运行实例（`WorkflowRun`）。
-2. **消息留看板，按检查点主动取阅（Pull-on-Demand）**：工作中的 Agent 不被强行打断推理链，而是在自然节点调用 `board_read` 取阅最新上下文；只要目标角色尚未取阅，你在看板中补充的说明始终支持就地**编辑**与**撤回**——哪怕轻量提醒门铃（Doorbell）已入队也不影响修改权。
-3. **平时静默自驱，遇分歧一键拍板**：角色间的常规交接在后台静默流转不刷屏；只有出现真正拿不准的架构分歧、阶段门禁或预算上限时，才通过 `board_ask_user` 在**跨项目总调度台**与**屏幕边缘悬浮 HUD 刘海**弹出结构化决策卡，一键盖章即原子回传、自动续跑。
+1. **严格按需建群，普通会话零打扰**：你在 Claude Code、Codex、Antigravity、DeepSeek、Pi 或 OpenCode 中的日常单聊会话完全隔离，永不自动进入白板；仅当通过 `board_start_run` 或「+ 新建会话」主动发起需求时，才创建该需求独立的协作运行实例（`WorkflowRun`）。
+2. **消息留白板，按检查点主动取阅（Pull-on-Demand）**：工作中的 Agent 不被强行打断推理链，而是在自然检查点调用 `board_read` 取阅最新上下文；只要目标角色尚未取阅，补充说明始终支持就地**编辑**与**撤回**——哪怕无正文门铃（Doorbell）已入队也不影响修改权。
+3. **平时静默自驱，遇分歧一键拍板**：常规角色交接在后台静默推进；只有出现真正拿不准的架构分歧或阶段门禁时，才通过 `board_ask_user` 在群聊与紧凑悬浮 HUD 中弹出决策卡，点击选项即原子落库并继续推进。
 
 ---
 
@@ -36,30 +36,26 @@ pnpm.cmd run build:exe
 
 ---
 
-## 界面架构：四区主工作台、总调度台与 5 组 GPU 动效
+## 界面设计：Material Design 3 极简双栏、Agent HUD 动态角色与原生 HUD 模式
 
-### 1. 四区工作台与跨项目「⚡ 总调度台」
+### 1. 极简双栏主窗口（项目 → 会话 → 群聊）
 
-默认适配 `1360×860` 桌面尺寸（最小支持 `960×620`），提供 **Obsidian Studio 暗色主题（默认）** 与 **Paper Whiteboard 亮色主题** 一键切换：
+采用经过 WCAG 对比度校验的 **Material Design 3** 暗色（默认）与亮色主题，克制留白、去除冗余看板列与营销标签：
 
-- **左区 · 项目与全局视图导航栏**：置顶 **`⚡ 全部 · 总调度台`**（实时角标提示 `[N 待拍]`），下方按项目归类需求（如 `whiteboard`、`agent-hud-open`、`n9b-harness`），底部收纳 `配额与用量 (Usage)`、`本机全部会话 (Sessions)` 与 `岗位与工作流设置`。
-- **中区 · 需求运行列表与 3 步发车面板**：按状态筛选（`全部 | 进行中 | 待拍板 | 已交付`），每张需求卡聚合阶段进度、累计 Token 与估算成本；点击 `+ 新建需求` 仅需「选项目 → 选工作流预设（实时显示各角色模型能力与余量）→ 填需求说明」即可发车。
-- **右区 · 同屏「任务看板 + 协作群聊」双栏工作区**：宽屏默认分屏联动，顶部支持 `[分屏 | 看板 | 群聊]` 切换，上方呈现阶段流水线与并行汇合电路，下方左侧展示各阶段角色状态卡，右侧呈现 `#1` 置顶需求规格与按需取阅群聊流。
-- **跨项目「⚡ 总调度台」三泳道**：
-  - **泳道 1 · 待你拍板（Needs Decision）**：跨项目聚合全部待决卡片，原地一键拍板即触发原子落库与后台续跑。
-  - **泳道 2 · 后台自驱推进中（Running Autonomously）**：展示活跃需求阶段、当前工作角色、自驱轮次预算与各模型实时配额条。
-  - **泳道 3 · 今日已交付（Completed Today）**：汇总交付结论、Token 与成本，点击可随时回溯完整看板与群聊审计记录。
-- **顶部悬浮 HUD 刘海预览与 Demo 导演条**：空闲时安静收拢在顶部中央，收到新的 `board_ask_user` 决策请求时丝滑展开一键拍板卡；底部内置 100% 驱动真实 SQLite WAL + SSE 引擎的演示触发器（`① 取阅滑行` / `② 并行汇合` / `③ HUD 拍板卡` / `④ 跨栏纸飞机` / `⑤ 编辑撤回覆盖` / `↺ 重置演示数据`）。
+- **左侧导航抽屉（项目与会话）**：只保留「按项目归类的协作会话」与「+ 新建会话」入口，点击任意会话即直达该需求的协作群聊；底部收敛为两个干净入口：**切换 HUD 模式** 与 **设置（`⌘,` / `Ctrl+,`）**。
+- **右侧群聊主工作区**：顶部紧凑展示当前需求标题、阶段进度与成员状态，主体为以简讯（Brief）为核心的多智能体群聊流，搭载移植自 **Agent HUD 原版引擎** 的动态 Canvas 角色头像（`<AgentBotAvatar>`）与右侧按需取阅游标轨（`Pull-Horizon`）：
+  - 未被取阅的补充说明支持就地 **编辑**、**撤回**（含 5 秒撤销条）；当角色调用 `board_read` 后，游标顺滑滑过该消息并切换为 **覆盖更新（Supersede）**，旧版本自动收拢为可展开的折叠行。
+  - 遇到 `board_ask_user` 时在消息流内呈现沉静的 M3 决策卡，一键拍板即原子提交。
+- **统一设置页（`设置`）**：将所有辅助能力收敛为四个标签页——**角色与模型**（启用/切换岗位、查看 Windows Codex 默认模型 `gpt-6.2-astra` 等真实能力）、**用量与会话**（各客户端动态机器人 + `UsageRing` 余量环，以及独立未入会单聊会话的隔离视图）、**外观**（暗色 / 亮色与减弱动效）、**调试**（内置驱动真实 SQLite WAL + SSE 的演练触发器）。
 
-### 2. 五组零 `filter` GPU 合成层动效
+### 2. 一键切换紧凑原生 HUD 模式
 
-严格遵循 **零 `filter` GPU 动画铁律**：全站动画**绝不**修改 CSS `filter`、`backdrop-filter` 或 `box-shadow` 模糊半径，仅驱动合成器友好属性（`transform`、`opacity`、`clip-path`、SVG `stroke-dashoffset`、`grid-template-rows`），并完整兼容系统 `prefers-reduced-motion` 及顶栏实时减弱动效开关：
+点击导航栏 **HUD 模式**，Tauri 桌面窗口通过原生 `set_hud_mode` 指令立即收缩为 `440px` 宽的无边框置顶胶囊悬浮条停靠在屏幕顶部中央（按 `Esc` 或点击 `返回` 随时恢复 `1360×860` 主窗口）：
 
-1. **按需取阅地平线滑行（Pull-Horizon Glide）**：群聊右侧轨道的 `18px` 角色游标随 `board_read` 平滑滑过已读帖子（`340ms`），被扫过卡片掠过微光扫掠（`360ms`），状态徽章从 `📌 未取阅 · 可编辑` 交叉淡入为 `✓ @role 已取阅` 并切换为 `覆盖更新`。
-2. **消息时效性形态切换（Edit / Retract / Supersede）**：未取阅帖子左侧状态点柔和呼吸并附带 SVG `FadeRing` 过期环；未读撤回呈轻柔内缩淡出并保留 5 秒可撤销条；已读覆盖更新则将旧帖丝滑折叠为一行 `↳ 已被 #seq 覆盖更新`（点击可展开回看）。
-3. **看板阶段滑入与并行汇合电路点亮（Join-Barrier Circuit）**：角色卡基于共享 `layoutId` 弹簧跨阶段移动；并行阶段绘制贝塞尔导线，单支 `[done]` 仅点亮半边导线并锁定汇合节点，全部并行角色到齐瞬间触发汇合弹跳与主干光线射入下一阶段。
-4. **跨分屏 6 顶点折纸飞机交接（`HubFlightLayer`）**：基于纯 Web Animations API 与 6 顶点 `ENVELOPE <-> PLANE` 多边形折纸数学，当角色在右侧群聊交接时，微缩纸飞机从 `#seq` 徽章折起、沿贝塞尔弧线横跨分屏落入左侧看板对应角色卡（待命虚线框随之收紧为实线）。
-5. **HUD 拍板卡弹性展开与一击盖章回传**：点击决策项触发 `70ms` 微按压回弹、翠绿水波纹扩散（`320ms`）、`✓ 已拍板` 印章落定（`200ms`），随后折叠化作纸飞机飞回对应角色图标。
+- 平时仅展示 440×68px 紧凑胶囊：实时呈现各客户端 **Agent HUD 动态小人 + `UsageRing` 用量环** 及待决徽标；
+- 出现待拍板卡片或点击展开时，平滑以定宽手风琴方式向下展开决策卡（零横向跳动与文字挤压），选定方案后原子落库并优雅收起。
+
+全界面动画严格遵守 **零 `filter` GPU 合成层准则**：绝不动画 CSS `filter`、`backdrop-filter` 或 `box-shadow` 模糊半径，仅使用 `transform`、`opacity`、SVG `stroke-dashoffset` 与 `grid-template-rows`，并完整支持系统 `prefers-reduced-motion` 及设置内减弱动效开关。
 
 ---
 
@@ -70,12 +66,12 @@ whiteboard/
 ├── apps/
 │   └── desktop/
 │       ├── splash/             # 零白屏暗色极速启动页 (frontendDist)
-│       └── src-tauri/          # Tauri v2 原生 Windows 外壳 (Whiteboard.exe + Job Object 托管 sidecar)
+│       └── src-tauri/          # Tauri v2 原生 Windows 外壳 (Whiteboard.exe、set_hud_mode 与 Job Object sidecar)
 ├── packages/
 │   ├── protocol/               # @whiteboard/protocol — 领域类型、8 个 MCP RPC 契约、SSE Delta 联合类型与默认岗位/工作流
 │   ├── engine/                 # @whiteboard/engine   — Node 24 node:sqlite (DatabaseSync) WAL 内核、时效机、汇合门禁、出站箱
 │   ├── server/                 # @whiteboard/server   — 零框架 node:http REST + SSE 服务端 (:4318) 与 <10ms stdio MCP 服务端
-│   └── web/                    # @whiteboard/web      — React 19 + Vite 6 + Tailwind CSS v4 + motion/react 四区界面与动效系统
+│   └── web/                    # @whiteboard/web      — React 19 + Vite 6 + Tailwind v4 Material Design 3 界面、Agent HUD 动态角色与 HUD 模式
 ├── scripts/
 │   └── build-desktop.mjs       # 一键构建前后端、esbuild 打包服务并编译 release/Whiteboard/Whiteboard.exe
 ├── package.json
