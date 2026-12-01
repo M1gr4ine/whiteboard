@@ -113,13 +113,14 @@ export function getHudWindowMetrics(
 
   if (isVertical) {
     const baseW =
-      panelMode === 'decision' ? 452 : panelMode === 'hover' ? 396 : 76;
-    const baseH = panelMode === 'decision' ? 416 : 332;
+      panelMode === 'decision' ? 444 : panelMode === 'hover' ? 388 : 76;
+    const baseH =
+      panelMode === 'decision' ? 412 : panelMode === 'hover' ? 296 : 288;
     const width = Math.round(baseW * factor);
     const height = Math.round(baseH * factor);
     const capsuleWidth = Math.round(68 * factor);
     const sidePanelWidth = Math.round(
-      (panelMode === 'decision' ? 368 : 312) * factor,
+      (panelMode === 'decision' ? 364 : 308) * factor,
     );
     return {
       width,
@@ -130,12 +131,12 @@ export function getHudWindowMetrics(
       ringStroke,
       botSize,
       capsuleWidth,
-      capsuleHeight: Math.round(324 * factor),
+      capsuleHeight: Math.round(280 * factor),
       sidePanelWidth,
     };
   }
 
-  const baseW = 440;
+  const baseW = 396;
   const baseH =
     panelMode === 'decision' ? 428 : panelMode === 'hover' ? 292 : 68;
   const width = Math.round(baseW * factor);

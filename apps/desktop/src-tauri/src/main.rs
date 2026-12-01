@@ -376,6 +376,19 @@ fn handle_hud_drag_settled(app: &AppHandle, expected_gen: u64) {
 }
 
 #[tauri::command]
+fn start_hud_drag(
+    window: WebviewWindow,
+    hud_state: State<'_, HudModeState>,
+) -> Result<(), String> {
+    // Clear programmatic-move guard immediately so user drags right after a hover
+    // resize always trigger post-drag edge detection & orientation snap cleanly.
+    hud_state.last_programmatic_move_ms.store(0, Ordering::SeqCst);
+    window
+        .start_dragging()
+        .map_err(|err| format!("start_dragging failed: {err}"))
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn set_hud_mode(
     app: AppHandle,
@@ -610,7 +623,7 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(sidecar)
         .manage(HudModeState::new())
-        .invoke_handler(tauri::generate_handler![set_hud_mode])
+        .invoke_handler(tauri::generate_handler![set_hud_mode, start_hud_drag])
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let manager = sidecar_for_setup.clone();

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Maximize2 } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from 'lucide-react';
 import type {
   AnswerCardResponse,
   ClientKind,
@@ -93,6 +93,7 @@ export function HudModeView({
   const leaveTimerRef = useRef<number | null>(null);
   const prevPrefsKeyRef = useRef<string>(`${hudPrefs.edge}:${hudPrefs.scale}`);
   const preserveAxisOnceRef = useRef<boolean>(false);
+  const suppressClickRef = useRef<boolean>(false);
   const hudPrefsRef = useRef<HudPrefs>(hudPrefs);
   hudPrefsRef.current = hudPrefs;
 
@@ -326,15 +327,32 @@ export function HudModeView({
     }, 160);
   }, [exiting, onExitHudMode, reducedMotion]);
 
-  // Clean 4px-threshold drag + double-click expand without Windows WM_NCLBUTTONDOWN dblclick swallowing
+  // Escape key exits HUD Mode cleanly back to full Whiteboard window (when not typing in an input)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
+      e.preventDefault();
+      handleExitWithMotion();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleExitWithMotion]);
+
+  // Whole-capsule 5px-threshold drag (works right on top of agent rings!) + double-click expand
   const handleCapsulePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest('button, a, input, textarea, select')) return;
+      if (target?.closest('input, textarea, select')) return;
+      const isDecisionPill = Boolean(
+        target?.closest('[data-testid="hud-expand-toggle"]'),
+      );
 
-      if (e.detail >= 2) {
+      if (e.detail >= 2 && !isDecisionPill) {
         e.preventDefault();
+        cancelHoverTimers();
         handleExitWithMotion();
         return;
       }
@@ -345,16 +363,22 @@ export function HudModeView({
       let started = false;
 
       const cleanup = () => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onUp, true);
       };
 
       const onMove = (ev: PointerEvent) => {
         if (started) return;
         const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
-        if (dist >= 4) {
+        if (dist >= 5) {
           started = true;
+          suppressClickRef.current = true;
+          window.setTimeout(() => {
+            suppressClickRef.current = false;
+          }, 260);
+          cancelHoverTimers();
+          setHoveredClient(null);
           cleanup();
           startNativeWindowDrag();
         }
@@ -364,20 +388,27 @@ export function HudModeView({
         cleanup();
       };
 
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointercancel', onUp, true);
     },
-    [handleExitWithMotion, inDesktop],
+    [cancelHoverTimers, handleExitWithMotion, inDesktop],
   );
 
   const handleCapsuleDoubleClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       const target = e.target as HTMLElement | null;
-      if (target?.closest('button, a, input, textarea, select')) return;
+      if (
+        target?.closest(
+          '[data-testid="hud-expand-toggle"], input, textarea, select',
+        )
+      ) {
+        return;
+      }
+      cancelHoverTimers();
       handleExitWithMotion();
     },
-    [handleExitWithMotion],
+    [cancelHoverTimers, handleExitWithMotion],
   );
 
   // Determine live activity per client
@@ -477,11 +508,13 @@ export function HudModeView({
       data-testid="hud-capsule-bar"
       onPointerDown={handleCapsulePointerDown}
       onDoubleClick={handleCapsuleDoubleClick}
-      className="flex shrink-0 cursor-grab items-center justify-between gap-2 px-3 select-none active:cursor-grabbing"
+      className={`flex shrink-0 cursor-grab items-center gap-2 px-3.5 select-none active:cursor-grabbing ${
+        hasDecisions ? 'justify-between' : 'justify-center'
+      }`}
       style={{ height: `${metrics.capsuleHeight}px` }}
-      title="拖动吸附屏幕边缘 · 双击展开主窗口"
+      title="拖动贴边自动切换横竖排 · 双击展开主窗口"
     >
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2.5">
         {hudProviders.map((prov) => {
           const meta = getClientMeta(prov.client);
           const left = prov.quota?.left ?? 100;
@@ -493,21 +526,21 @@ export function HudModeView({
               key={prov.client}
               type="button"
               data-testid={`hud-agent-${prov.client}`}
-              onMouseDown={(e) => e.stopPropagation()}
               onMouseEnter={() => handleAgentMouseEnter(prov.client)}
-              onClick={() =>
+              onClick={() => {
+                if (suppressClickRef.current) return;
                 setHoveredClient((cur) =>
                   cur === prov.client ? null : prov.client,
-                )
-              }
-              className="m3-interactive flex items-center gap-1 px-1 py-0.5"
+                );
+              }}
+              className="m3-interactive flex cursor-grab items-center gap-1 px-1 py-0.5 active:cursor-grabbing"
               style={{
                 borderRadius: '14px',
                 backgroundColor: isHovered
                   ? 'var(--md-sys-color-surface-container-high)'
                   : 'transparent',
               }}
-              title={`${prov.displayName} · 剩余 ${left}%`}
+              title={`${prov.displayName} · 剩余 ${left}%（拖动移动，双击展开）`}
             >
               <div
                 className="relative flex shrink-0 items-center justify-center"
@@ -553,17 +586,17 @@ export function HudModeView({
         })}
       </div>
 
-      <div
-        className="flex shrink-0 items-center gap-1.5"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        {hasDecisions && (
+      {hasDecisions && (
+        <div className="flex shrink-0 items-center">
           <button
             type="button"
             data-testid="hud-expand-toggle"
             aria-expanded={isDecisionExpanded}
-            onClick={toggleDecision}
-            className="m3-interactive inline-flex h-8 items-center gap-1 px-2 text-[11.5px] font-medium"
+            onClick={() => {
+              if (suppressClickRef.current) return;
+              toggleDecision();
+            }}
+            className="m3-interactive inline-flex h-8 items-center gap-1 px-2.5 text-[11.5px] font-medium"
             style={{
               borderRadius: '16px',
               backgroundColor: 'var(--m3-status-waiting-container)',
@@ -598,24 +631,8 @@ export function HudModeView({
               />
             )}
           </button>
-        )}
-
-        <button
-          type="button"
-          data-testid="hud-exit-button"
-          onClick={handleExitWithMotion}
-          title="双击或点击展开主窗口"
-          aria-label="展开主窗口"
-          className="m3-interactive flex h-8 w-8 items-center justify-center"
-          style={{
-            borderRadius: '16px',
-            backgroundColor: 'var(--md-sys-color-surface-container-high)',
-            color: 'var(--md-sys-color-on-surface)',
-          }}
-        >
-          <Maximize2 size={13} />
-        </button>
-      </div>
+        </div>
+      )}
     </div>
   );
 
@@ -625,12 +642,14 @@ export function HudModeView({
       data-testid="hud-capsule-bar"
       onPointerDown={handleCapsulePointerDown}
       onDoubleClick={handleCapsuleDoubleClick}
-      className="flex shrink-0 cursor-grab flex-col items-center justify-between py-2.5 select-none active:cursor-grabbing"
+      className={`flex shrink-0 cursor-grab flex-col items-center py-2.5 select-none active:cursor-grabbing ${
+        hasDecisions ? 'justify-between' : 'justify-center'
+      }`}
       style={{
         width: `${metrics.capsuleWidth}px`,
         minHeight: `${metrics.capsuleHeight}px`,
       }}
-      title="拖动吸附屏幕边缘 · 双击展开主窗口"
+      title="拖动贴边自动切换横竖排 · 双击展开主窗口"
     >
       <div className="flex flex-col items-center gap-2">
         {hudProviders.map((prov) => {
@@ -644,21 +663,21 @@ export function HudModeView({
               key={prov.client}
               type="button"
               data-testid={`hud-agent-${prov.client}`}
-              onMouseDown={(e) => e.stopPropagation()}
               onMouseEnter={() => handleAgentMouseEnter(prov.client)}
-              onClick={() =>
+              onClick={() => {
+                if (suppressClickRef.current) return;
                 setHoveredClient((cur) =>
                   cur === prov.client ? null : prov.client,
-                )
-              }
-              className="m3-interactive flex flex-col items-center gap-0.5 px-1.5 py-1"
+                );
+              }}
+              className="m3-interactive flex cursor-grab flex-col items-center gap-0.5 px-1.5 py-1 active:cursor-grabbing"
               style={{
                 borderRadius: '14px',
                 backgroundColor: isHovered
                   ? 'var(--md-sys-color-surface-container-high)'
                   : 'transparent',
               }}
-              title={`${prov.displayName} · 剩余 ${left}%`}
+              title={`${prov.displayName} · 剩余 ${left}%（拖动移动，双击展开）`}
             >
               <div
                 className="relative flex shrink-0 items-center justify-center"
@@ -701,16 +720,16 @@ export function HudModeView({
         })}
       </div>
 
-      <div
-        className="flex flex-col items-center gap-1.5 pt-1"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        {hasDecisions && (
+      {hasDecisions && (
+        <div className="flex flex-col items-center pt-1.5">
           <button
             type="button"
             data-testid="hud-expand-toggle"
             aria-expanded={isDecisionExpanded}
-            onClick={toggleDecision}
+            onClick={() => {
+              if (suppressClickRef.current) return;
+              toggleDecision();
+            }}
             className="m3-interactive flex h-7 w-10 items-center justify-center gap-0.5 text-[11px] font-medium"
             style={{
               borderRadius: '14px',
@@ -742,24 +761,8 @@ export function HudModeView({
               />
             )}
           </button>
-        )}
-
-        <button
-          type="button"
-          data-testid="hud-exit-button"
-          onClick={handleExitWithMotion}
-          title="双击或点击展开主窗口"
-          className="m3-interactive flex h-8 w-8 items-center justify-center"
-          style={{
-            borderRadius: '16px',
-            backgroundColor: 'var(--md-sys-color-surface-container-high)',
-            color: 'var(--md-sys-color-on-surface)',
-          }}
-          aria-label="展开主窗口"
-        >
-          <Maximize2 size={13} />
-        </button>
-      </div>
+        </div>
+      )}
     </div>
   );
 

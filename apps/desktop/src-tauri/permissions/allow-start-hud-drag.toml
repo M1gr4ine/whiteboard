@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-start-hud-drag"
+description = "Allows starting native OS window dragging from the Whiteboard HUD capsule."
+commands.allow = ["start_hud_drag"]

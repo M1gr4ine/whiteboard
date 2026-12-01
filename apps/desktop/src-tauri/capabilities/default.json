@@ -9,6 +9,7 @@
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
-    "allow-set-hud-mode"
+    "allow-set-hud-mode",
+    "allow-start-hud-drag"
   ]
 }
