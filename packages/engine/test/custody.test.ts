@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { BoardEngine, BoardEngineError } from '../src/index.js';
 
@@ -147,4 +151,101 @@ test('undoRetract refuses to resurrect an already expired post', t => {
   assert.equal(undo.ok, false);
   if (!undo.ok) assert.equal(undo.code, 'UNDO_WINDOW_EXPIRED');
   assert.equal(engine.store.getPost(run.runId, posted.post.seq)?.status, 'retracted');
+});
+
+test('custom role CRUD, avatar validation, builtin delete guard, and legacy DB column upgrade', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-roles-'));
+  const dbPath = path.join(tmpDir, 'legacy.sqlite');
+  let engine: BoardEngine | undefined;
+  try {
+    // Simulate pre-existing user SQLite lacking avatar_url and builtin columns
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE board_role_profiles (
+        role_id TEXT PRIMARY KEY NOT NULL,
+        title TEXT NOT NULL,
+        responsibilities TEXT NOT NULL,
+        client TEXT NOT NULL,
+        model TEXT,
+        codex_launch_mode TEXT NOT NULL DEFAULT 'auto',
+        workspace_mode TEXT NOT NULL DEFAULT 'shared',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        accent_color TEXT
+      ) WITHOUT ROWID;
+      INSERT INTO board_role_profiles (role_id, title, responsibilities, client, model, sort_order)
+      VALUES ('backend', '后端', '核心后端', 'codex', NULL, 3);
+    `);
+    raw.close();
+
+    engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
+
+    // Existing seeded default must be upgraded to builtin=true with avatarUrl=null
+    const upgradedBackend = engine.store.getRoleProfile('backend');
+    assert.equal(upgradedBackend?.builtin, true);
+    assert.equal(upgradedBackend?.avatarUrl, null);
+
+    // Built-in role cannot be deleted
+    assert.throws(
+      () => engine!.deleteRoleProfile('backend'),
+      (err: unknown) => err instanceof BoardEngineError && err.code === 'INVALID_ARGUMENT',
+    );
+
+    // Create custom role with valid base64 PNG avatar
+    const pngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    let cursor = engine.getLatestChangeRevision();
+    const created = engine.createRoleProfile({
+      roleId: 'devops',
+      title: '运维工程师',
+      responsibilities: 'CI/CD、容器编排与可观测性',
+      client: 'claude',
+      model: 'claude-sonnet-4-6',
+      avatarUrl: pngDataUrl,
+    });
+    assert.equal(created.ok, true);
+    assert.equal(created.role.roleId, 'devops');
+    assert.equal(created.role.builtin, false);
+    assert.equal(created.role.avatarUrl, pngDataUrl);
+    assert.ok(engine.getChangesSince(cursor).some((c) => c.delta.type === 'SnapshotReset'));
+
+    // Reject duplicate, invalid, and reserved roleIds, plus invalid/oversized avatars
+    for (const badId of ['devops', 'Bad Role!', 'user', 'system', 'all']) {
+      assert.throws(
+        () => engine!.createRoleProfile({ roleId: badId, title: 'x', responsibilities: 'y', client: 'claude' }),
+        (err: unknown) => err instanceof BoardEngineError && err.code === 'INVALID_ARGUMENT',
+      );
+    }
+    for (const badAvatar of ['javascript:alert(1)', 'data:image/svg+xml;base64,PHN2Zz4=', `data:image/png;base64,${'A'.repeat(512_001)}`]) {
+      assert.throws(
+        () => engine!.updateRoleProfile({ roleId: 'devops', avatarUrl: badAvatar }),
+        (err: unknown) => err instanceof BoardEngineError && err.code === 'INVALID_ARGUMENT',
+      );
+    }
+
+    // Update custom role title/responsibilities and clear avatarUrl via empty string / null
+    const updated = engine.updateRoleProfile({
+      roleId: 'devops',
+      title: 'SRE / 运维',
+      responsibilities: '发布自动化与告警治理',
+      avatarUrl: '',
+    });
+    assert.equal(updated.role.title, 'SRE / 运维');
+    assert.equal(updated.role.responsibilities, '发布自动化与告警治理');
+    assert.equal(updated.role.avatarUrl, null);
+    assert.equal(updated.role.builtin, false);
+
+    // Delete custom role succeeds and emits SnapshotReset; deleting again fails cleanly
+    cursor = engine.getLatestChangeRevision();
+    const deleted = engine.deleteRoleProfile('devops');
+    assert.deepEqual(deleted, { ok: true, roleId: 'devops' });
+    assert.equal(engine.store.getRoleProfile('devops'), null);
+    assert.ok(engine.getChangesSince(cursor).some((c) => c.delta.type === 'SnapshotReset'));
+    assert.throws(
+      () => engine!.deleteRoleProfile('devops'),
+      (err: unknown) => err instanceof BoardEngineError && err.code === 'INVALID_ARGUMENT',
+    );
+  } finally {
+    engine?.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

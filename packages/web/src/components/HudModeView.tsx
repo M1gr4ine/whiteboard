@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Maximize2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'motion/react';
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Maximize2 } from 'lucide-react';
 import type {
   AnswerCardResponse,
   ClientKind,
@@ -16,9 +17,19 @@ import {
   type AgentBotActivity,
 } from '../hud-bots';
 import { getClientMeta } from '../api/format';
-import { isTauriDesktop, syncNativeHudMode } from '../api/tauriHud';
+import {
+  getHudWindowMetrics,
+  type HudPanelMode,
+  type HudPrefs,
+} from '../api/hudPrefs';
+import {
+  isDedicatedHudWindow,
+  isTauriDesktop,
+  syncNativeHudMode,
+} from '../api/tauriHud';
 import type { DecisionRequestedDeltaEvent } from '../api/useWhiteboard';
 import { HudDecisionCard } from './HudDecisionCard';
+import { HudAgentHoverCard } from './HudAgentHoverCard';
 
 export interface HudModeViewProps {
   providers: ProviderCapability[];
@@ -26,6 +37,7 @@ export interface HudModeViewProps {
   runs: RunSummaryCard[];
   standingApprovals: StandingApprovalCard[];
   lastDecisionRequested: DecisionRequestedDeltaEvent | null;
+  hudPrefs: HudPrefs;
   theme: 'dark' | 'light';
   reducedMotion: boolean;
   onExitHudMode: () => void;
@@ -38,7 +50,6 @@ export interface HudModeViewProps {
   ) => Promise<AnswerCardResponse | null>;
 }
 
-const HUD_RING_SPEC = simpleRingSpec(34, 2.75);
 const CORE_HUD_CLIENTS: ClientKind[] = [
   'claude',
   'codex',
@@ -52,25 +63,86 @@ export function HudModeView({
   runs,
   standingApprovals,
   lastDecisionRequested,
+  hudPrefs,
   theme,
   reducedMotion,
   onExitHudMode,
   onOpenSession,
   onAnswerDecision,
 }: HudModeViewProps) {
-  const [expanded, setExpanded] = useState(standingApprovals.length > 0);
-  const [activeIndex, setActiveIndex] = useState(0);
-
-  const lastLiveDecisionKeyRef = useRef<string | null>(null);
-  const resizeTimerRef = useRef<number | null>(null);
+  const dedicatedHud = isDedicatedHudWindow();
   const inDesktop = isTauriDesktop();
   const isLight = theme === 'light';
   const ringTrack = markTrack(isLight);
 
-  const hasDecisions = standingApprovals.length > 0;
-  const isCardOpen = expanded && hasDecisions;
+  const [decisionOpen, setDecisionOpen] = useState(
+    !dedicatedHud && standingApprovals.length > 0,
+  );
+  const [hoveredClient, setHoveredClient] = useState<ClientKind | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [exiting, setExiting] = useState(false);
+  const [enterSeq, setEnterSeq] = useState(0);
 
-  // Auto-open card cleanly when a new live decision arrives while in HUD Mode
+  const lastLiveDecisionKeyRef = useRef<string | null>(null);
+  const resizeTimerRef = useRef<number | null>(null);
+  const enterTimerRef = useRef<number | null>(null);
+  const leaveTimerRef = useRef<number | null>(null);
+  const prevPrefsKeyRef = useRef<string>(`${hudPrefs.edge}:${hudPrefs.scale}`);
+  // Prevent a pre-warmed hidden native "hud" window from calling set_hud_mode(hud: true) on startup
+  const hudWindowActiveRef = useRef<boolean>(!dedicatedHud);
+
+  // Replay smooth entrance transition whenever the pre-warmed native "hud" window is shown
+  useEffect(() => {
+    const onHudEnter = () => {
+      hudWindowActiveRef.current = true;
+      setExiting(false);
+      setHoveredClient(null);
+      setEnterSeq((n) => n + 1);
+    };
+    window.addEventListener('whiteboard-hud-enter', onHudEnter);
+    return () => {
+      window.removeEventListener('whiteboard-hud-enter', onHudEnter);
+    };
+  }, []);
+
+  // Force true transparency on html/body/#root in dedicated Tauri "hud" window
+  useEffect(() => {
+    if (!dedicatedHud) return;
+    document.documentElement.classList.add('wb-hud-transparent');
+    return () => {
+      document.documentElement.classList.remove('wb-hud-transparent');
+    };
+  }, [dedicatedHud]);
+
+  // Clear pending timers on unmount
+  useEffect(() => {
+    return () => {
+      if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
+      if (enterTimerRef.current !== null) window.clearTimeout(enterTimerRef.current);
+      if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
+    };
+  }, []);
+
+  const hasDecisions = standingApprovals.length > 0;
+  const isDecisionExpanded = decisionOpen && hasDecisions;
+  const isHoverExpanded = !isDecisionExpanded && hoveredClient !== null;
+  const panelMode: HudPanelMode = isDecisionExpanded
+    ? 'decision'
+    : isHoverExpanded
+      ? 'hover'
+      : 'collapsed';
+  const isExpanded = panelMode !== 'collapsed';
+
+  const metrics = useMemo(
+    () => getHudWindowMetrics(hudPrefs, panelMode),
+    [hudPrefs, panelMode],
+  );
+  const ringSpec = useMemo(
+    () => simpleRingSpec(metrics.ringSize, metrics.ringStroke),
+    [metrics.ringSize, metrics.ringStroke],
+  );
+
+  // Auto-open decision card when a live DecisionRequested arrives
   useEffect(() => {
     if (!lastDecisionRequested) return;
     const key = `${lastDecisionRequested.decision.decisionId}:${lastDecisionRequested.globalRevision}:${lastDecisionRequested.timestampMs}`;
@@ -80,42 +152,140 @@ export function HudModeView({
     );
     if (idx >= 0) {
       lastLiveDecisionKeyRef.current = key;
+      setHoveredClient(null);
       setActiveIndex(idx);
-      setExpanded(true);
+      setDecisionOpen(true);
     }
   }, [lastDecisionRequested, standingApprovals]);
 
-  // Collapse cleanly when last pending decision is resolved
+  // Collapse decision card cleanly when last decision resolves
   useEffect(() => {
     if (standingApprovals.length === 0) {
-      setExpanded(false);
+      setDecisionOpen(false);
     }
   }, [standingApprovals.length]);
 
-  // Coordinate native Tauri window size with the 280ms CSS grid-template-rows accordion:
-  // Expand native window BEFORE CSS opens; shrink native window AFTER CSS finishes collapsing!
+  // Sync native Tauri transparent "hud" window geometry & edge anchoring (only while HUD is active)
   useEffect(() => {
+    if (!inDesktop || !hudWindowActiveRef.current) return;
     if (resizeTimerRef.current !== null) {
       window.clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = null;
     }
-    if (isCardOpen) {
-      void syncNativeHudMode(true, true);
+
+    const prefsKey = `${hudPrefs.edge}:${hudPrefs.scale}`;
+    const anchorReset = prefsKey !== prevPrefsKeyRef.current;
+    prevPrefsKeyRef.current = prefsKey;
+
+    if (isExpanded || anchorReset) {
+      void syncNativeHudMode({
+        hud: true,
+        expanded: isExpanded,
+        edge: hudPrefs.edge,
+        width: metrics.width,
+        height: metrics.height,
+        anchorReset,
+      });
     } else {
-      const delayMs = reducedMotion ? 0 : 290;
+      // Wait for 260ms CSS collapse animation before shrinking native window -> zero clipping!
+      const delayMs = reducedMotion ? 0 : 275;
       resizeTimerRef.current = window.setTimeout(() => {
         resizeTimerRef.current = null;
-        void syncNativeHudMode(true, false);
+        void syncNativeHudMode({
+          hud: true,
+          expanded: false,
+          edge: hudPrefs.edge,
+          width: metrics.width,
+          height: metrics.height,
+          anchorReset: false,
+        });
       }, delayMs);
     }
-    return () => {
-      if (resizeTimerRef.current !== null) {
-        window.clearTimeout(resizeTimerRef.current);
-      }
-    };
-  }, [isCardOpen, reducedMotion]);
+  }, [
+    inDesktop,
+    isExpanded,
+    hudPrefs.edge,
+    hudPrefs.scale,
+    metrics.width,
+    metrics.height,
+    reducedMotion,
+  ]);
 
-  // Determine live bot activity per client for the HUD capsule
+  const cancelHoverTimers = useCallback(() => {
+    if (enterTimerRef.current !== null) {
+      window.clearTimeout(enterTimerRef.current);
+      enterTimerRef.current = null;
+    }
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+  }, []);
+
+  const handleAgentMouseEnter = useCallback(
+    (client: ClientKind) => {
+      if (leaveTimerRef.current !== null) {
+        window.clearTimeout(leaveTimerRef.current);
+        leaveTimerRef.current = null;
+      }
+      if (isDecisionExpanded) return;
+      if (hoveredClient === client) return;
+      if (hoveredClient !== null) {
+        // Switching between agents while already expanded -> instant crisp switch
+        setHoveredClient(client);
+        return;
+      }
+      if (enterTimerRef.current !== null) {
+        window.clearTimeout(enterTimerRef.current);
+      }
+      enterTimerRef.current = window.setTimeout(() => {
+        enterTimerRef.current = null;
+        setHoveredClient(client);
+      }, 120);
+    },
+    [hoveredClient, isDecisionExpanded],
+  );
+
+  const handleSurfaceMouseEnter = useCallback(() => {
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+  }, []);
+
+  const handleSurfaceMouseLeave = useCallback(() => {
+    if (enterTimerRef.current !== null) {
+      window.clearTimeout(enterTimerRef.current);
+      enterTimerRef.current = null;
+    }
+    if (!hoveredClient) return;
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+    }
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = null;
+      setHoveredClient(null);
+    }, 180);
+  }, [hoveredClient]);
+
+  const handleExitWithMotion = useCallback(() => {
+    if (exiting) return;
+    hudWindowActiveRef.current = false;
+    if (resizeTimerRef.current !== null) {
+      window.clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = null;
+    }
+    if (reducedMotion) {
+      onExitHudMode();
+      return;
+    }
+    setExiting(true);
+    window.setTimeout(() => {
+      onExitHudMode();
+    }, 160);
+  }, [exiting, onExitHudMode, reducedMotion]);
+
+  // Determine live activity per client
   const clientActivities = useMemo(() => {
     const waitingClients = new Set<ClientKind>(
       standingApprovals.map((a) => a.authorClient),
@@ -149,186 +319,455 @@ export function HudModeView({
     return picked.length > 0 ? picked : providers.slice(0, 4);
   }, [providers]);
 
+  const hoveredProvider = useMemo(
+    () =>
+      hoveredClient
+        ? hudProviders.find((p) => p.client === hoveredClient) ?? null
+        : null,
+    [hoveredClient, hudProviders],
+  );
+
   const safeIndex = Math.min(
     activeIndex,
     Math.max(0, standingApprovals.length - 1),
   );
   const currentApproval = standingApprovals[safeIndex] ?? null;
 
-  const capsuleCard = (
-    <div
-      data-testid="hud-mode-capsule"
-      className="w-[440px] max-w-full overflow-hidden border"
-      style={{
-        borderRadius: '22px',
-        backgroundColor: 'var(--md-sys-color-surface-container-low)',
-        borderColor: 'var(--md-sys-color-outline-variant)',
-        color: 'var(--md-sys-color-on-surface)',
-        boxShadow: inDesktop ? 'none' : 'var(--md-sys-elevation-level3)',
-      }}
-    >
-      {/* Top Compact Capsule (64px height, draggable in Tauri desktop) */}
-      <div
-        data-tauri-drag-region=""
-        className="flex h-[64px] items-center justify-between gap-2 px-3 select-none"
-      >
-        {/* Agent Usage Meters (AgentBotAvatar inside UsageRing + left%) */}
-        <div className="flex items-center gap-2">
-          {hudProviders.map((prov) => {
-            const meta = getClientMeta(prov.client);
-            const left = prov.quota?.left ?? 100;
-            const used = Math.max(0, Math.min(100, 100 - left));
-            const activity = clientActivities(prov.client);
-            return (
-              <div
-                key={prov.client}
-                className="flex items-center gap-1"
-                title={`${prov.displayName} · 剩余 ${left}%${prov.quota?.resetsAt ? ` (${prov.quota.resetsAt} 后重置)` : ''}`}
-              >
-                <div className="relative flex h-[34px] w-[34px] shrink-0 items-center justify-center">
-                  <UsageRing
-                    style="rings"
-                    items={[{ percent: used, color: meta.color }]}
-                    spec={HUD_RING_SPEC}
-                    track={ringTrack}
-                    reducedMotion={reducedMotion}
-                  />
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                    <AgentBotAvatar
-                      client={prov.client}
-                      size={20}
-                      activity={activity}
-                      light={isLight}
-                      reducedMotion={reducedMotion}
-                    />
-                  </div>
-                </div>
-                <span
-                  className="wb-mono text-[10.5px] font-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {left}%
-                </span>
-              </div>
-            );
-          })}
-        </div>
+  const toggleDecision = () => {
+    cancelHoverTimers();
+    setHoveredClient(null);
+    setDecisionOpen((v) => !v);
+  };
 
-        {/* Right Controls: Decision Expand Toggle + Exit to Whiteboard */}
-        <div
-          className="flex shrink-0 items-center gap-1.5"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          {hasDecisions && (
+  const panelBody = isDecisionExpanded && currentApproval ? (
+    <HudDecisionCard
+      approval={currentApproval}
+      totalCount={standingApprovals.length}
+      activeIndex={safeIndex}
+      roles={roles}
+      theme={theme}
+      reducedMotion={reducedMotion}
+      onPrev={() =>
+        setActiveIndex(
+          (i) => (i - 1 + standingApprovals.length) % standingApprovals.length,
+        )
+      }
+      onNext={() =>
+        setActiveIndex((i) => (i + 1) % standingApprovals.length)
+      }
+      onOpenSession={(runId) => {
+        onExitHudMode();
+        onOpenSession(runId);
+      }}
+      onAnswerDecision={onAnswerDecision}
+    />
+  ) : hoveredProvider ? (
+    <HudAgentHoverCard
+      provider={hoveredProvider}
+      activity={clientActivities(hoveredProvider.client)}
+      roles={roles}
+      runs={runs}
+      standingApprovals={standingApprovals}
+      theme={theme}
+      reducedMotion={reducedMotion}
+    />
+  ) : null;
+
+  const borderRadiusPx = `${Math.round(22 * metrics.factor)}px`;
+  const innerAvatarMask = Math.round(metrics.ringSize - metrics.ringStroke * 2 - 2);
+
+  // Horizontal Capsule Bar (edge: 'top' | 'bottom')
+  const horizontalBar = (
+    <div
+      data-tauri-drag-region=""
+      className="flex shrink-0 items-center justify-between gap-2 px-3 select-none"
+      style={{ height: `${metrics.capsuleHeight}px` }}
+    >
+      <div className="flex items-center gap-2">
+        {hudProviders.map((prov) => {
+          const meta = getClientMeta(prov.client);
+          const left = prov.quota?.left ?? 100;
+          const used = Math.max(0, Math.min(100, 100 - left));
+          const activity = clientActivities(prov.client);
+          const isHovered = hoveredClient === prov.client;
+          return (
             <button
+              key={prov.client}
               type="button"
-              data-testid="hud-expand-toggle"
-              aria-expanded={isCardOpen}
-              onClick={() => setExpanded((v) => !v)}
-              className="m3-interactive inline-flex h-8 items-center gap-1 px-2 text-[11.5px] font-medium"
+              data-testid={`hud-agent-${prov.client}`}
+              onMouseDown={(e) => e.stopPropagation()}
+              onMouseEnter={() => handleAgentMouseEnter(prov.client)}
+              onClick={() =>
+                setHoveredClient((cur) =>
+                  cur === prov.client ? null : prov.client,
+                )
+              }
+              className="m3-interactive flex items-center gap-1 px-1 py-0.5"
               style={{
-                borderRadius: '16px',
-                backgroundColor: 'var(--m3-status-waiting-container)',
-                color: 'var(--m3-status-waiting)',
+                borderRadius: '14px',
+                backgroundColor: isHovered
+                  ? 'var(--md-sys-color-surface-container-high)'
+                  : 'transparent',
               }}
-              title={isCardOpen ? '收起决策卡' : '展开决策卡'}
+              title={`${prov.displayName} · 剩余 ${left}%`}
             >
+              <div
+                className="relative flex shrink-0 items-center justify-center"
+                style={{
+                  width: `${metrics.ringSize}px`,
+                  height: `${metrics.ringSize}px`,
+                }}
+              >
+                <UsageRing
+                  style="rings"
+                  items={[{ percent: used, color: meta.color }]}
+                  spec={ringSpec}
+                  track={ringTrack}
+                  reducedMotion={reducedMotion}
+                />
+                <div
+                  className="pointer-events-none absolute flex items-center justify-center overflow-hidden rounded-full"
+                  style={{
+                    width: `${innerAvatarMask}px`,
+                    height: `${innerAvatarMask}px`,
+                  }}
+                >
+                  <AgentBotAvatar
+                    client={prov.client}
+                    size={metrics.botSize}
+                    activity={activity}
+                    light={isLight}
+                    reducedMotion={reducedMotion || activity !== 'working'}
+                  />
+                </div>
+              </div>
               <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: 'var(--m3-status-waiting)' }}
-              />
-              <span className="wb-tnum">{standingApprovals.length}</span>
-              <ChevronDown
+                className="wb-mono font-medium"
+                style={{
+                  fontSize: `${Math.round(10.5 * metrics.factor * 10) / 10}px`,
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                }}
+              >
+                {left}%
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div
+        className="flex shrink-0 items-center gap-1.5"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        {hasDecisions && (
+          <button
+            type="button"
+            data-testid="hud-expand-toggle"
+            aria-expanded={isDecisionExpanded}
+            onClick={toggleDecision}
+            className="m3-interactive inline-flex h-8 items-center gap-1 px-2 text-[11.5px] font-medium"
+            style={{
+              borderRadius: '16px',
+              backgroundColor: 'var(--m3-status-waiting-container)',
+              color: 'var(--m3-status-waiting)',
+            }}
+            title={isDecisionExpanded ? '收起决策卡' : '展开决策卡'}
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: 'var(--m3-status-waiting)' }}
+            />
+            <span className="wb-tnum">{standingApprovals.length}</span>
+            {hudPrefs.edge === 'bottom' ? (
+              <ChevronUp
                 size={13}
                 style={{
-                  transform: isCardOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                  transform: isDecisionExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
                   transition: reducedMotion
                     ? undefined
                     : 'transform 200ms cubic-bezier(0.2, 0.9, 0.2, 1)',
                 }}
               />
-            </button>
-          )}
-
-          <button
-            type="button"
-            data-testid="hud-exit-button"
-            onClick={onExitHudMode}
-            title="返回白板"
-            className="m3-interactive inline-flex h-8 items-center gap-1 px-2.5 text-[11.5px] font-medium"
-            style={{
-              borderRadius: '16px',
-              backgroundColor: 'var(--md-sys-color-surface-container-high)',
-              color: 'var(--md-sys-color-on-surface)',
-            }}
-          >
-            <Maximize2 size={12} />
-            <span>返回</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Smooth Split-Channel Accordion for Decision Card (ZERO FLIP distortion / corner snap) */}
-      <div
-        className="m3-hud-accordion"
-        data-open={isCardOpen ? 'true' : 'false'}
-        data-testid="hud-accordion"
-      >
-        <div className="m3-hud-accordion-inner">
-          {currentApproval && (
-            <div
-              className="max-h-[368px] overflow-y-auto border-t"
-              style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
-            >
-              <HudDecisionCard
-                approval={currentApproval}
-                totalCount={standingApprovals.length}
-                activeIndex={safeIndex}
-                roles={roles}
-                theme={theme}
-                reducedMotion={reducedMotion}
-                onPrev={() =>
-                  setActiveIndex(
-                    (i) =>
-                      (i - 1 + standingApprovals.length) %
-                      standingApprovals.length,
-                  )
-                }
-                onNext={() =>
-                  setActiveIndex((i) => (i + 1) % standingApprovals.length)
-                }
-                onOpenSession={(runId) => {
-                  onExitHudMode();
-                  onOpenSession(runId);
+            ) : (
+              <ChevronDown
+                size={13}
+                style={{
+                  transform: isDecisionExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
+                  transition: reducedMotion
+                    ? undefined
+                    : 'transform 200ms cubic-bezier(0.2, 0.9, 0.2, 1)',
                 }}
-                onAnswerDecision={onAnswerDecision}
               />
-            </div>
-          )}
-        </div>
+            )}
+          </button>
+        )}
+
+        <button
+          type="button"
+          data-testid="hud-exit-button"
+          onClick={handleExitWithMotion}
+          title="返回白板"
+          className="m3-interactive inline-flex h-8 items-center gap-1 px-2.5 text-[11.5px] font-medium"
+          style={{
+            borderRadius: '16px',
+            backgroundColor: 'var(--md-sys-color-surface-container-high)',
+            color: 'var(--md-sys-color-on-surface)',
+          }}
+        >
+          <Maximize2 size={12} />
+          <span>返回</span>
+        </button>
       </div>
     </div>
   );
 
-  if (inDesktop) {
-    return (
-      <div
-        className="flex h-screen w-screen items-start justify-center overflow-hidden"
-        style={{ backgroundColor: 'var(--md-sys-color-surface)' }}
-        data-testid="hud-mode-view"
-      >
-        {capsuleCard}
+  // Vertical Column Bar (edge: 'left' | 'right')
+  const verticalBar = (
+    <div
+      data-tauri-drag-region=""
+      className="flex shrink-0 flex-col items-center justify-between py-2.5 select-none"
+      style={{
+        width: `${metrics.capsuleWidth}px`,
+        minHeight: `${metrics.capsuleHeight}px`,
+      }}
+    >
+      <div className="flex flex-col items-center gap-2">
+        {hudProviders.map((prov) => {
+          const meta = getClientMeta(prov.client);
+          const left = prov.quota?.left ?? 100;
+          const used = Math.max(0, Math.min(100, 100 - left));
+          const activity = clientActivities(prov.client);
+          const isHovered = hoveredClient === prov.client;
+          return (
+            <button
+              key={prov.client}
+              type="button"
+              data-testid={`hud-agent-${prov.client}`}
+              onMouseDown={(e) => e.stopPropagation()}
+              onMouseEnter={() => handleAgentMouseEnter(prov.client)}
+              onClick={() =>
+                setHoveredClient((cur) =>
+                  cur === prov.client ? null : prov.client,
+                )
+              }
+              className="m3-interactive flex flex-col items-center gap-0.5 px-1.5 py-1"
+              style={{
+                borderRadius: '14px',
+                backgroundColor: isHovered
+                  ? 'var(--md-sys-color-surface-container-high)'
+                  : 'transparent',
+              }}
+              title={`${prov.displayName} · 剩余 ${left}%`}
+            >
+              <div
+                className="relative flex shrink-0 items-center justify-center"
+                style={{
+                  width: `${metrics.ringSize}px`,
+                  height: `${metrics.ringSize}px`,
+                }}
+              >
+                <UsageRing
+                  style="rings"
+                  items={[{ percent: used, color: meta.color }]}
+                  spec={ringSpec}
+                  track={ringTrack}
+                  reducedMotion={reducedMotion}
+                />
+                <div
+                  className="pointer-events-none absolute flex items-center justify-center overflow-hidden rounded-full"
+                  style={{
+                    width: `${innerAvatarMask}px`,
+                    height: `${innerAvatarMask}px`,
+                  }}
+                >
+                  <AgentBotAvatar
+                    client={prov.client}
+                    size={metrics.botSize}
+                    activity={activity}
+                    light={isLight}
+                    reducedMotion={reducedMotion || activity !== 'working'}
+                  />
+                </div>
+              </div>
+              <span
+                className="wb-mono text-[9.5px] font-medium leading-none"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                {left}%
+              </span>
+            </button>
+          );
+        })}
       </div>
-    );
-  }
+
+      <div
+        className="flex flex-col items-center gap-1.5 pt-1"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        {hasDecisions && (
+          <button
+            type="button"
+            data-testid="hud-expand-toggle"
+            aria-expanded={isDecisionExpanded}
+            onClick={toggleDecision}
+            className="m3-interactive flex h-7 w-10 items-center justify-center gap-0.5 text-[11px] font-medium"
+            style={{
+              borderRadius: '14px',
+              backgroundColor: 'var(--m3-status-waiting-container)',
+              color: 'var(--m3-status-waiting)',
+            }}
+            title={isDecisionExpanded ? '收起决策卡' : '展开决策卡'}
+          >
+            <span className="wb-tnum">{standingApprovals.length}</span>
+            {hudPrefs.edge === 'right' ? (
+              <ChevronLeft
+                size={12}
+                style={{
+                  transform: isDecisionExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
+                  transition: reducedMotion
+                    ? undefined
+                    : 'transform 200ms cubic-bezier(0.2, 0.9, 0.2, 1)',
+                }}
+              />
+            ) : (
+              <ChevronRight
+                size={12}
+                style={{
+                  transform: isDecisionExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
+                  transition: reducedMotion
+                    ? undefined
+                    : 'transform 200ms cubic-bezier(0.2, 0.9, 0.2, 1)',
+                }}
+              />
+            )}
+          </button>
+        )}
+
+        <button
+          type="button"
+          data-testid="hud-exit-button"
+          onClick={handleExitWithMotion}
+          title="返回白板"
+          className="m3-interactive flex h-8 w-8 items-center justify-center"
+          style={{
+            borderRadius: '16px',
+            backgroundColor: 'var(--md-sys-color-surface-container-high)',
+            color: 'var(--md-sys-color-on-surface)',
+          }}
+          aria-label="返回"
+        >
+          <Maximize2 size={13} />
+        </button>
+      </div>
+    </div>
+  );
+
+  const hudSurface = (
+    <motion.div
+      key={enterSeq}
+      data-testid="hud-mode-capsule"
+      data-hud-edge={hudPrefs.edge}
+      data-hud-scale={hudPrefs.scale}
+      initial={reducedMotion ? false : { opacity: 0, scale: 0.94 }}
+      animate={
+        exiting
+          ? { opacity: 0, scale: 0.96 }
+          : { opacity: 1, scale: 1 }
+      }
+      transition={{
+        duration: reducedMotion ? 0 : exiting ? 0.16 : 0.22,
+        ease: [0.2, 0.9, 0.2, 1],
+      }}
+      onMouseEnter={handleSurfaceMouseEnter}
+      onMouseLeave={handleSurfaceMouseLeave}
+      className={`overflow-hidden border ${
+        metrics.isVertical
+          ? hudPrefs.edge === 'right'
+            ? 'flex flex-row-reverse items-stretch'
+            : 'flex flex-row items-stretch'
+          : hudPrefs.edge === 'bottom'
+            ? 'flex flex-col-reverse'
+            : 'flex flex-col'
+      }`}
+      style={{
+        width: metrics.isVertical ? 'auto' : `${metrics.capsuleWidth}px`,
+        maxWidth: '100%',
+        borderRadius: borderRadiusPx,
+        backgroundColor: 'var(--md-sys-color-surface-container-low)',
+        borderColor: 'var(--md-sys-color-outline-variant)',
+        color: 'var(--md-sys-color-on-surface)',
+        boxShadow: dedicatedHud ? 'none' : 'var(--md-sys-elevation-level3)',
+      }}
+    >
+      {metrics.isVertical ? verticalBar : horizontalBar}
+
+      {/* Expandable Detail / Decision Drawer */}
+      {metrics.isVertical ? (
+        <div
+          className="m3-hud-accordion-x"
+          data-open={isExpanded ? 'true' : 'false'}
+          data-direction={hudPrefs.edge === 'right' ? 'left' : 'right'}
+          data-testid="hud-accordion"
+        >
+          <div className="m3-hud-accordion-x-inner">
+            <div
+              className={`h-full max-h-[404px] overflow-y-auto ${
+                hudPrefs.edge === 'right' ? 'border-r' : 'border-l'
+              }`}
+              style={{
+                width: `${metrics.sidePanelWidth}px`,
+                borderColor: 'var(--md-sys-color-outline-variant)',
+              }}
+            >
+              {panelBody}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div
+          className="m3-hud-accordion"
+          data-open={isExpanded ? 'true' : 'false'}
+          data-direction={hudPrefs.edge === 'bottom' ? 'up' : 'down'}
+          data-testid="hud-accordion"
+        >
+          <div className="m3-hud-accordion-inner">
+            <div
+              className={`max-h-[360px] overflow-y-auto ${
+                hudPrefs.edge === 'bottom' ? 'border-b' : 'border-t'
+              }`}
+              style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+            >
+              {panelBody}
+            </div>
+          </div>
+        </div>
+      )}
+    </motion.div>
+  );
+
+  // Align cleanly inside the transparent native window (or browser viewport)
+  const alignmentClasses =
+    hudPrefs.edge === 'bottom'
+      ? 'items-end justify-center'
+      : hudPrefs.edge === 'left'
+        ? 'items-center justify-start'
+        : hudPrefs.edge === 'right'
+          ? 'items-center justify-end'
+          : 'items-start justify-center';
 
   return (
     <div
-      className="flex h-screen w-screen flex-col items-center pt-5 px-4"
-      style={{ backgroundColor: 'var(--md-sys-color-surface)' }}
+      className={`flex h-screen w-screen overflow-hidden ${alignmentClasses} ${
+        dedicatedHud ? 'p-1' : 'p-5'
+      }`}
+      style={{
+        backgroundColor: dedicatedHud
+          ? 'transparent'
+          : 'var(--md-sys-color-surface)',
+      }}
       data-testid="hud-mode-view"
     >
-      {capsuleCard}
+      {hudSurface}
     </div>
   );
 }

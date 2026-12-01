@@ -51,6 +51,7 @@ export function HudDecisionCard({
   } | null>(null);
 
   const isLight = theme === 'light';
+  const matchedRole = roles.find((r) => r.roleId === approval.authorRole);
   const speakerName = getRoleDisplayName(approval.authorRole, roles);
   const isResolvedView =
     selectedDone !== null && selectedDone.decisionId === approval.id;
@@ -82,13 +83,28 @@ export function HudDecisionCard({
       {/* Sender row */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
-          <AgentBotAvatar
-            client={approval.authorClient}
-            size={30}
-            activity="waiting"
-            light={isLight}
-            reducedMotion={reducedMotion}
-          />
+          <div
+            className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full"
+            style={{
+              backgroundColor: 'var(--md-sys-color-surface-container-high)',
+            }}
+          >
+            {matchedRole?.avatarUrl ? (
+              <img
+                src={matchedRole.avatarUrl}
+                alt={speakerName}
+                className="h-full w-full rounded-full object-cover"
+              />
+            ) : (
+              <AgentBotAvatar
+                client={approval.authorClient}
+                size={22}
+                activity="waiting"
+                light={isLight}
+                reducedMotion
+              />
+            )}
+          </div>
           <div className="min-w-0">
             <div
               className="text-[13px] font-medium leading-tight"

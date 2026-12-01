@@ -15,11 +15,12 @@ import type {
   RoleProfile,
   RunDetail,
 } from '@whiteboard/protocol';
-import { AgentBotAvatar } from '../../hud-bots';
 import {
+  ChatAvatar,
   computeBriefPullInfo,
   formatQuietRelativeTime,
   getPostBotActivity,
+  getRoleAvatarUrl,
   getSpeakerName,
   renderCleanBriefBody,
   useNowTick,
@@ -32,6 +33,7 @@ export interface BriefMessageRowProps {
   post: BoardPost;
   runDetail: RunDetail;
   roles: RoleProfile[];
+  userAvatarUrl?: string | null;
   isLatestByAuthor: boolean;
   undoDeadlineMs?: number;
   isSwept: boolean;
@@ -58,6 +60,7 @@ export function BriefMessageRow({
   post,
   runDetail,
   roles,
+  userAvatarUrl,
   isLatestByAuthor,
   undoDeadlineMs: propUndoDeadlineMs,
   isSwept,
@@ -72,6 +75,7 @@ export function BriefMessageRow({
 }: BriefMessageRowProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(post.body);
+  const [editFocused, setEditFocused] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editNotice, setEditNotice] = useState<string | null>(null);
   const [dissolving, setDissolving] = useState(false);
@@ -328,6 +332,7 @@ export function BriefMessageRow({
                       decision={post.decision}
                       speakerName={speakerName}
                       authorClient={authorClient}
+                      avatarUrl={getRoleAvatarUrl(post.authorRole, roles)}
                       timeLabel={formatQuietRelativeTime(post.createdAtMs)}
                       isLight={isLight}
                       reducedMotion={reducedMotion}
@@ -340,37 +345,31 @@ export function BriefMessageRow({
                       isUserPost ? 'flex-row-reverse' : 'flex-row'
                     }`}
                   >
-                    {/* Avatar: original Agent HUD animated BotAvatar for agents, M3 monogram for user */}
+                    {/* Avatar: 36×36 overflow-hidden frame with inset 24px bot (animated ONLY when working) or custom uploaded avatar */}
                     {isUserPost ? (
-                      <div
-                        className="mt-0.5 flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[17px] text-[13px] font-medium select-none"
-                        style={{
-                          backgroundColor:
-                            'var(--md-sys-color-primary-container)',
-                          color: 'var(--md-sys-color-on-primary-container)',
-                        }}
-                        aria-hidden="true"
-                      >
-                        你
-                      </div>
+                      <ChatAvatar
+                        avatarUrl={userAvatarUrl}
+                        monogram="你"
+                        name="你"
+                        frameSize={36}
+                        botSize={24}
+                        activity="idle"
+                        isLight={isLight}
+                        reducedMotion={reducedMotion}
+                        className="mt-0.5"
+                      />
                     ) : (
-                      <div
-                        className="mt-0.5 flex h-[36px] w-[36px] shrink-0 items-center justify-center rounded-[18px]"
-                        style={{
-                          backgroundColor:
-                            'var(--md-sys-color-surface-container-low)',
-                          border:
-                            '1px solid var(--md-sys-color-outline-variant)',
-                        }}
-                      >
-                        <AgentBotAvatar
-                          client={authorClient}
-                          size={34}
-                          activity={botActivity}
-                          light={isLight}
-                          reducedMotion={reducedMotion}
-                        />
-                      </div>
+                      <ChatAvatar
+                        client={authorClient}
+                        avatarUrl={getRoleAvatarUrl(post.authorRole, roles)}
+                        name={speakerName}
+                        frameSize={36}
+                        botSize={24}
+                        activity={botActivity}
+                        isLight={isLight}
+                        reducedMotion={reducedMotion}
+                        className="mt-0.5"
+                      />
                     )}
 
                     {/* Message Column */}
@@ -521,15 +520,23 @@ export function BriefMessageRow({
                             <textarea
                               value={editDraft}
                               onChange={(e) => setEditDraft(e.target.value)}
+                              onFocus={() => setEditFocused(true)}
+                              onBlur={() => setEditFocused(false)}
                               rows={3}
                               autoFocus
-                              className="w-full resize-none rounded-[12px] px-3 py-2 text-[13.5px] leading-relaxed outline-none"
+                              className="wb-plain-input w-full resize-none rounded-[12px] px-3 py-2 text-[13.5px] leading-relaxed outline-none focus:outline-none focus-visible:outline-none"
                               style={{
                                 backgroundColor:
                                   'var(--md-sys-color-surface-container-lowest)',
                                 color: 'var(--md-sys-color-on-surface)',
-                                border:
-                                  '1px solid var(--md-sys-color-primary)',
+                                border: `1px solid ${
+                                  editFocused
+                                    ? 'var(--md-sys-color-outline)'
+                                    : 'var(--md-sys-color-outline-variant)'
+                                }`,
+                                outline: 'none',
+                                boxShadow: 'none',
+                                transition: 'border-color 150ms ease',
                               }}
                               onKeyDown={(e) => {
                                 if (

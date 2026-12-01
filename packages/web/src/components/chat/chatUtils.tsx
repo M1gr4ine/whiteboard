@@ -2,10 +2,11 @@ import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type {
   BoardPost,
   BoardRunMember,
+  ClientKind,
   RoleProfile,
   RunDetail,
 } from '@whiteboard/protocol';
-import type { AgentBotActivity } from '../../hud-bots';
+import { AgentBotAvatar, type AgentBotActivity } from '../../hud-bots';
 
 const BUILTIN_ROLE_NAMES: Record<string, string> = {
   'tech-lead': '负责人',
@@ -18,6 +19,128 @@ const BUILTIN_ROLE_NAMES: Record<string, string> = {
   system: '系统',
   all: '全体成员',
 };
+
+/** Returns the custom uploaded avatar URL for a role, if configured in Settings. */
+export function getRoleAvatarUrl(
+  roleId: string,
+  roles: readonly RoleProfile[],
+): string | null {
+  const profile = roles.find((r) => r.roleId === roleId);
+  const raw = profile?.avatarUrl?.trim();
+  return raw ? raw : null;
+}
+
+export interface ChatAvatarProps {
+  client?: ClientKind | string;
+  avatarUrl?: string | null;
+  monogram?: string;
+  name: string;
+  frameSize: number;
+  botSize: number;
+  activity: AgentBotActivity;
+  isLight: boolean;
+  reducedMotion: boolean;
+  borderColor?: string;
+  backgroundColor?: string;
+  className?: string;
+}
+
+/**
+ * Unified circular avatar frame for Group Chat:
+ * - Strictly clips contents inside `frameSize × frameSize` (`overflow-hidden rounded-full`)
+ *   with inset `botSize` breathing room so animated bot limbs never overflow the ring.
+ * - Runs live canvas animation ONLY when `activity === 'working'` (and global `!reducedMotion`);
+ *   otherwise renders crisp static artwork.
+ * - Supports custom uploaded avatars (`avatarUrl`) with a subtle GPU-only working ring border.
+ */
+export function ChatAvatar({
+  client = 'antigravity',
+  avatarUrl,
+  monogram,
+  name,
+  frameSize,
+  botSize,
+  activity,
+  isLight,
+  reducedMotion,
+  borderColor,
+  backgroundColor,
+  className = '',
+}: ChatAvatarProps) {
+  const isWorking = activity === 'working';
+  const botReducedMotion = reducedMotion || !isWorking;
+  const hasCustomImage = Boolean(avatarUrl && avatarUrl.trim().length > 0);
+  const resolvedBg =
+    backgroundColor ??
+    (monogram && !hasCustomImage
+      ? 'var(--md-sys-color-primary-container)'
+      : 'var(--md-sys-color-surface-container-low)');
+  const resolvedBorder =
+    borderColor ??
+    (isWorking
+      ? 'var(--md-sys-color-primary)'
+      : monogram && !hasCustomImage
+        ? 'transparent'
+        : 'var(--md-sys-color-outline-variant)');
+
+  return (
+    <div
+      className={`relative inline-flex shrink-0 items-center justify-center rounded-full ${className}`}
+      style={{
+        width: frameSize,
+        height: frameSize,
+      }}
+    >
+      {/* Subtle GPU-only working ring when using a custom uploaded avatar */}
+      {hasCustomImage && isWorking && !reducedMotion && (
+        <span
+          aria-hidden="true"
+          className="wb-animate-breathe pointer-events-none absolute -inset-[2px] rounded-full"
+          style={{
+            border: '1.5px solid var(--md-sys-color-primary)',
+          }}
+        />
+      )}
+
+      <div
+        className="flex h-full w-full items-center justify-center overflow-hidden rounded-full"
+        style={{
+          backgroundColor: resolvedBg,
+          border:
+            resolvedBorder === 'transparent'
+              ? 'none'
+              : `1px solid ${resolvedBorder}`,
+        }}
+      >
+        {hasCustomImage ? (
+          <img
+            src={avatarUrl!}
+            alt={name}
+            className="h-full w-full rounded-full object-cover"
+          />
+        ) : monogram ? (
+          <span
+            className="select-none font-medium leading-none"
+            style={{
+              fontSize: Math.max(10, Math.round(frameSize * 0.36)),
+              color: 'var(--md-sys-color-on-primary-container)',
+            }}
+          >
+            {monogram}
+          </span>
+        ) : (
+          <AgentBotAvatar
+            client={client}
+            size={botSize}
+            activity={activity}
+            light={isLight}
+            reducedMotion={botReducedMotion}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
 
 /** Clean human-readable Chinese speaker name (no noisy `@roleId` syntax in headers). */
 export function getSpeakerName(

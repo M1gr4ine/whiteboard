@@ -97,6 +97,8 @@ export interface RoleProfile {
   enabled: boolean;
   sortOrder: number;
   accentColor?: string;
+  avatarUrl?: string | null;
+  builtin?: boolean;
 }
 
 export interface ModelQuotaInfo {

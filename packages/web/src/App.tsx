@@ -3,7 +3,23 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AlertTriangle, Loader2, Plus, X } from 'lucide-react';
 import type { DemoAction } from '@whiteboard/protocol';
 import { useWhiteboard } from './api/useWhiteboard';
-import { syncNativeHudMode } from './api/tauriHud';
+import {
+  getHudWindowMetrics,
+  HUD_PREFS_STORAGE_KEY,
+  readHudPrefs,
+  readUserAvatar,
+  REDUCED_MOTION_STORAGE_KEY,
+  THEME_STORAGE_KEY,
+  USER_AVATAR_STORAGE_KEY,
+  writeHudPrefs,
+  writeUserAvatar,
+  type HudPrefs,
+} from './api/hudPrefs';
+import {
+  isDedicatedHudWindow,
+  isTauriDesktop,
+  syncNativeHudMode,
+} from './api/tauriHud';
 import { Sidebar, type MainAreaRoute } from './components/Sidebar';
 import { SettingsView } from './components/SettingsView';
 import { NewSessionDialog } from './components/NewSessionDialog';
@@ -14,8 +30,13 @@ type ThemeMode = 'dark' | 'light';
 
 function readInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'dark';
-  const saved = window.localStorage.getItem('whiteboard-theme');
+  const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
   return saved === 'light' ? 'light' : 'dark';
+}
+
+function readInitialReducedMotion(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.localStorage.getItem(REDUCED_MOTION_STORAGE_KEY) === 'true';
 }
 
 export function App() {
@@ -31,13 +52,28 @@ export function App() {
     pullBoard,
     answerDecision,
     updateRole,
+    createRole,
+    deleteRole,
     runDemoAction,
     dismissToast,
   } = useWhiteboard();
 
+  const dedicatedHud = isDedicatedHudWindow();
+  const inDesktop = isTauriDesktop();
+
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
-  const [reducedMotion, setReducedMotion] = useState(false);
-  const [hudMode, setHudMode] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState<boolean>(
+    readInitialReducedMotion,
+  );
+  const [hudPrefs, setHudPrefs] = useState<HudPrefs>(readHudPrefs);
+  const [userAvatarUrl, setUserAvatarUrl] = useState<string | null>(
+    readUserAvatar,
+  );
+
+  const [browserHudMode, setBrowserHudMode] = useState(false);
+  const [shrinkingToHud, setShrinkingToHud] = useState(false);
+  const [mainEnterSeq, setMainEnterSeq] = useState(0);
+
   const [route, setRoute] = useState<MainAreaRoute>({
     kind: 'chat',
     runId: null,
@@ -53,8 +89,59 @@ export function App() {
     root.classList.remove('dark', 'light');
     root.classList.add(theme);
     root.dataset.theme = theme;
-    window.localStorage.setItem('whiteboard-theme', theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        REDUCED_MOTION_STORAGE_KEY,
+        reducedMotion ? 'true' : 'false',
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [reducedMotion]);
+
+  // Cross-window sync between "main" and dedicated transparent "hud" window
+  useEffect(() => {
+    const syncFromStorage = () => {
+      setTheme(readInitialTheme());
+      setReducedMotion(readInitialReducedMotion());
+      setHudPrefs(readHudPrefs());
+      setUserAvatarUrl(readUserAvatar());
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (
+        e.key === THEME_STORAGE_KEY ||
+        e.key === REDUCED_MOTION_STORAGE_KEY ||
+        e.key === HUD_PREFS_STORAGE_KEY ||
+        e.key === USER_AVATAR_STORAGE_KEY
+      ) {
+        syncFromStorage();
+      }
+    };
+    const onMainEnter = () => {
+      setShrinkingToHud(false);
+      setMainEnterSeq((n) => n + 1);
+      syncFromStorage();
+    };
+    const onHudEnter = () => {
+      syncFromStorage();
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('whiteboard-main-enter', onMainEnter);
+    window.addEventListener('whiteboard-hud-enter', onHudEnter);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('whiteboard-main-enter', onMainEnter);
+      window.removeEventListener('whiteboard-hud-enter', onHudEnter);
+    };
+  }, []);
 
   // Keep selected session synced when bootstrap populates initial active run
   const routeRunId = route.kind === 'chat' ? route.runId : null;
@@ -67,21 +154,34 @@ export function App() {
     }
   }, [route.kind, routeRunId, state.selectedRunId, state.activeRunDetail]);
 
-  // Keyboard shortcuts: Cmd/Ctrl+, opens Settings; Esc exits HUD mode
+  // Keyboard shortcut: Cmd/Ctrl+, opens Settings
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
-        if (hudMode) {
-          setHudMode(false);
-          void syncNativeHudMode(false, false);
+        if (dedicatedHud) {
+          void syncNativeHudMode({ hud: false, expanded: false });
+          return;
+        }
+        if (browserHudMode) {
+          setBrowserHudMode(false);
         }
         setRoute({ kind: 'settings' });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hudMode]);
+  }, [browserHudMode, dedicatedHud]);
+
+  const handleHudPrefsChange = useCallback((next: HudPrefs) => {
+    setHudPrefs(next);
+    writeHudPrefs(next);
+  }, []);
+
+  const handleUserAvatarChange = useCallback((dataUrl: string | null) => {
+    setUserAvatarUrl(dataUrl);
+    writeUserAvatar(dataUrl);
+  }, []);
 
   const handleSelectRun = useCallback(
     (runId: string) => {
@@ -97,13 +197,43 @@ export function App() {
   }, []);
 
   const handleEnterHudMode = useCallback(() => {
-    setHudMode(true);
-  }, []);
+    if (shrinkingToHud) return;
+    const collapsedMetrics = getHudWindowMetrics(hudPrefs, 'collapsed');
+
+    const finishEnter = () => {
+      if (inDesktop) {
+        void syncNativeHudMode({
+          hud: true,
+          expanded: false,
+          edge: hudPrefs.edge,
+          width: collapsedMetrics.width,
+          height: collapsedMetrics.height,
+          anchorReset: false,
+        }).then(() => {
+          setShrinkingToHud(false);
+        });
+      } else {
+        setShrinkingToHud(false);
+        setBrowserHudMode(true);
+      }
+    };
+
+    if (reducedMotion) {
+      finishEnter();
+      return;
+    }
+
+    setShrinkingToHud(true);
+    window.setTimeout(finishEnter, 165);
+  }, [hudPrefs, inDesktop, reducedMotion, shrinkingToHud]);
 
   const handleExitHudMode = useCallback(() => {
-    setHudMode(false);
-    void syncNativeHudMode(false, false);
-  }, []);
+    if (dedicatedHud || inDesktop) {
+      void syncNativeHudMode({ hud: false, expanded: false });
+    }
+    setBrowserHudMode(false);
+    setMainEnterSeq((n) => n + 1);
+  }, [dedicatedHud, inDesktop]);
 
   const handleRunDemoAction = useCallback(
     async (action: DemoAction) => {
@@ -123,6 +253,8 @@ export function App() {
       ? state.lastPulledEvent
       : null;
 
+  const showHudView = dedicatedHud || browserHudMode;
+
   return (
     <MotionConfig reducedMotion={reducedMotion ? 'always' : 'user'}>
       <div
@@ -130,17 +262,20 @@ export function App() {
         data-reduced-motion={reducedMotion ? 'true' : 'false'}
         className="h-screen w-screen overflow-hidden"
         style={{
-          backgroundColor: 'var(--md-sys-color-surface)',
+          backgroundColor: dedicatedHud
+            ? 'transparent'
+            : 'var(--md-sys-color-surface)',
           color: 'var(--md-sys-color-on-surface)',
         }}
       >
-        {hudMode ? (
+        {showHudView ? (
           <HudModeView
             providers={state.providers}
             roles={state.roles}
             runs={state.runs}
             standingApprovals={standingApprovals}
             lastDecisionRequested={state.lastDecisionRequested}
+            hudPrefs={hudPrefs}
             theme={theme}
             reducedMotion={reducedMotion}
             onExitHudMode={handleExitHudMode}
@@ -150,7 +285,24 @@ export function App() {
             }
           />
         ) : (
-          <div className="flex h-full w-full overflow-hidden">
+          <motion.div
+            key={mainEnterSeq}
+            initial={
+              reducedMotion || mainEnterSeq === 0
+                ? false
+                : { opacity: 0, scale: 0.97 }
+            }
+            animate={
+              shrinkingToHud
+                ? { opacity: 0.15, scale: 0.96 }
+                : { opacity: 1, scale: 1 }
+            }
+            transition={{
+              duration: reducedMotion ? 0 : shrinkingToHud ? 0.16 : 0.2,
+              ease: [0.2, 0.9, 0.2, 1],
+            }}
+            className="flex h-full w-full overflow-hidden"
+          >
             {/* Left M3 Navigation Drawer (Projects + Nested Sessions + HUD & 设置) */}
             <Sidebar
               route={route}
@@ -195,10 +347,16 @@ export function App() {
                   dbPath={state.serverInfo?.dbPath}
                   theme={theme}
                   reducedMotion={reducedMotion}
+                  hudPrefs={hudPrefs}
+                  userAvatarUrl={userAvatarUrl}
                   busyDemoAction={state.busyDemoAction}
                   onThemeChange={setTheme}
                   onReducedMotionChange={setReducedMotion}
+                  onHudPrefsChange={handleHudPrefsChange}
+                  onUserAvatarChange={handleUserAvatarChange}
                   onUpdateRole={updateRole}
+                  onCreateRole={createRole}
+                  onDeleteRole={deleteRole}
                   onRunDemoAction={handleRunDemoAction}
                 />
               ) : state.loading && !state.activeRunDetail ? (
@@ -208,7 +366,9 @@ export function App() {
                     className="wb-animate-spin"
                     style={{ color: 'var(--md-sys-color-primary)' }}
                   />
-                  <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                  <span
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
                     正在加载…
                   </span>
                 </div>
@@ -219,6 +379,7 @@ export function App() {
                   providers={state.providers}
                   theme={theme}
                   reducedMotion={reducedMotion}
+                  userAvatarUrl={userAvatarUrl}
                   lastPulledEvent={activeRunLastPulled}
                   retractedUndoMap={state.retractedUndoMap}
                   busyDemoAction={state.busyDemoAction}
@@ -289,12 +450,12 @@ export function App() {
                 return res;
               }}
             />
-          </div>
+          </motion.div>
         )}
 
         {/* Quiet M3 Snackbar */}
         <AnimatePresence>
-          {state.toast && !hudMode && (
+          {state.toast && !showHudView && (
             <motion.div
               key={state.toast.id}
               initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}

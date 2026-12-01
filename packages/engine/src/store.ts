@@ -138,6 +138,8 @@ interface RoleRow {
   enabled: number;
   sort_order: number;
   accent_color: string | null;
+  avatar_url: string | null;
+  builtin: number;
 }
 
 interface PresetRow {
@@ -310,6 +312,8 @@ function mapRoleRow(row: RoleRow): RoleProfile {
     enabled: row.enabled !== 0,
     sortOrder: row.sort_order,
     accentColor: row.accent_color ?? undefined,
+    avatarUrl: row.avatar_url ?? null,
+    builtin: row.builtin !== 0,
   };
 }
 
@@ -761,8 +765,9 @@ export class BoardStore {
       .prepare(
         `INSERT INTO board_role_profiles (
            role_id, title, responsibilities, client, model,
-           codex_launch_mode, workspace_mode, enabled, sort_order, accent_color
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           codex_launch_mode, workspace_mode, enabled, sort_order, accent_color,
+           avatar_url, builtin
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(role_id) DO UPDATE SET
            title = excluded.title,
            responsibilities = excluded.responsibilities,
@@ -772,7 +777,8 @@ export class BoardStore {
            workspace_mode = excluded.workspace_mode,
            enabled = excluded.enabled,
            sort_order = excluded.sort_order,
-           accent_color = excluded.accent_color`,
+           accent_color = excluded.accent_color,
+           avatar_url = excluded.avatar_url`,
       )
       .run(
         profile.roleId,
@@ -785,8 +791,17 @@ export class BoardStore {
         profile.enabled ? 1 : 0,
         profile.sortOrder,
         profile.accentColor ?? null,
+        profile.avatarUrl ?? null,
+        profile.builtin ? 1 : 0,
       );
     return this.getRoleProfile(profile.roleId)!;
+  }
+
+  deleteRoleProfile(roleId: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM board_role_profiles WHERE role_id = ?`)
+      .run(roleId);
+    return res.changes > 0;
   }
 
   /* ---------------------------- Workflow Presets ---------------------------- */

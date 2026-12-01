@@ -207,6 +207,15 @@ body,
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* True transparent canvas for dedicated Tauri v2 "hud" window (?mode=hud) */
+html.wb-hud-transparent,
+html.wb-hud-transparent body,
+html.wb-hud-transparent #root {
+  background: transparent !important;
+  background-color: transparent !important;
+  overflow: hidden;
+}
+
 .wb-mono {
   font-family:
     'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo,
@@ -218,13 +227,29 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* M3 keyboard focus ring: 3px solid, 2px outer offset */
+/* M3 keyboard focus ring strictly on buttons, links, and switches */
 button:focus-visible,
-input:focus-visible,
-textarea:focus-visible,
-select:focus-visible {
+a:focus-visible,
+[role='switch']:focus-visible {
   outline: 3px solid var(--md-sys-color-primary);
   outline-offset: 2px;
+}
+
+/* Clean normal desktop inputs without thick highlight ring */
+input:focus,
+input:focus-visible,
+textarea:focus,
+textarea:focus-visible,
+select:focus,
+select:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+input:not(.wb-plain-input):focus,
+textarea:not(.wb-plain-input):focus,
+select:not(.wb-plain-input):focus {
+  border-color: var(--md-sys-color-outline);
 }
 
 /* M3 interactive state-layer utility (color/background only — zero filter/shadow animation) */
@@ -272,7 +297,7 @@ select:focus-visible {
 .m3-hud-accordion {
   display: grid;
   grid-template-rows: 0fr;
-  transition: grid-template-rows 280ms cubic-bezier(0.2, 0.9, 0.2, 1);
+  transition: grid-template-rows 260ms cubic-bezier(0.2, 0.9, 0.2, 1);
 }
 
 .m3-hud-accordion[data-open='true'] {
@@ -289,9 +314,43 @@ select:focus-visible {
     transform 220ms cubic-bezier(0.2, 0.9, 0.2, 1);
 }
 
+.m3-hud-accordion[data-direction='up'] .m3-hud-accordion-inner {
+  transform: translateY(4px);
+}
+
 .m3-hud-accordion[data-open='true'] .m3-hud-accordion-inner {
   opacity: 1;
   transform: translateY(0);
+}
+
+/* Horizontal Split-Channel Accordion for Left / Right Vertical HUD Columns */
+.m3-hud-accordion-x {
+  display: grid;
+  grid-template-columns: 0fr;
+  transition: grid-template-columns 260ms cubic-bezier(0.2, 0.9, 0.2, 1);
+}
+
+.m3-hud-accordion-x[data-open='true'] {
+  grid-template-columns: 1fr;
+}
+
+.m3-hud-accordion-x-inner {
+  overflow: hidden;
+  min-width: 0;
+  opacity: 0;
+  transform: translateX(-4px);
+  transition:
+    opacity 150ms cubic-bezier(0.31, 0.94, 0.34, 1),
+    transform 220ms cubic-bezier(0.2, 0.9, 0.2, 1);
+}
+
+.m3-hud-accordion-x[data-direction='left'] .m3-hud-accordion-x-inner {
+  transform: translateX(4px);
+}
+
+.m3-hud-accordion-x[data-open='true'] .m3-hud-accordion-x-inner {
+  opacity: 1;
+  transform: translateX(0);
 }
 
 /* Chat message supersede/retract accordion (shared with GroupChatPane) */
@@ -391,6 +450,8 @@ select:focus-visible {
   }
   .m3-hud-accordion,
   .m3-hud-accordion-inner,
+  .m3-hud-accordion-x,
+  .m3-hud-accordion-x-inner,
   .wb-accordion {
     transition-duration: 0ms !important;
   }
@@ -412,6 +473,8 @@ select:focus-visible {
 
 [data-reduced-motion='true'] .m3-hud-accordion,
 [data-reduced-motion='true'] .m3-hud-accordion-inner,
+[data-reduced-motion='true'] .m3-hud-accordion-x,
+[data-reduced-motion='true'] .m3-hud-accordion-x-inner,
 [data-reduced-motion='true'] .wb-accordion {
   transition-duration: 0ms !important;
 }

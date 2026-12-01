@@ -21,6 +21,8 @@ import {
   type BoardStartRunResponse,
   type BoardUndoRetractResponse,
   type BootstrapResponse,
+  type CreateRoleProfileResponse,
+  type DeleteRoleProfileResponse,
   type DemoActionResponse,
   type HealthResponse,
   type RunDetail,
@@ -353,16 +355,55 @@ test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async 
     assert.equal(loser.data.ok, false);
     assert.equal(loser.data.code, 'DECISION_ALREADY_RESOLVED');
 
-    // PATCH /api/roles/:roleId
+    // PATCH /api/roles/:roleId + POST /api/roles + DELETE /api/roles/:roleId
+    const avatarPng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
     const roleUpdated = await fetchJson<UpdateRoleProfileResponse>(
       `${started.url}/api/roles/qa`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ title: 'QA 与自动化验收工程师' }),
+        body: JSON.stringify({
+          title: 'QA 与自动化验收工程师',
+          responsibilities: '自动化验收与回归测试',
+          avatarUrl: avatarPng,
+        }),
       },
     );
     assert.equal(roleUpdated.status, 200);
     assert.equal(roleUpdated.data.role.title, 'QA 与自动化验收工程师');
+    assert.equal(roleUpdated.data.role.avatarUrl, avatarPng);
+    assert.equal(roleUpdated.data.role.builtin, true);
+
+    const roleCreated = await fetchJson<CreateRoleProfileResponse>(
+      `${started.url}/api/roles`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          roleId: 'sec-auditor',
+          title: '安全审计',
+          responsibilities: '依赖漏洞与权限边界审计',
+          client: 'codex',
+          avatarUrl: avatarPng,
+        }),
+      },
+    );
+    assert.equal(roleCreated.status, 201);
+    assert.equal(roleCreated.data.role.roleId, 'sec-auditor');
+    assert.equal(roleCreated.data.role.builtin, false);
+
+    const builtinDel = await fetchJson<{ ok: false; code: string }>(
+      `${started.url}/api/roles/qa`,
+      { method: 'DELETE' },
+    );
+    assert.equal(builtinDel.status, 400);
+    assert.equal(builtinDel.data.code, 'INVALID_ARGUMENT');
+
+    const customDel = await fetchJson<DeleteRoleProfileResponse>(
+      `${started.url}/api/roles/sec-auditor`,
+      { method: 'DELETE' },
+    );
+    assert.equal(customDel.status, 200);
+    assert.deepEqual(customDel.data, { ok: true, roleId: 'sec-auditor' });
 
     // Non-reset demo action targeting a real run -> 403 NOT_AUTHOR (D1)
     const badDemo = await fetchJson<{ ok: false; code: string }>(

@@ -416,12 +416,38 @@ export interface UpdateRoleProfileRequest {
   codexLaunchMode?: CodexLaunchMode;
   workspaceMode?: WorkspaceMode;
   enabled?: boolean;
+  avatarUrl?: string | null;
+  accentColor?: string;
   callId?: string;
 }
 
 export interface UpdateRoleProfileResponse {
   ok: true;
   role: RoleProfile;
+}
+
+export interface CreateRoleProfileRequest {
+  roleId: string;
+  title: string;
+  responsibilities: string;
+  client: ClientKind;
+  model?: string | null;
+  codexLaunchMode?: CodexLaunchMode;
+  workspaceMode?: WorkspaceMode;
+  avatarUrl?: string | null;
+  accentColor?: string;
+  enabled?: boolean;
+  callId?: string;
+}
+
+export interface CreateRoleProfileResponse {
+  ok: true;
+  role: RoleProfile;
+}
+
+export interface DeleteRoleProfileResponse {
+  ok: true;
+  roleId: string;
 }
 
 /* -------------------------------------------------------------------------- */

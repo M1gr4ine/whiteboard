@@ -1,5 +1,7 @@
+import type { HudEdge } from './hudPrefs';
+
 /**
- * Native Tauri v2 window bridge for HUD Mode morphing.
+ * Native Tauri v2 window bridge for transparent HUD window morphing & edge docking.
  * Gracefully degrades to a no-op when running in a standard browser tab.
  */
 
@@ -25,6 +27,15 @@ interface TauriInvokeHolder {
   };
 }
 
+export interface SyncHudModeOptions {
+  hud: boolean;
+  expanded: boolean;
+  edge?: HudEdge;
+  width?: number;
+  height?: number;
+  anchorReset?: boolean;
+}
+
 function getInvoke() {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as TauriInvokeHolder;
@@ -35,14 +46,27 @@ export function isTauriDesktop(): boolean {
   return getInvoke() !== null;
 }
 
+export function isDedicatedHudWindow(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('mode') === 'hud';
+}
+
 export async function syncNativeHudMode(
-  hud: boolean,
-  expanded: boolean,
+  options: SyncHudModeOptions,
 ): Promise<boolean> {
   const invoke = getInvoke();
   if (!invoke) return false;
   try {
-    await invoke('set_hud_mode', { hud, expanded });
+    await invoke('set_hud_mode', {
+      hud: options.hud,
+      expanded: options.expanded,
+      ...(options.edge ? { edge: options.edge } : {}),
+      ...(typeof options.width === 'number' ? { width: options.width } : {}),
+      ...(typeof options.height === 'number' ? { height: options.height } : {}),
+      ...(typeof options.anchorReset === 'boolean'
+        ? { anchorReset: options.anchorReset }
+        : {}),
+    });
     return true;
   } catch {
     return false;

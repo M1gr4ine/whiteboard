@@ -22,6 +22,7 @@ import {
   type BoardStartRunRequest,
   type BootstrapResponse,
   type CallerContext,
+  type CreateRoleProfileRequest,
   type DecisionSurface,
   type DemoAction,
   type HealthResponse,
@@ -703,9 +704,21 @@ export function createHttpServer(
           return;
         }
 
-        // PATCH /api/roles/:roleId
+        // POST /api/roles
+        if (method === 'POST' && pathname === '/api/roles') {
+          const body = await readJsonBody(req);
+          const payload: CreateRoleProfileRequest = {
+            ...(body as unknown as CreateRoleProfileRequest),
+            callId: resolveCallId(req, body),
+          };
+          const created = engine.createRoleProfile(payload);
+          sendJson(req, res, 201, created);
+          return;
+        }
+
+        // PATCH /api/roles/:roleId & DELETE /api/roles/:roleId
         const roleMatch = pathname.match(/^\/api\/roles\/([^/]+)$/);
-        if (method === 'PATCH' && roleMatch) {
+        if (roleMatch && method === 'PATCH') {
           const roleId = decodeURIComponent(roleMatch[1]);
           const body = await readJsonBody(req);
           const payload: UpdateRoleProfileRequest = {
@@ -715,6 +728,12 @@ export function createHttpServer(
           };
           const updated = engine.updateRoleProfile(payload);
           sendJson(req, res, 200, updated);
+          return;
+        }
+        if (roleMatch && method === 'DELETE') {
+          const roleId = decodeURIComponent(roleMatch[1]);
+          const deleted = engine.deleteRoleProfile(roleId);
+          sendJson(req, res, 200, deleted);
           return;
         }
 

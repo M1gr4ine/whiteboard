@@ -2,13 +2,14 @@ import { useState } from 'react';
 import { motion } from 'motion/react';
 import { Check, Loader2 } from 'lucide-react';
 import type { BoardDecisionSpec, ClientKind } from '@whiteboard/protocol';
-import { AgentBotAvatar } from '../../hud-bots';
+import { ChatAvatar } from './chatUtils';
 
 export interface InlineDecisionCardProps {
   seq: number;
   decision: BoardDecisionSpec;
   speakerName: string;
   authorClient: ClientKind | string;
+  avatarUrl?: string | null;
   timeLabel?: string;
   isLight: boolean;
   reducedMotion: boolean;
@@ -24,6 +25,7 @@ export function InlineDecisionCard({
   decision,
   speakerName,
   authorClient,
+  avatarUrl,
   timeLabel,
   isLight,
   reducedMotion,
@@ -34,6 +36,7 @@ export function InlineDecisionCard({
     return decision.multiSelect && rec ? [rec.id] : [];
   });
   const [freeform, setFreeform] = useState('');
+  const [inputFocused, setInputFocused] = useState(false);
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
   const [rippleState, setRippleState] = useState<{
     key: string;
@@ -92,24 +95,21 @@ export function InlineDecisionCard({
           : 'var(--md-sys-elevation-level1)',
       }}
     >
-      {/* Header: animated AgentBotAvatar + speaker + calm state chip */}
+      {/* Header: inset circular avatar + speaker + calm state chip */}
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[16px]"
-            style={{
-              backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
-              border: '1px solid var(--md-sys-color-outline-variant)',
-            }}
-          >
-            <AgentBotAvatar
-              client={authorClient}
-              size={24}
-              activity={isResolved ? 'done' : 'waiting'}
-              light={isLight}
-              reducedMotion={reducedMotion}
-            />
-          </div>
+          <ChatAvatar
+            client={authorClient}
+            avatarUrl={avatarUrl}
+            name={speakerName}
+            frameSize={28}
+            botSize={18}
+            activity={isResolved ? 'done' : 'waiting'}
+            isLight={isLight}
+            reducedMotion={reducedMotion}
+            backgroundColor="var(--md-sys-color-surface-container-lowest)"
+            borderColor="var(--md-sys-color-outline-variant)"
+          />
           <div className="flex min-w-0 items-center gap-2">
             <span
               className="truncate text-[13px] font-medium"
@@ -311,6 +311,8 @@ export function InlineDecisionCard({
               type="text"
               value={freeform}
               onChange={(e) => setFreeform(e.target.value)}
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
               onKeyDown={(e) => {
                 if (
                   e.key === 'Enter' &&
@@ -321,11 +323,18 @@ export function InlineDecisionCard({
                 }
               }}
               placeholder="补充说明…"
-              className="flex-1 rounded-[12px] px-3 py-2 text-[13px] outline-none"
+              className="wb-plain-input flex-1 rounded-[12px] px-3 py-2 text-[13px] outline-none focus:outline-none focus-visible:outline-none"
               style={{
                 backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
                 color: 'var(--md-sys-color-on-surface)',
-                border: '1px solid var(--md-sys-color-outline-variant)',
+                border: `1px solid ${
+                  inputFocused
+                    ? 'var(--md-sys-color-outline)'
+                    : 'var(--md-sys-color-outline-variant)'
+                }`,
+                outline: 'none',
+                boxShadow: 'none',
+                transition: 'border-color 150ms ease',
               }}
             />
           ) : null}

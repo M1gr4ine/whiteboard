@@ -27,6 +27,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
     enabled: true,
     sortOrder: 1,
     accentColor: '#3B82F6',
+    builtin: true,
   },
   {
     roleId: 'architect',
@@ -39,6 +40,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
     enabled: true,
     sortOrder: 2,
     accentColor: '#6366F1',
+    builtin: true,
   },
   {
     roleId: 'backend',
@@ -51,6 +53,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
     enabled: true,
     sortOrder: 3,
     accentColor: '#10B981',
+    builtin: true,
   },
   {
     roleId: 'frontend',
@@ -63,6 +66,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
     enabled: true,
     sortOrder: 4,
     accentColor: '#0EA5E9',
+    builtin: true,
   },
   {
     roleId: 'reviewer',
@@ -75,6 +79,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
     enabled: true,
     sortOrder: 5,
     accentColor: '#F59E0B',
+    builtin: true,
   },
   {
     roleId: 'qa',
@@ -87,6 +92,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
     enabled: true,
     sortOrder: 6,
     accentColor: '#14B8A6',
+    builtin: true,
   },
 ];
 

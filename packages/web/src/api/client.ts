@@ -15,6 +15,9 @@ import type {
   BoardStartRunResponse,
   BoardUndoRetractResponse,
   BootstrapResponse,
+  CreateRoleProfileRequest,
+  CreateRoleProfileResponse,
+  DeleteRoleProfileResponse,
   DemoAction,
   DemoActionResponse,
   DispatcherSummary,
@@ -230,6 +233,27 @@ export const whiteboardApi = {
           ...patch,
           callId: makeCallId('role'),
         }),
+      },
+    );
+  },
+
+  createRole(
+    input: CreateRoleProfileRequest,
+  ): Promise<CreateRoleProfileResponse> {
+    return requestJson<CreateRoleProfileResponse>('/api/roles', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        callId: input.callId ?? makeCallId('role_create'),
+      }),
+    });
+  },
+
+  deleteRole(roleId: string): Promise<DeleteRoleProfileResponse> {
+    return requestJson<DeleteRoleProfileResponse>(
+      `/api/roles/${encodeURIComponent(roleId)}`,
+      {
+        method: 'DELETE',
       },
     );
   },

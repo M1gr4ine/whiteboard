@@ -7,8 +7,12 @@ import type {
   BoardRunMember,
   RoleProfile,
 } from '@whiteboard/protocol';
-import { AgentBotAvatar } from '../../hud-bots';
-import { cleanHumanBriefText, getSpeakerName } from './chatUtils';
+import {
+  ChatAvatar,
+  cleanHumanBriefText,
+  getRoleAvatarUrl,
+  getSpeakerName,
+} from './chatUtils';
 
 export interface ChatComposerProps {
   members: BoardRunMember[];
@@ -32,6 +36,7 @@ export function ChatComposer({
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -103,7 +108,7 @@ export function ChatComposer({
   return (
     <div
       ref={containerRef}
-      className="relative mx-auto w-full max-w-[840px] shrink-0 px-5 pb-4 pt-2"
+      className="relative w-full max-w-[920px] shrink-0 pb-4 pl-4 pr-10 pt-2"
     >
       {/* Floating @ mention chip selector */}
       <AnimatePresence>
@@ -135,12 +140,17 @@ export function ChatComposer({
                     border: '1px solid var(--md-sys-color-outline-variant)',
                   }}
                 >
-                  <AgentBotAvatar
+                  <ChatAvatar
                     client={member.effectiveClient}
-                    size={18}
+                    avatarUrl={getRoleAvatarUrl(member.roleId, roles)}
+                    name={name}
+                    frameSize={20}
+                    botSize={16}
                     activity="idle"
-                    light={isLight}
+                    isLight={isLight}
                     reducedMotion={reducedMotion}
+                    borderColor="transparent"
+                    backgroundColor="transparent"
                   />
                   <span>{name}</span>
                 </button>
@@ -162,12 +172,17 @@ export function ChatComposer({
         )}
       </AnimatePresence>
 
-      {/* Main M3 Composer Container */}
+      {/* Main M3 Composer Container — clean 1px border tone shift on focus, zero heavy highlight ring */}
       <div
         className="overflow-hidden rounded-[24px] px-3.5 py-2.5"
         style={{
           backgroundColor: 'var(--md-sys-color-surface-container-high)',
-          border: '1px solid var(--md-sys-color-outline-variant)',
+          border: `1px solid ${
+            isFocused
+              ? 'var(--md-sys-color-outline)'
+              : 'var(--md-sys-color-outline-variant)'
+          }`,
+          transition: 'border-color 150ms ease',
         }}
       >
         {/* Slim Supersede Banner when updating a previously read brief */}
@@ -223,15 +238,19 @@ export function ChatComposer({
             ref={textareaRef}
             value={text}
             onChange={(e) => handleChange(e.target.value)}
+            onFocus={() => setIsFocused(true)}
+            onBlur={() => setIsFocused(false)}
             rows={1}
             placeholder={
               supersedeTarget
                 ? '输入更新后的简报内容…'
                 : '输入消息，@ 可提及成员…'
             }
-            className="max-h-32 min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none"
+            className="wb-plain-input max-h-32 min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
             style={{
               color: 'var(--md-sys-color-on-surface)',
+              outline: 'none',
+              boxShadow: 'none',
             }}
             onKeyDown={(e) => {
               if (e.key === 'Escape' && mentionMenuOpen) {

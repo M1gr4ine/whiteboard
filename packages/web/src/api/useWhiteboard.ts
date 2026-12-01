@@ -12,6 +12,7 @@ import type {
   BoardStartRunResponse,
   BoardUndoRetractResponse,
   BootstrapResponse,
+  CreateRoleProfileRequest,
   DecisionSurface,
   DemoAction,
   DemoActionResponse,
@@ -622,6 +623,40 @@ export function useWhiteboard() {
     [refreshAll, showToast],
   );
 
+  const createRole = useCallback(
+    async (input: CreateRoleProfileRequest) => {
+      try {
+        const res = await whiteboardApi.createRole(input);
+        if (res.ok) {
+          showToast(`已添加角色「${res.role.title}」`, 'emerald');
+          await refreshAll();
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '添加角色失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const deleteRole = useCallback(
+    async (roleId: string) => {
+      try {
+        const res = await whiteboardApi.deleteRole(roleId);
+        if (res.ok) {
+          showToast(`已删除 @${roleId}`, 'info');
+          await refreshAll();
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '删除角色失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
   const runDemoAction = useCallback(
     async (action: DemoAction, runId?: string): Promise<DemoActionResponse | null> => {
       setBusyDemoAction(action);
@@ -727,6 +762,8 @@ export function useWhiteboard() {
     pullBoard,
     answerDecision,
     updateRole,
+    createRole,
+    deleteRole,
     runDemoAction,
     showToast,
     dismissToast,

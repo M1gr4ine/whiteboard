@@ -119,6 +119,17 @@ impl SidecarManager {
         }
     }
 
+    pub fn port(&self) -> Option<u16> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .port
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     /// Starts the embedded Node.js Whiteboard server and returns the bound loopback port.
     pub fn start(&self) -> Result<(u16, ResolvedPaths), String> {
         if self.shutting_down.load(Ordering::SeqCst) {

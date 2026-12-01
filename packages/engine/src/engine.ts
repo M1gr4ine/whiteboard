@@ -3,6 +3,7 @@ import {
   DEFAULT_OFFERED_PROJECTS,
   DEFAULT_PROVIDER_CAPABILITIES,
   DEFAULT_UNDO_WINDOW_MS,
+  ROLE_ID_REGEX,
   extractMentions,
   formatDecisionId,
   type ActiveDecision,
@@ -40,6 +41,9 @@ import {
   type BoardUndoRetractResponse,
   type CallerContext,
   type ClientKind,
+  type CreateRoleProfileRequest,
+  type CreateRoleProfileResponse,
+  type DeleteRoleProfileResponse,
   type DemoAction,
   type DemoActionResponse,
   type DispatcherSummary,
@@ -160,6 +164,45 @@ function resolvePrincipal(
 
 function mintPullAckToken(): string {
   return `ack_${crypto.randomBytes(12).toString('hex')}`;
+}
+
+const VALID_ROLE_CLIENTS = new Set<ClientKind>([
+  'claude',
+  'codex',
+  'antigravity',
+  'deepseek',
+  'pi',
+  'opencode',
+]);
+const RESERVED_ROLE_IDS = new Set(['user', 'system', 'all']);
+const MAX_AVATAR_URL_CHARS = 512_000;
+const VALID_AVATAR_DATA_URL_REGEX =
+  /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const VALID_AVATAR_HTTP_URL_REGEX = /^https?:\/\/\S+$/i;
+
+function normalizeAvatarUrl(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') {
+    throw new BoardEngineError('INVALID_ARGUMENT', 'avatarUrl must be a string or null');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_AVATAR_URL_CHARS) {
+    throw new BoardEngineError(
+      'INVALID_ARGUMENT',
+      `avatarUrl exceeds maximum length of ${MAX_AVATAR_URL_CHARS} characters`,
+    );
+  }
+  if (
+    !VALID_AVATAR_DATA_URL_REGEX.test(trimmed) &&
+    !VALID_AVATAR_HTTP_URL_REGEX.test(trimmed)
+  ) {
+    throw new BoardEngineError(
+      'INVALID_ARGUMENT',
+      'avatarUrl must be a base64 image data URL (png/jpeg/webp/gif) or http(s) URL',
+    );
+  }
+  return trimmed;
 }
 
 export class BoardEngine {
@@ -2179,25 +2222,102 @@ export class BoardEngine {
     };
   }
 
+  createRoleProfile(
+    req: CreateRoleProfileRequest,
+  ): CreateRoleProfileResponse {
+    const roleId = typeof req.roleId === 'string' ? req.roleId.trim().toLowerCase() : '';
+    if (!ROLE_ID_REGEX.test(roleId) || RESERVED_ROLE_IDS.has(roleId)) {
+      throw new BoardEngineError(
+        'INVALID_ARGUMENT',
+        `Invalid roleId '${roleId}': must match ${ROLE_ID_REGEX.source} and not be reserved`,
+      );
+    }
+    if (typeof req.title !== 'string' || !req.title.trim()) {
+      throw new BoardEngineError('INVALID_ARGUMENT', 'title is required');
+    }
+    if (typeof req.responsibilities !== 'string' || !req.responsibilities.trim()) {
+      throw new BoardEngineError('INVALID_ARGUMENT', 'responsibilities is required');
+    }
+    if (!VALID_ROLE_CLIENTS.has(req.client)) {
+      throw new BoardEngineError('INVALID_ARGUMENT', `Invalid client: ${String(req.client)}`);
+    }
+    const avatarUrl = normalizeAvatarUrl(req.avatarUrl);
+
+    let change: BoardDeltaEvent | undefined;
+    const created = this.store.withWriteTransaction(() => {
+      if (this.store.getRoleProfile(roleId)) {
+        throw new BoardEngineError(
+          'INVALID_ARGUMENT',
+          `Role profile already exists: ${roleId}`,
+        );
+      }
+      const existingRoles = this.store.listRoleProfiles(true);
+      const sortOrder =
+        Math.max(0, ...existingRoles.map((r) => r.sortOrder)) + 1;
+      const globalRevision = this.store.nextGlobalRevision();
+      const role = this.store.upsertRoleProfile({
+        roleId,
+        title: req.title.trim(),
+        responsibilities: req.responsibilities.trim(),
+        client: req.client,
+        model: req.model ?? null,
+        codexLaunchMode: req.codexLaunchMode ?? 'auto',
+        workspaceMode: req.workspaceMode ?? 'shared',
+        enabled: req.enabled ?? true,
+        sortOrder,
+        accentColor: req.accentColor,
+        avatarUrl,
+        builtin: false,
+      });
+      const timestampMs = this.now();
+      change = this.store.appendChange(
+        null,
+        { type: 'SnapshotReset', reason: 'external_wal_sync', globalRevision, timestampMs },
+        timestampMs,
+      );
+      return role;
+    });
+    if (change) this.emit(change);
+    return { ok: true, role: created };
+  }
+
   updateRoleProfile(
     req: UpdateRoleProfileRequest,
   ): UpdateRoleProfileResponse {
-    let change: BoardDeltaEvent | undefined;
-    const updated = this.store.withWriteTransaction(() => {
-    const existing = this.store.getRoleProfile(req.roleId);
-    if (!existing) {
+    if (req.title !== undefined && (typeof req.title !== 'string' || !req.title.trim())) {
+      throw new BoardEngineError('INVALID_ARGUMENT', 'title must be a non-empty string');
+    }
+    if (
+      req.responsibilities !== undefined &&
+      (typeof req.responsibilities !== 'string' || !req.responsibilities.trim())
+    ) {
       throw new BoardEngineError(
         'INVALID_ARGUMENT',
-        `Unknown role profile: ${req.roleId}`,
+        'responsibilities must be a non-empty string',
       );
     }
+    if (req.client !== undefined && !VALID_ROLE_CLIENTS.has(req.client)) {
+      throw new BoardEngineError('INVALID_ARGUMENT', `Invalid client: ${String(req.client)}`);
+    }
+    const avatarPatch =
+      'avatarUrl' in req ? { avatarUrl: normalizeAvatarUrl(req.avatarUrl) } : {};
+
+    let change: BoardDeltaEvent | undefined;
+    const updated = this.store.withWriteTransaction(() => {
+      const existing = this.store.getRoleProfile(req.roleId);
+      if (!existing) {
+        throw new BoardEngineError(
+          'INVALID_ARGUMENT',
+          `Unknown role profile: ${req.roleId}`,
+        );
+      }
 
       const globalRevision = this.store.nextGlobalRevision();
       const role = this.store.upsertRoleProfile({
         ...existing,
-        ...(req.title !== undefined ? { title: req.title } : {}),
+        ...(req.title !== undefined ? { title: req.title.trim() } : {}),
         ...(req.responsibilities !== undefined
-          ? { responsibilities: req.responsibilities }
+          ? { responsibilities: req.responsibilities.trim() }
           : {}),
         ...(req.client !== undefined ? { client: req.client } : {}),
         ...('model' in req ? { model: req.model ?? null } : {}),
@@ -2208,13 +2328,48 @@ export class BoardEngine {
           ? { workspaceMode: req.workspaceMode }
           : {}),
         ...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
+        ...(req.accentColor !== undefined ? { accentColor: req.accentColor } : {}),
+        ...avatarPatch,
       });
       const timestampMs = this.now();
-      change = this.store.appendChange(null, {type:'SnapshotReset', reason:'external_wal_sync', globalRevision, timestampMs}, timestampMs);
+      change = this.store.appendChange(
+        null,
+        { type: 'SnapshotReset', reason: 'external_wal_sync', globalRevision, timestampMs },
+        timestampMs,
+      );
       return role;
     });
     if (change) this.emit(change);
     return { ok: true, role: updated };
+  }
+
+  deleteRoleProfile(roleId: string): DeleteRoleProfileResponse {
+    let change: BoardDeltaEvent | undefined;
+    this.store.withWriteTransaction(() => {
+      const existing = this.store.getRoleProfile(roleId);
+      if (!existing) {
+        throw new BoardEngineError(
+          'INVALID_ARGUMENT',
+          `Unknown role profile: ${roleId}`,
+        );
+      }
+      if (existing.builtin) {
+        throw new BoardEngineError(
+          'INVALID_ARGUMENT',
+          `Cannot delete built-in role profile: ${roleId}`,
+        );
+      }
+      this.store.deleteRoleProfile(roleId);
+      const globalRevision = this.store.nextGlobalRevision();
+      const timestampMs = this.now();
+      change = this.store.appendChange(
+        null,
+        { type: 'SnapshotReset', reason: 'external_wal_sync', globalRevision, timestampMs },
+        timestampMs,
+      );
+    });
+    if (change) this.emit(change);
+    return { ok: true, roleId };
   }
 
   observeSession(state: SessionLiveState): void {

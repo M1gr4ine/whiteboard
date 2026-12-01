@@ -5,8 +5,12 @@ import type {
   RoleProfile,
   RunDetail,
 } from '@whiteboard/protocol';
-import { AgentBotAvatar } from '../../hud-bots';
-import { getMemberBotActivity, getSpeakerName } from './chatUtils';
+import {
+  ChatAvatar,
+  getMemberBotActivity,
+  getRoleAvatarUrl,
+  getSpeakerName,
+} from './chatUtils';
 
 export const PULL_HORIZON_EASE = [0.2, 0.8, 0.2, 1] as const;
 
@@ -95,11 +99,12 @@ export function ChatPullHorizonCell({
         }}
       />
 
-      {/* Mini 18px AgentBotAvatar cursor chips */}
+      {/* Mini 20×20 circular cursor chips with inset 14px AgentBotAvatar / custom avatar */}
       <div className="relative z-10 flex flex-col items-center gap-1">
         {anchoredMembers.map((member) => {
           const name = getSpeakerName(member.roleId, roles);
           const activity = getMemberBotActivity(member, runDetail);
+          const avatarUrl = getRoleAvatarUrl(member.roleId, roles);
           const hasUnread = latestSeq > member.lastPulledSeq;
           const justPulled = recentlyPulledRoleIds.has(member.roleId);
 
@@ -118,15 +123,7 @@ export function ChatPullHorizonCell({
                     }
               }
               onClick={() => onPullBoard?.(member.roleId)}
-              className="m3-interactive relative flex h-[22px] w-[22px] items-center justify-center rounded-[11px]"
-              style={{
-                backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
-                border: `1.5px solid ${
-                  justPulled
-                    ? 'var(--md-sys-color-primary)'
-                    : 'var(--md-sys-color-outline-variant)'
-                }`,
-              }}
+              className="m3-interactive relative flex h-5 w-5 items-center justify-center rounded-full"
               title={
                 hasUnread
                   ? `${name} · 已读至此（点击同步最新消息）`
@@ -136,7 +133,7 @@ export function ChatPullHorizonCell({
               {justPulled && !reducedMotion && (
                 <motion.span
                   aria-hidden="true"
-                  className="pointer-events-none absolute -inset-1 rounded-[15px]"
+                  className="pointer-events-none absolute -inset-1 rounded-full"
                   style={{
                     border: '1.5px solid var(--md-sys-color-primary)',
                   }}
@@ -145,12 +142,21 @@ export function ChatPullHorizonCell({
                   transition={{ duration: 0.36, ease: 'easeOut' }}
                 />
               )}
-              <AgentBotAvatar
+              <ChatAvatar
                 client={member.effectiveClient}
-                size={18}
+                avatarUrl={avatarUrl}
+                name={name}
+                frameSize={20}
+                botSize={14}
                 activity={activity}
-                light={isLight}
+                isLight={isLight}
                 reducedMotion={reducedMotion}
+                backgroundColor="var(--md-sys-color-surface-container-lowest)"
+                borderColor={
+                  justPulled
+                    ? 'var(--md-sys-color-primary)'
+                    : 'var(--md-sys-color-outline-variant)'
+                }
               />
             </motion.button>
           );

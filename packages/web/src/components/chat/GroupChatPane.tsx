@@ -29,7 +29,6 @@ import type {
   RoleProfile,
   RunDetail,
 } from '@whiteboard/protocol';
-import { AgentBotAvatar } from '../../hud-bots';
 import { BriefMessageRow } from './BriefMessageRow';
 import { ChatComposer } from './ChatComposer';
 import {
@@ -37,9 +36,11 @@ import {
   computePullHorizonAnchors,
 } from './ChatPullHorizonRail';
 import {
+  ChatAvatar,
   cleanHumanBriefText,
   getMemberBotActivity,
   getMemberStatusLabel,
+  getRoleAvatarUrl,
   getSpeakerName,
 } from './chatUtils';
 
@@ -52,6 +53,7 @@ export interface GroupChatPaneProps {
   runDetail: RunDetail;
   roles: RoleProfile[];
   providers?: ProviderCapability[];
+  userAvatarUrl?: string | null;
   theme: 'dark' | 'light';
   reducedMotion: boolean;
   lastPulledEvent?: MemberPulledDeltaEvent | null;
@@ -88,6 +90,7 @@ const DEMO_MENU_ITEMS: { action: DemoAction; label: string }[] = [
 export function GroupChatPane({
   runDetail,
   roles,
+  userAvatarUrl,
   theme,
   reducedMotion,
   lastPulledEvent,
@@ -370,7 +373,7 @@ export function GroupChatPane({
       >
         {/* Minimal M3 Top App Bar (56px) */}
         <header
-          className="flex h-14 shrink-0 items-center justify-between gap-4 px-5"
+          className="flex h-14 shrink-0 items-center justify-between gap-4 px-4"
           style={{
             backgroundColor: 'var(--md-sys-color-surface)',
             borderBottom: '1px solid var(--md-sys-color-outline-variant)',
@@ -385,17 +388,14 @@ export function GroupChatPane({
             {run.title}
           </h1>
 
-          {/* Right: Participating Agents' Live Animated Avatars + HUD Toggle + Overflow Menu */}
+          {/* Right: Participating Agents' Avatars (28×28 frame, inset 18px bot, animated only when working) + HUD Toggle + Overflow Menu */}
           <div className="flex shrink-0 items-center gap-2">
-            {/* Quiet horizontal row of participating agents' animated AgentBotAvatars */}
-            <div
-              className="flex items-center gap-1"
-              aria-label="参与成员"
-            >
+            <div className="flex items-center gap-1" aria-label="参与成员">
               {members.map((member) => {
                 const activity = getMemberBotActivity(member, runDetail);
                 const name = getSpeakerName(member.roleId, roles);
                 const statusLabel = getMemberStatusLabel(member, activity);
+                const avatarUrl = getRoleAvatarUrl(member.roleId, roles);
                 const isStandby = member.materialization === 'standby';
 
                 return (
@@ -407,28 +407,29 @@ export function GroupChatPane({
                         void onPullBoard(member.roleId);
                       }
                     }}
-                    className="m3-interactive flex h-8 w-8 items-center justify-center rounded-[16px]"
+                    className="m3-interactive flex h-7 w-7 items-center justify-center rounded-full"
                     style={{
-                      backgroundColor:
-                        'var(--md-sys-color-surface-container-low)',
-                      border: `1px solid ${
-                        activity === 'waiting'
-                          ? 'var(--m3-status-waiting)'
-                          : activity === 'working'
-                            ? 'var(--md-sys-color-primary)'
-                            : 'var(--md-sys-color-outline-variant)'
-                      }`,
                       opacity: isStandby ? 0.55 : 1,
                     }}
                     title={`${name} · ${statusLabel}`}
                     aria-label={`${name} · ${statusLabel}`}
                   >
-                    <AgentBotAvatar
+                    <ChatAvatar
                       client={member.effectiveClient}
-                      size={24}
+                      avatarUrl={avatarUrl}
+                      name={name}
+                      frameSize={28}
+                      botSize={18}
                       activity={activity}
-                      light={isLight}
+                      isLight={isLight}
                       reducedMotion={effectiveReducedMotion}
+                      borderColor={
+                        activity === 'waiting'
+                          ? 'var(--m3-status-waiting)'
+                          : activity === 'working'
+                            ? 'var(--md-sys-color-primary)'
+                            : 'var(--md-sys-color-outline-variant)'
+                      }
                     />
                   </button>
                 );
@@ -562,7 +563,7 @@ export function GroupChatPane({
               borderBottom: '1px solid var(--md-sys-color-outline-variant)',
             }}
           >
-            <div className="mx-auto w-full max-w-[840px] px-5">
+            <div className="w-full max-w-[920px] pl-4 pr-10">
               <button
                 type="button"
                 onClick={() => setSpecExpanded((v) => !v)}
@@ -620,7 +621,7 @@ export function GroupChatPane({
           className="flex-1 overflow-y-auto"
           style={{ backgroundColor: 'var(--md-sys-color-surface)' }}
         >
-          <div className="mx-auto w-full max-w-[840px] px-5 py-5">
+          <div className="w-full max-w-[920px] py-5 pl-4 pr-10">
             <LayoutGroup id={`pull:${run.runId}`}>
               <div className="flex flex-col">
                 {/* Top horizon slot for active agents still at #1 / spec */}
@@ -667,6 +668,7 @@ export function GroupChatPane({
                             post={post}
                             runDetail={runDetail}
                             roles={roles}
+                            userAvatarUrl={userAvatarUrl}
                             isLatestByAuthor={
                               latestSeqByAuthor.get(post.authorRole) ===
                               post.seq

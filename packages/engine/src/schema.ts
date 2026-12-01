@@ -107,7 +107,9 @@ CREATE TABLE IF NOT EXISTS board_role_profiles (
     workspace_mode TEXT NOT NULL DEFAULT 'shared',
     enabled INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 0,
-    accent_color TEXT
+    accent_color TEXT,
+    avatar_url TEXT,
+    builtin INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS board_workflow_presets (
@@ -182,6 +184,29 @@ export function initDatabase(dbPath: string): DatabaseSync {
   try {
     db.exec(SCHEMA_DDL);
 
+    // Upgrade existing user SQLite files lacking avatar_url / builtin columns
+    const roleCols = new Set(
+      (
+        db.prepare(`PRAGMA table_info(board_role_profiles)`).all() as unknown as {
+          name: string;
+        }[]
+      ).map((c) => c.name),
+    );
+    if (!roleCols.has('avatar_url')) {
+      db.exec(`ALTER TABLE board_role_profiles ADD COLUMN avatar_url TEXT`);
+    }
+    if (!roleCols.has('builtin')) {
+      db.exec(
+        `ALTER TABLE board_role_profiles ADD COLUMN builtin INTEGER NOT NULL DEFAULT 0`,
+      );
+      const markBuiltin = db.prepare(
+        `UPDATE board_role_profiles SET builtin = 1 WHERE role_id = ?`,
+      );
+      for (const role of DEFAULT_ROLE_PROFILES) {
+        markBuiltin.run(role.roleId);
+      }
+    }
+
     db.prepare(
       `INSERT OR IGNORE INTO board_meta (key, value) VALUES ('global_revision', '0')`,
     ).run();
@@ -189,8 +214,9 @@ export function initDatabase(dbPath: string): DatabaseSync {
     const insertRole = db.prepare(`
       INSERT OR IGNORE INTO board_role_profiles (
         role_id, title, responsibilities, client, model,
-        codex_launch_mode, workspace_mode, enabled, sort_order, accent_color
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        codex_launch_mode, workspace_mode, enabled, sort_order, accent_color,
+        avatar_url, builtin
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     for (const role of DEFAULT_ROLE_PROFILES) {
@@ -205,6 +231,8 @@ export function initDatabase(dbPath: string): DatabaseSync {
         role.enabled ? 1 : 0,
         role.sortOrder,
         role.accentColor ?? null,
+        role.avatarUrl ?? null,
+        role.builtin ? 1 : 0,
       );
     }
 
