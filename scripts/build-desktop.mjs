@@ -43,6 +43,7 @@ const DEFAULT_CARGO_CACHE = 'F:\\DevTools\\yesplaymusic-build\\cargo-cache';
 
 const ARGS = new Set(process.argv.slice(2));
 const ICONS_ONLY = ARGS.has('--icons-only');
+const REGEN_ICONS = ARGS.has('--regen-icons');
 const SKIP_PNPM_BUILD = ARGS.has('--skip-pnpm-build');
 
 // ---------------------------------------------------------------------------
@@ -115,116 +116,127 @@ function blendOver(dst, sr, sg, sb, sa) {
   dst[3] = outA;
 }
 
+function sdFoldedCard(x, y) {
+  // Rounded sheet [13..51] x [13..51], r = 6.5, cut along top-right diagonal (39.5, 13) -> (51, 24.5)
+  const dBox = sdRoundedBox(x, y, 32, 32, 19, 19, 6.5);
+  // Half-plane x - y <= 26.5  (normalized by sqrt(2))
+  const dCut = (x - y - 26.5) * Math.SQRT1_2;
+  return Math.max(dBox, dCut);
+}
+
+function sdFoldFlap(x, y) {
+  // Top-right dog-ear fold: x >= 39.5, y <= 24.5, x - y <= 26.5, bottom-left corner rounded r=3.5
+  // Rounded bottom-left corner is equivalent to intersection with rounded box [39.5..55] x [9..24.5] r=3.5
+  const dCornerBox = sdRoundedBox(x, y, 47.25, 16.75, 7.75, 7.75, 3.5);
+  const dDiag = (x - y - 26.5) * Math.SQRT1_2;
+  const dTop = 13 - y;
+  const dRight = x - 51;
+  return Math.max(dCornerBox, dDiag, dTop, dRight);
+}
+
 function sampleIconPixel(x, y) {
   const c = [0, 0, 0, 0];
 
-  // Base rounded square: [2, 62] x [2, 62], r=14.5
-  const dBase = sdRoundedBox(x, y, 32, 32, 30, 30, 14.5);
-  if (dBase < 0.16) {
-    const cov = clamp01(0.5 - dBase / 0.32);
-    const tY = clamp01((y - 2) / 60);
-    let r = lerp(24, 11, tY);
-    let g = lerp(35, 16, tY);
-    let b = lerp(56, 27, tY);
+  // 1. Refined rounded squircle tile [2..62] x [2..62], rx=15
+  const dBase = sdRoundedBox(x, y, 32, 32, 30, 30, 15);
+  if (dBase < 0.08) {
+    const cov = clamp01(0.5 - dBase / 0.16);
+    // Diagonal deep luminous slate-teal gradient: (8, 4) #1D3042 -> (56, 60) #0D1620
+    const dx = 48;
+    const dy = 56;
+    const tGrad = clamp01(((x - 8) * dx + (y - 4) * dy) / (dx * dx + dy * dy));
+    let r = lerp(0x1d, 0x0d, tGrad);
+    let g = lerp(0x30, 0x16, tGrad);
+    let b = lerp(0x42, 0x20, tGrad);
 
-    // Subtle emerald glow top-left & cobalt glow bottom-right
-    const g1 = Math.exp(-((x - 16) ** 2 + (y - 16) ** 2) / 420);
-    const g2 = Math.exp(-((x - 49) ** 2 + (y - 48) ** 2) / 480);
-    r += g1 * 10 + g2 * 14;
-    g += g1 * 28 + g2 * 24;
-    b += g1 * 20 + g2 * 52;
+    // Subtle top ambient cool sheen for depth
+    const glow = Math.exp(-((x - 24) ** 2 + (y - 11) ** 2) / 520);
+    r += glow * 10;
+    g += glow * 18;
+    b += glow * 26;
 
     blendOver(c, r, g, b, cov);
 
-    // Crisp rim highlight
-    if (dBase > -1.35) {
-      const rimT = clamp01((dBase + 1.35) / 1.35);
-      const topBoost = clamp01(1 - (y - 2) / 36);
-      const rimR = lerp(42, 78, topBoost);
-      const rimG = lerp(60, 108, topBoost);
-      const rimB = lerp(92, 156, topBoost);
-      blendOver(c, rimR, rimG, rimB, cov * (0.4 + 0.5 * rimT));
+    // Crisp 1.5px top-lit glass rim: (12, 2) white 22% -> (52, 62) white 4%
+    const rimBand = Math.abs(dBase + 0.75) - 0.75;
+    if (rimBand < 0.1) {
+      const rdx = 40;
+      const rdy = 60;
+      const tRim = clamp01(((x - 12) * rdx + (y - 2) * rdy) / (rdx * rdx + rdy * rdy));
+      const rimAlpha = lerp(0.22, 0.04, tRim) * cov * clamp01(0.5 - rimBand / 0.2);
+      blendOver(c, 255, 255, 255, rimAlpha);
     }
   } else {
     return c;
   }
 
-  // Helper to paint a crisp anti-aliased rounded rectangle
-  const fillRect = (x0, y0, w, h, radius, r, g, b, a = 1) => {
-    const d = sdRoundedBox(x, y, x0 + w / 2, y0 + h / 2, w / 2, h / 2, radius);
-    if (d < 0.16) {
-      blendOver(c, r, g, b, a * clamp01(0.5 - d / 0.32));
-    }
-  };
-
-  const strokeRect = (x0, y0, w, h, radius, thickness, r, g, b, a = 1) => {
-    const d = sdRoundedBox(x, y, x0 + w / 2, y0 + h / 2, w / 2, h / 2, radius);
-    const band = Math.abs(d + thickness * 0.5) - thickness * 0.5;
-    if (band < 0.16) {
-      blendOver(c, r, g, b, a * clamp01(0.5 - band / 0.32));
-    }
-  };
-
-  // Column 1 (Left — Emerald)
-  fillRect(9.5, 12.5, 13, 38.5, 3.2, 11, 16, 26, 0.94);
-  strokeRect(9.5, 12.5, 13, 38.5, 3.2, 0.9, 32, 46, 68, 0.95);
-  fillRect(11.8, 15.5, 8.4, 3.6, 1.8, 16, 185, 129, 1);
-  fillRect(11.8, 22, 8.4, 9.2, 1.8, 30, 41, 59, 1);
-  fillRect(11.8, 34, 8.4, 12.5, 1.8, 26, 36, 53, 1);
-
-  // Column 2 (Middle — Cobalt active focus)
-  fillRect(25.5, 12.5, 13, 38.5, 3.2, 11, 16, 26, 0.94);
-  strokeRect(25.5, 12.5, 13, 38.5, 3.2, 0.9, 32, 46, 68, 0.95);
-  fillRect(27.8, 15.5, 8.4, 3.6, 1.8, 59, 130, 246, 1);
-  fillRect(27.8, 22, 8.4, 11.5, 1.8, 29, 78, 216, 0.72);
-  strokeRect(27.8, 22, 8.4, 11.5, 1.8, 0.9, 96, 165, 250, 0.95);
-  fillRect(27.8, 36.2, 8.4, 10.3, 1.8, 30, 41, 59, 1);
-
-  // Column 3 (Right — Cyan / Done)
-  fillRect(41.5, 12.5, 13, 25.5, 3.2, 11, 16, 26, 0.94);
-  strokeRect(41.5, 12.5, 13, 25.5, 3.2, 0.9, 32, 46, 68, 0.95);
-  fillRect(43.8, 15.5, 8.4, 3.6, 1.8, 56, 189, 248, 1);
-  fillRect(43.8, 22, 8.4, 11.2, 1.8, 16, 55, 48, 0.92);
-  strokeRect(43.8, 22, 8.4, 11.2, 1.8, 0.9, 52, 211, 153, 0.85);
-
-  // Paper-plane soft drop shadow
-  const dShadowA = sdTriangle(x, y, 31.2, 48.2, 56.8, 35.2, 43.2, 49.8);
-  const dShadowB = sdTriangle(x, y, 43.2, 49.8, 56.8, 35.2, 47.4, 57.4);
-  const dShadow = Math.min(dShadowA, dShadowB);
-  if (dShadow < 2.2) {
-    blendOver(c, 3, 6, 12, 0.45 * clamp01(1 - (dShadow + 0.5) / 2.7));
+  // 2. Soft sculpted contact shadow beneath the elevated alabaster whiteboard card
+  const dShadow = sdFoldedCard(x, y - 2.2);
+  if (dShadow < 5.5) {
+    const sh = dShadow <= 0 ? 1 : Math.exp(-(dShadow * dShadow) / 6.2);
+    blendOver(c, 3, 8, 15, 0.42 * sh);
   }
 
-  // Paper-plane upper wing (Emerald -> Sky gradient)
-  const dWingUpper = sdTriangle(x, y, 29.8, 46.2, 55.8, 33.2, 42.0, 47.6);
-  if (dWingUpper < 0.16) {
-    const t = clamp01((x - 29.8) / 26);
+  // 3. Crisp elevated alabaster whiteboard card (#FFFFFF -> #EFF4F9)
+  const dCard = sdFoldedCard(x, y);
+  if (dCard < 0.08) {
+    const cardCov = clamp01(0.5 - dCard / 0.16);
+    const cdx = 32;
+    const cdy = 40;
+    const tCard = clamp01(((x - 16) * cdx + (y - 12) * cdy) / (cdx * cdx + cdy * cdy));
     blendOver(
       c,
-      lerp(16, 56, t),
-      lerp(185, 189, t),
-      lerp(129, 248, t),
-      clamp01(0.5 - dWingUpper / 0.32),
+      lerp(255, 0xef, tCard),
+      lerp(255, 0xf4, tCard),
+      lerp(255, 0xf9, tCard),
+      cardCov,
+    );
+
+    // Subtle soft shadow cast by the top-right folded flap onto the whiteboard surface
+    const dFlapShadow = sdFoldFlap(x + 0.6, y - 1.1);
+    if (dFlapShadow < 2.4) {
+      const fsAlpha =
+        (dFlapShadow <= 0 ? 1 : Math.exp(-(dFlapShadow * dFlapShadow) / 1.8)) *
+        0.14 *
+        cardCov;
+      blendOver(c, 15, 23, 42, fsAlpha);
+    }
+  }
+
+  // 4. Top-right folded corner flap (#CBD7E4 with gentle paper crease shading)
+  const dFlap = sdFoldFlap(x, y);
+  if (dFlap < 0.08) {
+    const flapCov = clamp01(0.5 - dFlap / 0.16);
+    const tFlap = clamp01(((x - 39.5) + (24.5 - y)) / 18);
+    blendOver(
+      c,
+      lerp(0xd6, 0xc3, tFlap),
+      lerp(0xe1, 0xd1, tFlap),
+      lerp(0xec, 0xe0, tFlap),
+      flapCov,
     );
   }
 
-  // Paper-plane lower wing (Sky -> Cobalt gradient)
-  const dWingLower = sdTriangle(x, y, 42.0, 47.6, 55.8, 33.2, 46.2, 55.6);
-  if (dWingLower < 0.16) {
-    const t = clamp01((y - 33.2) / 22.4);
-    blendOver(
-      c,
-      lerp(56, 37, t),
-      lerp(189, 99, t),
-      lerp(248, 235, t),
-      clamp01(0.5 - dWingLower / 0.32),
-    );
-  }
+  // Helper to paint crisp rounded pill strokes on the alabaster whiteboard
+  const fillPill = (x0, y0, w, h, radius, r, g, b, a = 1) => {
+    const d = sdRoundedBox(x, y, x0 + w / 2, y0 + h / 2, w / 2, h / 2, radius);
+    if (d < 0.08) {
+      blendOver(c, r, g, b, a * clamp01(0.5 - d / 0.16));
+    }
+  };
 
-  // Paper-plane crisp central fold specular line
-  const dFold = sdSegment(x, y, 42.0, 47.6, 55.5, 33.4);
-  if (dFold < 0.6) {
-    blendOver(c, 224, 242, 254, 0.9 * clamp01(1 - dFold / 0.6));
+  // 5. Minimalist collaborative strokes & collaborator accent dot
+  // Sky-blue pill: (20, 24, 15, 5, rx=2.5) #5CC8FF
+  fillPill(20, 24, 15, 5, 2.5, 0x5c, 0xc8, 0xff, 1);
+  // Warm emerald pill: (20, 33, 23, 5, rx=2.5) #34D399
+  fillPill(20, 33, 23, 5, 2.5, 0x34, 0xd3, 0x99, 1);
+  // Slate secondary pill: (20, 42, 11, 4, rx=2) #94A3B8
+  fillPill(20, 42, 11, 4, 2.0, 0x94, 0xa3, 0xb8, 1);
+
+  // Sky-blue collaborator dot: circle(40, 44, r=2.8) #38BDF8
+  const dDot = Math.hypot(x - 40, y - 44) - 2.8;
+  if (dDot < 0.08) {
+    blendOver(c, 0x38, 0xbd, 0xf8, clamp01(0.5 - dDot / 0.16));
   }
 
   return c;
@@ -232,7 +244,7 @@ function sampleIconPixel(x, y) {
 
 function renderIconRgba(size) {
   const rgba = Buffer.alloc(size * size * 4);
-  const samples = 4;
+  const samples = size <= 48 ? 8 : 6;
   const invSamples2 = 1 / (samples * samples);
 
   for (let py = 0; py < size; py += 1) {
@@ -381,9 +393,26 @@ function encodeIco(frames) {
   return Buffer.concat([iconDir, ...entries, ...payloads]);
 }
 
+function ensureIcons() {
+  const iconPngPath = path.join(ICONS_DIR, 'icon.png');
+  const iconIcoPath = path.join(ICONS_DIR, 'icon.ico');
+  if (
+    !REGEN_ICONS &&
+    !ICONS_ONLY &&
+    fs.existsSync(iconPngPath) &&
+    fs.existsSync(iconIcoPath)
+  ) {
+    console.log(
+      `[icons] 使用已有桌面图标: ${path.relative(REPO_ROOT, iconPngPath)} (${formatBytes(fs.statSync(iconPngPath).size)}), ${path.relative(REPO_ROOT, iconIcoPath)} (${formatBytes(fs.statSync(iconIcoPath).size)})`,
+    );
+    return;
+  }
+  generateIcons();
+}
+
 function generateIcons() {
   fs.mkdirSync(ICONS_DIR, { recursive: true });
-  const sizes = [16, 32, 48, 64, 128, 256];
+  const sizes = [16, 24, 32, 48, 64, 128, 256];
   const icoFrames = [];
   let png256 = null;
 
@@ -738,7 +767,7 @@ async function main() {
   console.log(' 白板 (Whiteboard) · Tauri v2 独立 Windows 桌面端构建');
   console.log('==========================================================');
 
-  generateIcons();
+  ensureIcons();
   if (ICONS_ONLY) {
     return;
   }

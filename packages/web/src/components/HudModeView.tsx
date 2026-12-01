@@ -19,12 +19,14 @@ import {
 import { getClientMeta } from '../api/format';
 import {
   getHudWindowMetrics,
+  type HudEdge,
   type HudPanelMode,
   type HudPrefs,
 } from '../api/hudPrefs';
 import {
   isDedicatedHudWindow,
   isTauriDesktop,
+  startNativeWindowDrag,
   syncNativeHudMode,
 } from '../api/tauriHud';
 import type { DecisionRequestedDeltaEvent } from '../api/useWhiteboard';
@@ -38,6 +40,7 @@ export interface HudModeViewProps {
   standingApprovals: StandingApprovalCard[];
   lastDecisionRequested: DecisionRequestedDeltaEvent | null;
   hudPrefs: HudPrefs;
+  onHudPrefsChange: (next: HudPrefs) => void;
   theme: 'dark' | 'light';
   reducedMotion: boolean;
   onExitHudMode: () => void;
@@ -64,6 +67,7 @@ export function HudModeView({
   standingApprovals,
   lastDecisionRequested,
   hudPrefs,
+  onHudPrefsChange,
   theme,
   reducedMotion,
   onExitHudMode,
@@ -88,6 +92,10 @@ export function HudModeView({
   const enterTimerRef = useRef<number | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
   const prevPrefsKeyRef = useRef<string>(`${hudPrefs.edge}:${hudPrefs.scale}`);
+  const preserveAxisOnceRef = useRef<boolean>(false);
+  const hudPrefsRef = useRef<HudPrefs>(hudPrefs);
+  hudPrefsRef.current = hudPrefs;
+
   // Prevent a pre-warmed hidden native "hud" window from calling set_hud_mode(hud: true) on startup
   const hudWindowActiveRef = useRef<boolean>(!dedicatedHud);
 
@@ -104,6 +112,33 @@ export function HudModeView({
       window.removeEventListener('whiteboard-hud-enter', onHudEnter);
     };
   }, []);
+
+  // Auto-switch between vertical (left/right) and horizontal (top/bottom) when dragged near screen edges
+  useEffect(() => {
+    const onEdgeChanged = (evt: Event) => {
+      const detail = (
+        evt as CustomEvent<{ edge?: unknown; preserveAxis?: boolean }>
+      ).detail;
+      const edge = detail?.edge;
+      if (
+        edge !== 'top' &&
+        edge !== 'bottom' &&
+        edge !== 'left' &&
+        edge !== 'right'
+      ) {
+        return;
+      }
+      const nextEdge: HudEdge = edge;
+      const current = hudPrefsRef.current;
+      if (current.edge === nextEdge) return;
+      preserveAxisOnceRef.current = detail?.preserveAxis !== false;
+      onHudPrefsChange({ ...current, edge: nextEdge });
+    };
+    window.addEventListener('whiteboard-hud-edge-changed', onEdgeChanged);
+    return () => {
+      window.removeEventListener('whiteboard-hud-edge-changed', onEdgeChanged);
+    };
+  }, [onHudPrefsChange]);
 
   // Force true transparency on html/body/#root in dedicated Tauri "hud" window
   useEffect(() => {
@@ -174,10 +209,14 @@ export function HudModeView({
     }
 
     const prefsKey = `${hudPrefs.edge}:${hudPrefs.scale}`;
-    const anchorReset = prefsKey !== prevPrefsKeyRef.current;
+    const prefsChanged = prefsKey !== prevPrefsKeyRef.current;
     prevPrefsKeyRef.current = prefsKey;
 
-    if (isExpanded || anchorReset) {
+    const preserveAxis = preserveAxisOnceRef.current;
+    preserveAxisOnceRef.current = false;
+    const anchorReset = prefsChanged && !preserveAxis;
+
+    if (isExpanded || prefsChanged) {
       void syncNativeHudMode({
         hud: true,
         expanded: isExpanded,
@@ -185,6 +224,7 @@ export function HudModeView({
         width: metrics.width,
         height: metrics.height,
         anchorReset,
+        preserveAxis,
       });
     } else {
       // Wait for 260ms CSS collapse animation before shrinking native window -> zero clipping!
@@ -198,6 +238,7 @@ export function HudModeView({
           width: metrics.width,
           height: metrics.height,
           anchorReset: false,
+          preserveAxis: true,
         });
       }, delayMs);
     }
@@ -284,6 +325,60 @@ export function HudModeView({
       onExitHudMode();
     }, 160);
   }, [exiting, onExitHudMode, reducedMotion]);
+
+  // Clean 4px-threshold drag + double-click expand without Windows WM_NCLBUTTONDOWN dblclick swallowing
+  const handleCapsulePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, textarea, select')) return;
+
+      if (e.detail >= 2) {
+        e.preventDefault();
+        handleExitWithMotion();
+        return;
+      }
+
+      if (!inDesktop) return;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let started = false;
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        if (started) return;
+        const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+        if (dist >= 4) {
+          started = true;
+          cleanup();
+          startNativeWindowDrag();
+        }
+      };
+
+      const onUp = () => {
+        cleanup();
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [handleExitWithMotion, inDesktop],
+  );
+
+  const handleCapsuleDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, textarea, select')) return;
+      handleExitWithMotion();
+    },
+    [handleExitWithMotion],
+  );
 
   // Determine live activity per client
   const clientActivities = useMemo(() => {
@@ -379,9 +474,12 @@ export function HudModeView({
   // Horizontal Capsule Bar (edge: 'top' | 'bottom')
   const horizontalBar = (
     <div
-      data-tauri-drag-region=""
-      className="flex shrink-0 items-center justify-between gap-2 px-3 select-none"
+      data-testid="hud-capsule-bar"
+      onPointerDown={handleCapsulePointerDown}
+      onDoubleClick={handleCapsuleDoubleClick}
+      className="flex shrink-0 cursor-grab items-center justify-between gap-2 px-3 select-none active:cursor-grabbing"
       style={{ height: `${metrics.capsuleHeight}px` }}
+      title="拖动吸附屏幕边缘 · 双击展开主窗口"
     >
       <div className="flex items-center gap-2">
         {hudProviders.map((prov) => {
@@ -506,16 +604,16 @@ export function HudModeView({
           type="button"
           data-testid="hud-exit-button"
           onClick={handleExitWithMotion}
-          title="返回白板"
-          className="m3-interactive inline-flex h-8 items-center gap-1 px-2.5 text-[11.5px] font-medium"
+          title="双击或点击展开主窗口"
+          aria-label="展开主窗口"
+          className="m3-interactive flex h-8 w-8 items-center justify-center"
           style={{
             borderRadius: '16px',
             backgroundColor: 'var(--md-sys-color-surface-container-high)',
             color: 'var(--md-sys-color-on-surface)',
           }}
         >
-          <Maximize2 size={12} />
-          <span>返回</span>
+          <Maximize2 size={13} />
         </button>
       </div>
     </div>
@@ -524,12 +622,15 @@ export function HudModeView({
   // Vertical Column Bar (edge: 'left' | 'right')
   const verticalBar = (
     <div
-      data-tauri-drag-region=""
-      className="flex shrink-0 flex-col items-center justify-between py-2.5 select-none"
+      data-testid="hud-capsule-bar"
+      onPointerDown={handleCapsulePointerDown}
+      onDoubleClick={handleCapsuleDoubleClick}
+      className="flex shrink-0 cursor-grab flex-col items-center justify-between py-2.5 select-none active:cursor-grabbing"
       style={{
         width: `${metrics.capsuleWidth}px`,
         minHeight: `${metrics.capsuleHeight}px`,
       }}
+      title="拖动吸附屏幕边缘 · 双击展开主窗口"
     >
       <div className="flex flex-col items-center gap-2">
         {hudProviders.map((prov) => {
@@ -647,14 +748,14 @@ export function HudModeView({
           type="button"
           data-testid="hud-exit-button"
           onClick={handleExitWithMotion}
-          title="返回白板"
+          title="双击或点击展开主窗口"
           className="m3-interactive flex h-8 w-8 items-center justify-center"
           style={{
             borderRadius: '16px',
             backgroundColor: 'var(--md-sys-color-surface-container-high)',
             color: 'var(--md-sys-color-on-surface)',
           }}
-          aria-label="返回"
+          aria-label="展开主窗口"
         >
           <Maximize2 size={13} />
         </button>

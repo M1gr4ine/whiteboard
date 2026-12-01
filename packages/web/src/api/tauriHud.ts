@@ -34,6 +34,7 @@ export interface SyncHudModeOptions {
   width?: number;
   height?: number;
   anchorReset?: boolean;
+  preserveAxis?: boolean;
 }
 
 function getInvoke() {
@@ -66,6 +67,9 @@ export async function syncNativeHudMode(
       ...(typeof options.anchorReset === 'boolean'
         ? { anchorReset: options.anchorReset }
         : {}),
+      ...(typeof options.preserveAxis === 'boolean'
+        ? { preserveAxis: options.preserveAxis }
+        : {}),
     });
     return true;
   } catch {
@@ -79,5 +83,10 @@ export function startNativeWindowDrag(): void {
   const startDragging = w.__TAURI__?.window?.getCurrentWindow?.()?.startDragging;
   if (typeof startDragging === 'function') {
     void startDragging().catch(() => {});
+    return;
+  }
+  const invoke = w.__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke === 'function') {
+    void invoke('plugin:window|start_dragging').catch(() => {});
   }
 }

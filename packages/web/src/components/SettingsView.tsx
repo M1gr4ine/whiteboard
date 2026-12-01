@@ -92,8 +92,8 @@ const HUD_SCALE_OPTIONS: Array<{ id: HudScale; label: string }> = [
 const HUD_EDGE_OPTIONS: Array<{ id: HudEdge; label: string }> = [
   { id: 'top', label: '顶部' },
   { id: 'bottom', label: '底部' },
-  { id: 'left', label: '左侧竖列' },
-  { id: 'right', label: '右侧竖列' },
+  { id: 'left', label: '左侧' },
+  { id: 'right', label: '右侧' },
 ];
 
 const RING_SPEC = simpleRingSpec(48, 3.5);
@@ -1382,10 +1382,18 @@ export function SettingsView({
                   style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
                 >
                   <div
-                    className="mb-2.5 text-[13.5px] font-medium"
+                    className="text-[13.5px] font-medium"
                     style={{ color: 'var(--md-sys-color-on-surface)' }}
                   >
                     屏幕边缘吸附
+                  </div>
+                  <div
+                    className="mt-0.5 mb-2.5 text-[12px]"
+                    style={{
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                  >
+                    拖动悬浮窗靠近左右边缘自动切换为竖列，靠近顶部或底部自动切换为横排；双击悬浮窗可展开主窗口
                   </div>
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                     {HUD_EDGE_OPTIONS.map((opt) => {

@@ -2,9 +2,10 @@
 
 mod sidecar;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::window::Color;
 use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, Url,
@@ -30,10 +31,12 @@ const HUD_VERT_EXPANDED_HEIGHT: f64 = 416.0;
 
 const HUD_TOP_BOTTOM_MARGIN_LOGICAL: f64 = 10.0;
 const HUD_LEFT_RIGHT_MARGIN_LOGICAL: f64 = 8.0;
-const DRAG_TOLERANCE_PX: i32 = 6;
+const PROGRAMMATIC_MOVE_GUARD_MS: u64 = 220;
+const DRAG_SETTLE_DEBOUNCE_MS: u64 = 180;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum HudEdge {
+    #[default]
     Top,
     Bottom,
     Left,
@@ -50,6 +53,15 @@ impl HudEdge {
         }
     }
 
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
     fn is_vertical(self) -> bool {
         matches!(self, Self::Left | Self::Right)
     }
@@ -58,21 +70,43 @@ impl HudEdge {
 #[derive(Default)]
 struct HudModeInner {
     in_hud: bool,
-    edge: Option<HudEdge>,
+    edge: HudEdge,
     last_placed_pos: Option<(i32, i32)>,
     last_placed_size: Option<(i32, i32)>,
+    pending_drag_center: Option<(i32, i32)>,
 }
 
 struct HudModeState {
     inner: Mutex<HudModeInner>,
+    last_programmatic_move_ms: AtomicU64,
+    move_gen: AtomicU64,
 }
 
 impl HudModeState {
     fn new() -> Self {
         Self {
             inner: Mutex::new(HudModeInner::default()),
+            last_programmatic_move_ms: AtomicU64::new(0),
+            move_gen: AtomicU64::new(0),
         }
     }
+
+    fn stamp_programmatic_move(&self) {
+        self.last_programmatic_move_ms
+            .store(now_epoch_ms(), Ordering::SeqCst);
+    }
+
+    fn is_within_programmatic_guard(&self, window_ms: u64) -> bool {
+        let last = self.last_programmatic_move_ms.load(Ordering::SeqCst);
+        now_epoch_ms().saturating_sub(last) < window_ms
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn ensure_hud_window(app: &AppHandle, port: u16) -> Result<WebviewWindow, String> {
@@ -105,6 +139,7 @@ fn ensure_hud_window(app: &AppHandle, port: u16) -> Result<WebviewWindow, String
 
 fn apply_hud_bounds(
     window: &WebviewWindow,
+    hud_state: &HudModeState,
     x: i32,
     y: i32,
     phys_w: i32,
@@ -112,6 +147,8 @@ fn apply_hud_bounds(
 ) -> Result<(), String> {
     let clamped_w = phys_w.max(1);
     let clamped_h = phys_h.max(1);
+
+    hud_state.stamp_programmatic_move();
 
     #[cfg(windows)]
     {
@@ -132,6 +169,7 @@ fn apply_hud_bounds(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
+            hud_state.stamp_programmatic_move();
             if ok != 0 {
                 return Ok(());
             }
@@ -144,6 +182,7 @@ fn apply_hud_bounds(
     window
         .set_position(PhysicalPosition::new(x, y))
         .map_err(|err| format!("set_position(hud) failed: {err}"))?;
+    hud_state.stamp_programmatic_move();
     Ok(())
 }
 
@@ -184,19 +223,156 @@ fn compute_docked_pos(
     }
 }
 
-fn clamp_pos_to_work_area(
-    x: i32,
-    y: i32,
+fn compute_edge_snapped_pos(
+    edge: HudEdge,
+    anchor_cx: i32,
+    anchor_cy: i32,
+    work_x: i32,
+    work_y: i32,
+    work_w: i32,
+    work_h: i32,
+    phys_w: i32,
+    phys_h: i32,
+    scale: f64,
+) -> (i32, i32) {
+    let tb_margin = (HUD_TOP_BOTTOM_MARGIN_LOGICAL * scale).round() as i32;
+    let lr_margin = (HUD_LEFT_RIGHT_MARGIN_LOGICAL * scale).round() as i32;
+
+    let min_x = work_x + lr_margin;
+    let max_x = (work_x + work_w - phys_w - lr_margin).max(min_x);
+    let min_y = work_y + tb_margin;
+    let max_y = (work_y + work_h - phys_h - tb_margin).max(min_y);
+
+    match edge {
+        HudEdge::Top => ((anchor_cx - phys_w / 2).clamp(min_x, max_x), min_y),
+        HudEdge::Bottom => ((anchor_cx - phys_w / 2).clamp(min_x, max_x), max_y),
+        HudEdge::Left => (min_x, (anchor_cy - phys_h / 2).clamp(min_y, max_y)),
+        HudEdge::Right => (max_x, (anchor_cy - phys_h / 2).clamp(min_y, max_y)),
+    }
+}
+
+fn pick_nearest_edge(
+    pos_x: i32,
+    pos_y: i32,
     phys_w: i32,
     phys_h: i32,
     work_x: i32,
     work_y: i32,
     work_w: i32,
     work_h: i32,
-) -> (i32, i32) {
-    let max_x = (work_x + work_w - phys_w).max(work_x);
-    let max_y = (work_y + work_h - phys_h).max(work_y);
-    (x.clamp(work_x, max_x), y.clamp(work_y, max_y))
+    current_edge: HudEdge,
+) -> HudEdge {
+    let dist_left = (pos_x - work_x).max(0);
+    let dist_right = ((work_x + work_w) - (pos_x + phys_w)).max(0);
+    let dist_top = (pos_y - work_y).max(0);
+    let dist_bottom = ((work_y + work_h) - (pos_y + phys_h)).max(0);
+
+    let candidates = [
+        (HudEdge::Top, dist_top),
+        (HudEdge::Bottom, dist_bottom),
+        (HudEdge::Left, dist_left),
+        (HudEdge::Right, dist_right),
+    ];
+
+    let mut best_edge = current_edge;
+    let mut best_dist = match current_edge {
+        HudEdge::Top => dist_top,
+        HudEdge::Bottom => dist_bottom,
+        HudEdge::Left => dist_left,
+        HudEdge::Right => dist_right,
+    };
+
+    for (edge, dist) in candidates {
+        if dist < best_dist {
+            best_dist = dist;
+            best_edge = edge;
+        }
+    }
+
+    best_edge
+}
+
+fn handle_hud_drag_settled(app: &AppHandle, expected_gen: u64) {
+    let hud_state = app.state::<HudModeState>();
+    if hud_state.move_gen.load(Ordering::SeqCst) != expected_gen {
+        return;
+    }
+    if hud_state.is_within_programmatic_guard(DRAG_SETTLE_DEBOUNCE_MS) {
+        return;
+    }
+
+    let Some(hud_window) = app.get_webview_window(HUD_WINDOW_LABEL) else {
+        return;
+    };
+    if !hud_window.is_visible().unwrap_or(false) {
+        return;
+    }
+
+    let (Ok(pos), Ok(size)) = (hud_window.outer_position(), hud_window.outer_size()) else {
+        return;
+    };
+    let Some(mon) = hud_window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| hud_window.primary_monitor().ok().flatten())
+    else {
+        return;
+    };
+
+    let scale = mon.scale_factor();
+    let work = mon.work_area();
+    let work_x = work.position.x;
+    let work_y = work.position.y;
+    let work_w = work.size.width as i32;
+    let work_h = work.size.height as i32;
+    let phys_w = size.width as i32;
+    let phys_h = size.height as i32;
+    let drag_cx = pos.x + phys_w / 2;
+    let drag_cy = pos.y + phys_h / 2;
+
+    let mut state = hud_state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.in_hud {
+        return;
+    }
+
+    let prev_edge = state.edge;
+    let nearest_edge = pick_nearest_edge(
+        pos.x, pos.y, phys_w, phys_h, work_x, work_y, work_w, work_h, prev_edge,
+    );
+
+    let (snap_x, snap_y) = compute_edge_snapped_pos(
+        nearest_edge,
+        drag_cx,
+        drag_cy,
+        work_x,
+        work_y,
+        work_w,
+        work_h,
+        phys_w,
+        phys_h,
+        scale,
+    );
+
+    let _ = apply_hud_bounds(&hud_window, &hud_state, snap_x, snap_y, phys_w, phys_h);
+
+    state.edge = nearest_edge;
+    state.last_placed_pos = Some((snap_x, snap_y));
+    state.last_placed_size = Some((phys_w, phys_h));
+
+    if nearest_edge != prev_edge {
+        if nearest_edge.is_vertical() != prev_edge.is_vertical() {
+            state.pending_drag_center = Some((drag_cx, drag_cy));
+        } else {
+            state.pending_drag_center = None;
+        }
+        let edge_str = nearest_edge.as_str();
+        drop(state);
+        let script = format!(
+            "window.dispatchEvent(new CustomEvent('whiteboard-hud-edge-changed', {{ detail: {{ edge: '{edge_str}', preserveAxis: true }} }}));"
+        );
+        let _ = hud_window.eval(&script);
+    }
 }
 
 #[tauri::command]
@@ -211,6 +387,7 @@ async fn set_hud_mode(
     width: Option<f64>,
     height: Option<f64>,
     anchor_reset: Option<bool>,
+    preserve_axis: Option<bool>,
 ) -> Result<(), String> {
     let mut state = hud_state.inner.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -242,8 +419,11 @@ async fn set_hud_mode(
             .unwrap_or(default_h);
 
         let entering_hud = !state.in_hud;
-        let edge_changed = state.edge != Some(target_edge);
-        let reset_anchor = entering_hud || edge_changed || anchor_reset.unwrap_or(false);
+        let edge_changed = state.edge != target_edge;
+        let preserve = preserve_axis.unwrap_or(false);
+        let reset_anchor = entering_hud
+            || anchor_reset.unwrap_or(false)
+            || (edge_changed && !preserve);
 
         let monitor = if entering_hud {
             main_window
@@ -272,16 +452,8 @@ async fn set_hud_mode(
             let phys_w = (target_w * scale).round() as i32;
             let phys_h = (target_h * scale).round() as i32;
 
-            let current_pos = hud_window.outer_position().ok();
-            let user_dragged = match (current_pos, state.last_placed_pos) {
-                (Some(cur), Some((lx, ly))) => {
-                    (cur.x - lx).abs() > DRAG_TOLERANCE_PX
-                        || (cur.y - ly).abs() > DRAG_TOLERANCE_PX
-                }
-                _ => false,
-            };
-
-            let (next_x, next_y) = if reset_anchor || !user_dragged {
+            let (next_x, next_y) = if reset_anchor {
+                state.pending_drag_center = None;
                 compute_docked_pos(
                     target_edge,
                     work_x,
@@ -293,26 +465,44 @@ async fn set_hud_mode(
                     scale,
                 )
             } else {
-                let cur = current_pos.unwrap_or(PhysicalPosition::new(work_x, work_y));
-                let (prev_w, prev_h) = state.last_placed_size.unwrap_or((phys_w, phys_h));
-                let (raw_x, raw_y) = match target_edge {
-                    HudEdge::Top => (cur.x + (prev_w - phys_w) / 2, cur.y),
-                    HudEdge::Bottom => (cur.x + (prev_w - phys_w) / 2, cur.y + prev_h - phys_h),
-                    HudEdge::Left => (cur.x, cur.y + (prev_h - phys_h) / 2),
-                    HudEdge::Right => (cur.x + prev_w - phys_w, cur.y + (prev_h - phys_h) / 2),
+                let (anchor_cx, anchor_cy) = if let Some(center) = state.pending_drag_center.take()
+                {
+                    center
+                } else if let Ok(cur) = hud_window.outer_position() {
+                    let (prev_w, prev_h) = state.last_placed_size.unwrap_or_else(|| {
+                        hud_window
+                            .outer_size()
+                            .map(|s| (s.width as i32, s.height as i32))
+                            .unwrap_or((phys_w, phys_h))
+                    });
+                    (cur.x + prev_w / 2, cur.y + prev_h / 2)
+                } else {
+                    (work_x + work_w / 2, work_y + work_h / 2)
                 };
-                clamp_pos_to_work_area(
-                    raw_x, raw_y, phys_w, phys_h, work_x, work_y, work_w, work_h,
+
+                compute_edge_snapped_pos(
+                    target_edge,
+                    anchor_cx,
+                    anchor_cy,
+                    work_x,
+                    work_y,
+                    work_w,
+                    work_h,
+                    phys_w,
+                    phys_h,
+                    scale,
                 )
             };
 
-            apply_hud_bounds(&hud_window, next_x, next_y, phys_w, phys_h)?;
+            apply_hud_bounds(&hud_window, &hud_state, next_x, next_y, phys_w, phys_h)?;
             state.last_placed_pos = Some((next_x, next_y));
             state.last_placed_size = Some((phys_w, phys_h));
         } else {
+            hud_state.stamp_programmatic_move();
             hud_window
                 .set_size(LogicalSize::new(target_w, target_h))
                 .map_err(|err| format!("set_size(hud) failed: {err}"))?;
+            hud_state.stamp_programmatic_move();
         }
 
         if entering_hud {
@@ -335,7 +525,7 @@ async fn set_hud_mode(
         }
 
         state.in_hud = true;
-        state.edge = Some(target_edge);
+        state.edge = target_edge;
     } else {
         if let Some(hud_window) = app.get_webview_window(HUD_WINDOW_LABEL) {
             let _ = hud_window.hide();
@@ -354,6 +544,7 @@ async fn set_hud_mode(
         }
 
         state.in_hud = false;
+        state.pending_drag_center = None;
     }
 
     Ok(())
@@ -479,6 +670,30 @@ fn main() {
         .expect("error while building Whiteboard desktop application");
 
     app.run(move |app_handle, event| match event {
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::Moved(_),
+            ..
+        } if label == HUD_WINDOW_LABEL => {
+            let hud_state = app_handle.state::<HudModeState>();
+            if hud_state.is_within_programmatic_guard(PROGRAMMATIC_MOVE_GUARD_MS) {
+                return;
+            }
+            let active = hud_state
+                .inner
+                .lock()
+                .map(|g| g.in_hud)
+                .unwrap_or(false);
+            if !active {
+                return;
+            }
+            let gen = hud_state.move_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let app_clone = app_handle.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(DRAG_SETTLE_DEBOUNCE_MS));
+                handle_hud_drag_settled(&app_clone, gen);
+            });
+        }
         RunEvent::WindowEvent {
             label,
             event: WindowEvent::CloseRequested { .. },

@@ -276,6 +276,7 @@ export function App() {
             standingApprovals={standingApprovals}
             lastDecisionRequested={state.lastDecisionRequested}
             hudPrefs={hudPrefs}
+            onHudPrefsChange={handleHudPrefsChange}
             theme={theme}
             reducedMotion={reducedMotion}
             onExitHudMode={handleExitHudMode}
