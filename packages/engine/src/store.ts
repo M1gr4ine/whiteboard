@@ -19,8 +19,11 @@ import {
   type PostStatus,
   type RoleProfile,
   type RunStatus,
+  type SandboxMode,
   type SessionRunState,
   type StatusTag,
+  type SwarmPlan,
+  type WorkflowMode,
   type WorkflowPreset,
   type WorkflowStage,
   type WorkspaceMode,
@@ -42,7 +45,7 @@ export interface OutboxRecord {
   runId: string;
   roleId: string;
   targetSeq: number;
-  kind: 'doorbell' | 'spawn' | 'decision_resume';
+  kind: 'doorbell' | 'spawn' | 'decision_resume' | 'manual_retry';
   payloadText: string;
   status: 'pending' | 'leased' | 'delivered' | 'failed';
   leaseUntilMs: number | null;
@@ -74,6 +77,10 @@ interface RunRow {
   max_autonomous_turns: number;
   created_at_ms: number;
   updated_at_ms: number;
+  pinned: number;
+  unread: number;
+  pre_archive_status: RunStatus | null;
+  swarm_plan_json: string | null;
 }
 
 interface PostRow {
@@ -135,6 +142,7 @@ interface RoleRow {
   model: string | null;
   codex_launch_mode: string;
   workspace_mode: string;
+  sandbox_mode: string | null;
   enabled: number;
   sort_order: number;
   accent_color: string | null;
@@ -147,6 +155,9 @@ interface PresetRow {
   name: string;
   description: string | null;
   builtin: number;
+  mode: string | null;
+  coordinator_role_id: string | null;
+  include_all_enabled_roles: number | null;
   max_autonomous_turns: number;
   stages_json: string;
 }
@@ -232,6 +243,10 @@ function mapRunRow(row: RunRow): BoardRun {
     maxAutonomousTurns: row.max_autonomous_turns,
     createdAtMs: row.created_at_ms,
     updatedAtMs: row.updated_at_ms,
+    pinned: row.pinned !== 0,
+    unread: row.unread !== 0,
+    preArchiveStatus: row.pre_archive_status,
+    swarmPlan: safeJsonParse<SwarmPlan | null>(row.swarm_plan_json, null),
   };
 }
 
@@ -301,6 +316,12 @@ export function stripStoredMemberMeta(member: StoredBoardMember): BoardRunMember
 }
 
 function mapRoleRow(row: RoleRow): RoleProfile {
+  const sandboxMode: SandboxMode =
+    row.sandbox_mode === 'read-only' || row.sandbox_mode === 'workspace-write'
+      ? row.sandbox_mode
+      : row.role_id === 'reviewer' || row.role_id === 'fact-checker'
+        ? 'read-only'
+        : 'workspace-write';
   return {
     roleId: row.role_id,
     title: row.title,
@@ -309,6 +330,7 @@ function mapRoleRow(row: RoleRow): RoleProfile {
     model: row.model,
     codexLaunchMode: row.codex_launch_mode as CodexLaunchMode,
     workspaceMode: row.workspace_mode as WorkspaceMode,
+    sandboxMode,
     enabled: row.enabled !== 0,
     sortOrder: row.sort_order,
     accentColor: row.accent_color ?? undefined,
@@ -318,11 +340,15 @@ function mapRoleRow(row: RoleRow): RoleProfile {
 }
 
 function mapPresetRow(row: PresetRow): WorkflowPreset {
+  const mode: WorkflowMode = row.mode === 'swarm' ? 'swarm' : 'pipeline';
   return {
     presetId: row.preset_id,
     name: row.name,
     description: row.description ?? undefined,
     builtin: row.builtin !== 0,
+    mode,
+    ...(row.coordinator_role_id ? { coordinatorRoleId: row.coordinator_role_id } : {}),
+    ...(row.include_all_enabled_roles ? { includeAllEnabledRoles: true } : {}),
     maxAutonomousTurns: row.max_autonomous_turns,
     stages: safeJsonParse<WorkflowStage[]>(row.stages_json, []),
   };
@@ -360,29 +386,20 @@ export function canonicalizeProject(
   }
 
   const trimmed = projectInput.trim();
-  const normalizedLower = trimmed
-    .toLowerCase()
-    .replace(/\\/g, '/')
-    .replace(/\/+$/, '');
+  const looksLikePath = /[\\/]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed);
+  const normalizeCwd = (cwd: string) => {
+    const resolved = path.resolve(cwd);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const normalized = looksLikePath ? normalizeCwd(trimmed) : trimmed.toLowerCase();
 
   for (const offered of offeredProjects) {
-    const offeredCwdNorm = offered.workspaceCwd
-      .toLowerCase()
-      .replace(/\\/g, '/')
-      .replace(/\/+$/, '');
-    if (
-      offered.projectId.toLowerCase() === normalizedLower ||
-      offered.name.toLowerCase() === normalizedLower ||
-      offeredCwdNorm === normalizedLower
-    ) {
+    if (looksLikePath ? normalizeCwd(offered.workspaceCwd) === normalized :
+        offered.projectId.toLowerCase() === normalized || offered.name.toLowerCase() === normalized) {
       return offered;
     }
   }
 
-  const looksLikePath =
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    /^[a-zA-Z]:/.test(trimmed);
   const baseName = looksLikePath
     ? path.basename(trimmed.replace(/[\\/]+$/, ''))
     : trimmed;
@@ -393,9 +410,10 @@ export function canonicalizeProject(
       .replace(/^-+|-+$/g, '') || 'project';
 
   return {
-    projectId: slug,
+    projectId: offeredProjects.some(project => project.projectId === slug)
+      ? slug + '-' + crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 8) : slug,
     name: baseName || slug,
-    workspaceCwd: looksLikePath ? trimmed : path.resolve(process.cwd(), slug),
+    workspaceCwd: path.resolve(looksLikePath ? trimmed : slug),
   };
 }
 
@@ -761,13 +779,16 @@ export class BoardStore {
   }
 
   upsertRoleProfile(profile: RoleProfile): RoleProfile {
+    const sandboxMode: SandboxMode =
+      profile.sandboxMode ??
+      (profile.roleId === 'reviewer' ? 'read-only' : 'workspace-write');
     this.db
       .prepare(
         `INSERT INTO board_role_profiles (
            role_id, title, responsibilities, client, model,
-           codex_launch_mode, workspace_mode, enabled, sort_order, accent_color,
+           codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, accent_color,
            avatar_url, builtin
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(role_id) DO UPDATE SET
            title = excluded.title,
            responsibilities = excluded.responsibilities,
@@ -775,6 +796,7 @@ export class BoardStore {
            model = excluded.model,
            codex_launch_mode = excluded.codex_launch_mode,
            workspace_mode = excluded.workspace_mode,
+           sandbox_mode = excluded.sandbox_mode,
            enabled = excluded.enabled,
            sort_order = excluded.sort_order,
            accent_color = excluded.accent_color,
@@ -788,6 +810,7 @@ export class BoardStore {
         profile.model,
         profile.codexLaunchMode,
         profile.workspaceMode,
+        sandboxMode,
         profile.enabled ? 1 : 0,
         profile.sortOrder,
         profile.accentColor ?? null,
@@ -822,9 +845,53 @@ export class BoardStore {
     return row ? mapPresetRow(row) : null;
   }
 
+  saveWorkflowPreset(preset: WorkflowPreset): void {
+    this.db.prepare(`INSERT INTO board_workflow_presets
+      (preset_id, name, description, builtin, mode, coordinator_role_id, include_all_enabled_roles, max_autonomous_turns, stages_json)
+      VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(preset_id) DO UPDATE SET
+      name=excluded.name, description=excluded.description,
+      mode=excluded.mode, coordinator_role_id=excluded.coordinator_role_id,
+      include_all_enabled_roles=excluded.include_all_enabled_roles,
+      max_autonomous_turns=excluded.max_autonomous_turns, stages_json=excluded.stages_json`)
+      .run(preset.presetId, preset.name, preset.description ?? null, Number(preset.builtin),
+        preset.mode ?? 'pipeline', preset.coordinatorRoleId ?? null,
+        preset.includeAllEnabledRoles ? 1 : 0,
+        preset.maxAutonomousTurns, JSON.stringify(preset.stages));
+  }
+
+  getRunPreset(runId: string): WorkflowPreset | null {
+    const row = this.db.prepare('SELECT workflow_snapshot_json FROM board_runs WHERE run_id = ?').get(runId) as {workflow_snapshot_json: string | null} | undefined;
+    return row?.workflow_snapshot_json ? JSON.parse(row.workflow_snapshot_json) as WorkflowPreset : null;
+  }
+
+  seedWorkspaces(projects: OfferedProject[], now: number): void {
+    this.withWriteTransaction(() => {
+      if (this.db.prepare("SELECT 1 FROM board_meta WHERE key='workspaces_seeded'").get()) return;
+      const insert = this.db.prepare(`INSERT OR IGNORE INTO board_workspaces
+        (project_id,name,workspace_cwd,pinned,archived,created_at_ms,updated_at_ms) VALUES (?,?,?,0,0,?,?)`);
+      const runs = this.db.prepare(`SELECT r.project_id, r.workspace_cwd, MIN(r.created_at_ms) AS created_at_ms
+        FROM board_runs r LEFT JOIN board_demo_runs d ON d.run_id=r.run_id
+        WHERE d.run_id IS NULL GROUP BY r.project_id ORDER BY r.updated_at_ms DESC`).all();
+      for (const run of runs) {
+        const existing = projects.find(p => p.projectId === run.project_id);
+        insert.run(String(run.project_id), existing?.name ?? String(run.project_id), String(run.workspace_cwd), Number(run.created_at_ms), now);
+      }
+      for (const project of projects) insert.run(project.projectId, project.name, project.workspaceCwd, now, now);
+      this.db.prepare("INSERT INTO board_meta(key,value) VALUES('workspaces_seeded','1')").run();
+    });
+  }
+
+  listWorkspaces(): OfferedProject[] {
+    return this.db.prepare('SELECT * FROM board_workspaces ORDER BY pinned DESC, created_at_ms, project_id').all().map(row => ({
+      projectId: String(row.project_id), name: String(row.name), workspaceCwd: String(row.workspace_cwd),
+      pinned: row.pinned !== 0, archived: row.archived !== 0,
+      createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
+    }));
+  }
+
   /* ---------------------------------- Runs ---------------------------------- */
 
-  insertRun(run: BoardRun): void {
+  insertRun(run: BoardRun, presetSnapshot?: WorkflowPreset): void {
     this.db
       .prepare(
         `INSERT INTO board_runs (
@@ -852,6 +919,8 @@ export class BoardStore {
         run.createdAtMs,
         run.updatedAtMs,
       );
+    const preset = presetSnapshot ?? this.getWorkflowPreset(run.presetId);
+    if (preset) this.db.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?').run(JSON.stringify(preset), run.runId);
   }
 
   getRun(runId: string): BoardRun | null {
@@ -901,7 +970,7 @@ export class BoardStore {
       FROM board_runs r
       ${joinSql}
       ${whereSql}
-      ORDER BY r.updated_at_ms DESC, r.created_at_ms DESC
+      ORDER BY r.pinned DESC, r.updated_at_ms DESC, r.created_at_ms DESC
       ${limitSql}
     `;
 
@@ -916,6 +985,15 @@ export class BoardStore {
     return row.cnt;
   }
 
+  deleteRun(runId: string): BoardRun[] {
+    const children = this.db.prepare('SELECT run_id FROM board_runs WHERE parent_run_id=?').all(runId);
+    this.db.prepare('UPDATE board_runs SET parent_run_id=NULL WHERE parent_run_id=?').run(runId);
+    this.db.prepare('DELETE FROM board_call_idempotency WHERE run_id=?').run(runId);
+    this.db.prepare('DELETE FROM board_changes WHERE run_id=?').run(runId);
+    this.db.prepare('DELETE FROM board_runs WHERE run_id=?').run(runId);
+    return children.map(child => this.getRun(String(child.run_id))!);
+  }
+
   updateRun(
     runId: string,
     patch: Partial<{
@@ -926,10 +1004,24 @@ export class BoardStore {
       nextSeq: number;
       autonomousWakesSinceUser: number;
       updatedAtMs: number;
+      title: string;
+      pinned: boolean;
+      unread: boolean;
+      preArchiveStatus: RunStatus | null;
+      swarmPlan: SwarmPlan | null;
     }>,
   ): BoardRun {
     const sets: string[] = [];
     const params: SQLInputValue[] = [];
+
+    if (patch.title !== undefined) { sets.push('title = ?'); params.push(patch.title); }
+    if (patch.pinned !== undefined) { sets.push('pinned = ?'); params.push(patch.pinned ? 1 : 0); }
+    if (patch.unread !== undefined) { sets.push('unread = ?'); params.push(patch.unread ? 1 : 0); }
+    if (patch.preArchiveStatus !== undefined) { sets.push('pre_archive_status = ?'); params.push(patch.preArchiveStatus); }
+    if ('swarmPlan' in patch) {
+      sets.push('swarm_plan_json = ?');
+      params.push(patch.swarmPlan ? JSON.stringify(patch.swarmPlan) : null);
+    }
 
     if ('currentStageId' in patch) {
       sets.push('current_stage_id = ?');

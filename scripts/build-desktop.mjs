@@ -37,9 +37,19 @@ const PACKAGES_WEB_DIST_DIR = path.join(PACKAGES_WEB_DIR, 'dist');
 const RELEASE_DIR = path.join(REPO_ROOT, 'release', 'Whiteboard');
 const RELEASE_RESOURCES_DIR = path.join(RELEASE_DIR, 'resources');
 
-const DEFAULT_RUST_BIN = 'F:\\DevTools\\rust-1.91.0\\toolchain\\bin';
-const DEFAULT_MSVC_SETUP_BAT = 'F:\\DevTools\\yesplaymusic-build\\msvc\\setup_x64.bat';
-const DEFAULT_CARGO_CACHE = 'F:\\DevTools\\yesplaymusic-build\\cargo-cache';
+const DEFAULT_RUST_BIN_CANDIDATES = [
+  'E:\\DevTools\\rust-1.91.0\\toolchain\\bin',
+  'F:\\DevTools\\rust-1.91.0\\toolchain\\bin',
+];
+const DEFAULT_MSVC_SETUP_BAT_CANDIDATES = [
+  process.env.WHITEBOARD_MSVC_SETUP_BAT,
+  'E:\\DevTools\\msvc\\setup_x64.bat',
+  'F:\\DevTools\\yesplaymusic-build\\msvc\\setup_x64.bat',
+].filter(Boolean);
+const DEFAULT_CARGO_CACHE_CANDIDATES = [
+  'E:\\DevTools\\cargo-cache',
+  'F:\\DevTools\\yesplaymusic-build\\cargo-cache',
+];
 
 const ARGS = new Set(process.argv.slice(2));
 const ICONS_ONLY = ARGS.has('--icons-only');
@@ -605,7 +615,7 @@ function prepareRustAndMsvcEnv() {
   let cargoExe = findInPath(env, isWin ? 'cargo.exe' : 'cargo');
   if (!cargoExe) {
     const rustCandidates = [
-      DEFAULT_RUST_BIN,
+      ...DEFAULT_RUST_BIN_CANDIDATES,
       path.join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.cargo', 'bin'),
     ];
     for (const dir of rustCandidates) {
@@ -619,13 +629,16 @@ function prepareRustAndMsvcEnv() {
   }
   if (!cargoExe) {
     throw new Error(
-      `未检测到 Rust 工具链 (cargo.exe)。请安装 Rust 或确认 ${DEFAULT_RUST_BIN} 存在。`,
+      `未检测到 Rust 工具链 (cargo.exe)。请安装 Rust 或将其加入 PATH。`,
     );
   }
 
   // Reuse warm Cargo cache when CARGO_HOME is unset
-  if (!env.CARGO_HOME && fs.existsSync(DEFAULT_CARGO_CACHE)) {
-    env.CARGO_HOME = DEFAULT_CARGO_CACHE;
+  if (!env.CARGO_HOME) {
+    const warmCache = DEFAULT_CARGO_CACHE_CANDIDATES.find((c) => fs.existsSync(c));
+    if (warmCache) {
+      env.CARGO_HOME = warmCache;
+    }
   }
 
   // 2. Detect MSVC + Windows SDK on Windows
@@ -635,12 +648,13 @@ function prepareRustAndMsvcEnv() {
     const hasLib = Boolean(env.LIB && env.INCLUDE);
 
     if (!hasLink || !hasRc || !hasLib) {
-      if (fs.existsSync(DEFAULT_MSVC_SETUP_BAT)) {
-        applyMsvcSetupBat(env, DEFAULT_MSVC_SETUP_BAT);
-        console.log(`[msvc] 已加载便携版 MSVC + Windows SDK 环境: ${DEFAULT_MSVC_SETUP_BAT}`);
+      const setupBat = DEFAULT_MSVC_SETUP_BAT_CANDIDATES.find((b) => fs.existsSync(b));
+      if (setupBat) {
+        applyMsvcSetupBat(env, setupBat);
+        console.log(`[msvc] 已加载便携版 MSVC + Windows SDK 环境: ${setupBat}`);
       } else {
         throw new Error(
-          `未检测到 MSVC link.exe / rc.exe / LIB / INCLUDE，且未找到 ${DEFAULT_MSVC_SETUP_BAT}。`,
+          `未检测到 MSVC link.exe / rc.exe / LIB / INCLUDE，且未找到便携版 setup_x64.bat (${DEFAULT_MSVC_SETUP_BAT_CANDIDATES.join(', ')})。`,
         );
       }
     }

@@ -145,3 +145,47 @@ export function quotaColor(leftPct: number): string {
   if (leftPct >= 20) return 'var(--m3-status-waiting)';
   return 'var(--md-sys-color-error)';
 }
+
+/**
+ * Formats an ISO-8601 reset timestamp or human-readable label into a concise Chinese countdown.
+ */
+export function formatResetCountdown(
+  resetsAt: string | null | undefined,
+  nowMs = Date.now(),
+): string | null {
+  if (!resetsAt) return null;
+  const trimmed = resetsAt.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return trimmed;
+  }
+  const diffMs = parsed - nowMs;
+  if (diffMs <= 0) return '即将重置';
+  const totalMins = Math.ceil(diffMs / 60_000);
+  if (totalMins < 60) return `${totalMins}分钟后重置`;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours < 24) {
+    return mins > 0 ? `${hours}小时${mins}分后重置` : `${hours}小时后重置`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}天${remHours}小时后重置` : `${days}天后重置`;
+}
+
+export function formatCurrencyBalance(amount: number, currency: string): string {
+  const symbol =
+    currency.toUpperCase() === 'CNY'
+      ? '¥'
+      : currency.toUpperCase() === 'USD'
+        ? '$'
+        : `${currency} `;
+  const formatted =
+    Math.abs(amount) >= 100
+      ? amount.toFixed(0)
+      : Math.abs(amount) >= 10
+        ? amount.toFixed(1)
+        : amount.toFixed(2);
+  return `${symbol}${formatted}`;
+}

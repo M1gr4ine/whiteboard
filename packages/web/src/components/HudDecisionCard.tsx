@@ -55,6 +55,10 @@ export function HudDecisionCard({
   const speakerName = getRoleDisplayName(approval.authorRole, roles);
   const isResolvedView =
     selectedDone !== null && selectedDone.decisionId === approval.id;
+  const allowsFreeformOnly =
+    !approval.spec.category ||
+    approval.spec.category === 'ambiguity' ||
+    approval.spec.category === 'user_gate';
 
   const handleChoose = async (optionId: string, label: string) => {
     if (submittingId) return;
@@ -68,6 +72,26 @@ export function HudDecisionCard({
       );
       if (res?.ok) {
         setSelectedDone({ decisionId: approval.id, label });
+        setFreeformText('');
+      }
+    } finally {
+      setSubmittingId(null);
+    }
+  };
+
+  const handleSubmitFreeform = async () => {
+    const trimmed = freeformText.trim();
+    if (!allowsFreeformOnly || !trimmed || submittingId) return;
+    setSubmittingId('__freeform__');
+    try {
+      const res = await onAnswerDecision(
+        approval.runId,
+        approval.seq,
+        [],
+        trimmed,
+      );
+      if (res?.ok) {
+        setSelectedDone({ decisionId: approval.id, label: trimmed });
         setFreeformText('');
       }
     } finally {
@@ -276,19 +300,52 @@ export function HudDecisionCard({
           </div>
 
           {approval.spec.freeformAllowed && (
-            <input
-              type="text"
-              value={freeformText}
-              onChange={(e) => setFreeformText(e.target.value)}
-              placeholder="补充说明（可选）"
-              className="mt-2.5 w-full border px-3 py-2 text-[12.5px] focus:outline-none"
-              style={{
-                borderRadius: '12px',
-                backgroundColor: 'var(--md-sys-color-surface-container)',
-                borderColor: 'var(--md-sys-color-outline-variant)',
-                color: 'var(--md-sys-color-on-surface)',
-              }}
-            />
+            <div className="mt-2.5 flex items-center gap-2">
+              <input
+                type="text"
+                value={freeformText}
+                onChange={(e) => setFreeformText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === 'Enter' &&
+                    !e.nativeEvent.isComposing &&
+                    allowsFreeformOnly &&
+                    freeformText.trim()
+                  ) {
+                    e.preventDefault();
+                    void handleSubmitFreeform();
+                  }
+                }}
+                placeholder={
+                  !allowsFreeformOnly
+                    ? '补充说明（可选，点击上方选项提交）'
+                    : approval.spec.category === 'user_gate'
+                      ? '直接输入修改意见或继续指令…'
+                      : '补充说明或直接输入回复…'
+                }
+                className="min-w-0 flex-1 border px-3 py-2 text-[12.5px] focus:outline-none"
+                style={{
+                  borderRadius: '12px',
+                  backgroundColor: 'var(--md-sys-color-surface-container)',
+                  borderColor: 'var(--md-sys-color-outline-variant)',
+                  color: 'var(--md-sys-color-on-surface)',
+                }}
+              />
+              {allowsFreeformOnly && (
+                <button
+                  type="button"
+                  disabled={submittingId !== null || !freeformText.trim()}
+                  onClick={() => void handleSubmitFreeform()}
+                  className="m3-interactive shrink-0 rounded-[14px] px-3 py-2 text-[12.5px] font-medium disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--md-sys-color-primary)',
+                    color: 'var(--md-sys-color-on-primary)',
+                  }}
+                >
+                  {submittingId === '__freeform__' ? '提交中…' : '确认'}
+                </button>
+              )}
+            </div>
           )}
         </>
       )}

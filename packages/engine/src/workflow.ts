@@ -67,10 +67,30 @@ export function findPreviousStatusPostInStage(
 }
 
 /**
+ * Resolves the coordinator roleId for a Swarm-mode workflow preset.
+ */
+export function resolveSwarmCoordinatorRoleId(
+  preset: WorkflowPreset,
+  members?: BoardRunMember[],
+): string | null {
+  if (preset.mode !== 'swarm') return null;
+  const enrolledSet = members ? new Set(members.map((m) => m.roleId)) : null;
+  if (
+    preset.coordinatorRoleId &&
+    (!enrolledSet || enrolledSet.has(preset.coordinatorRoleId))
+  ) {
+    return preset.coordinatorRoleId;
+  }
+  const firstStageRole = preset.stages[0]?.roleIds.find(
+    (r) => !enrolledSet || enrolledSet.has(r),
+  );
+  return firstStageRole ?? members?.[0]?.roleId ?? preset.coordinatorRoleId ?? null;
+}
+
+/**
  * Computes the Parallel Stage Join Barrier state for the run's current stage.
- * A stage completes iff ALL required roles in `stage.roleIds` have posted a live
- * terminal-leaf `[done]` or `[approved]` post with `stage_epoch == run.stage_epoch`
- * AND `seq > run.stage_started_seq`.
+ * In linear pipeline mode, ALL required roles in `stage.roleIds` must post `[done]`/`[approved]`.
+ * In Swarm mode, ONLY the coordinator role posting `[done]`/`[approved]` unlocks final completion/gate.
  */
 export function computeJoinBarrierState(
   run: BoardRun,
@@ -94,11 +114,18 @@ export function computeJoinBarrierState(
 
   const stage = preset.stages[stageIdx];
   const enrolledSet = new Set(members.map((m) => m.roleId));
-  const filteredRoleIds = stage.roleIds.filter((roleId) =>
-    enrolledSet.has(roleId),
-  );
-  const requiredRoleIds =
-    filteredRoleIds.length > 0 ? filteredRoleIds : [...stage.roleIds];
+  const isSwarm = preset.mode === 'swarm';
+  let requiredRoleIds: string[];
+  if (isSwarm) {
+    const coordinator = resolveSwarmCoordinatorRoleId(preset, members);
+    requiredRoleIds = coordinator ? [coordinator] : [];
+  } else {
+    const filteredRoleIds = stage.roleIds.filter((roleId) =>
+      enrolledSet.has(roleId),
+    );
+    requiredRoleIds =
+      filteredRoleIds.length > 0 ? filteredRoleIds : [...stage.roleIds];
+  }
 
   const branches: JoinBarrierBranch[] = [];
   const completedRoleIds: string[] = [];
@@ -138,13 +165,17 @@ export function computeJoinBarrierState(
   }
 
   const nextStageId =
-    stageIdx + 1 < preset.stages.length ? preset.stages[stageIdx + 1].id : null;
+    isSwarm
+      ? null
+      : stageIdx + 1 < preset.stages.length
+        ? preset.stages[stageIdx + 1].id
+        : null;
 
   return {
     stageId: stage.id,
     stageTitle: stage.title,
     stageEpoch: run.stageEpoch,
-    isParallel: requiredRoleIds.length > 1,
+    isParallel: !isSwarm && requiredRoleIds.length > 1,
     requiredRoleIds,
     completedRoleIds,
     pendingRoleIds,
@@ -249,6 +280,10 @@ export function findReentryStage(
 export function collectPresetRoleIds(preset: WorkflowPreset): string[] {
   const seen = new Set<string>();
   const ordered: string[] = [];
+  if (preset.mode === 'swarm' && preset.coordinatorRoleId) {
+    seen.add(preset.coordinatorRoleId);
+    ordered.push(preset.coordinatorRoleId);
+  }
   for (const stage of preset.stages) {
     for (const roleId of stage.roleIds) {
       if (!seen.has(roleId)) {

@@ -3,6 +3,7 @@ import { BoardEngine } from '@whiteboard/engine';
 import {
   isExecutedDirectly,
   resolveDbPath,
+  resolveLocalOfferedProjects,
   resolveMcpCallerFromEnv,
 } from './config.js';
 import { createMcpServer } from './mcp.js';
@@ -22,6 +23,7 @@ export function startStdioMcpServer(options?: {
 
   const engine = new BoardEngine({
     dbPath,
+    offeredProjects: resolveLocalOfferedProjects(),
     transport: options?.transport ?? null,
     autoSeedIfEmpty,
   });

@@ -109,9 +109,8 @@ export function ChatPullHorizonCell({
           const justPulled = recentlyPulledRoleIds.has(member.roleId);
 
           return (
-            <motion.button
+            <motion.div
               key={member.roleId}
-              type="button"
               layout={!reducedMotion}
               layoutId={`pull:${runId}:${member.roleId}`}
               transition={
@@ -122,11 +121,10 @@ export function ChatPullHorizonCell({
                       ease: PULL_HORIZON_EASE,
                     }
               }
-              onClick={() => onPullBoard?.(member.roleId)}
-              className="m3-interactive relative flex h-5 w-5 items-center justify-center rounded-full"
+              className="relative flex h-5 w-5 items-center justify-center rounded-full"
               title={
                 hasUnread
-                  ? `${name} · 已读至此（点击同步最新消息）`
+                  ? `${name} · 已读至 #${member.lastPulledSeq}`
                   : `${name} · 已读最新`
               }
             >
@@ -158,7 +156,7 @@ export function ChatPullHorizonCell({
                     : 'var(--md-sys-color-outline-variant)'
                 }
               />
-            </motion.button>
+            </motion.div>
           );
         })}
       </div>

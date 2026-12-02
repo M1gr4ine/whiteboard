@@ -54,7 +54,19 @@ export function App() {
     updateRole,
     createRole,
     deleteRole,
+    createWorkflow,
+    updateWorkflow,
+    deleteWorkflow,
+    resetWorkflow,
+    updateRun,
+    deleteRun,
+    retryMember,
+    updateWorkspace,
+    deleteWorkspace,
+    refreshModels,
+    refreshUsage,
     runDemoAction,
+    showToast,
     dismissToast,
   } = useWhiteboard();
 
@@ -154,7 +166,7 @@ export function App() {
     }
   }, [route.kind, routeRunId, state.selectedRunId, state.activeRunDetail]);
 
-  // Keyboard shortcut: Cmd/Ctrl+, opens Settings
+  // Keyboard shortcuts: Cmd/Ctrl+, (Settings), Alt+Shift+P (Pin active run), Alt+Ctrl+A (Archive active run)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
@@ -167,11 +179,53 @@ export function App() {
           setBrowserHudMode(false);
         }
         setRoute({ kind: 'settings' });
+        return;
+      }
+
+      if (dedicatedHud || browserHudMode) return;
+      const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
+        return;
+      }
+
+      const currentRun =
+        state.runs.find((r) => r.runId === (state.selectedRunId ?? state.activeRunDetail?.run.runId)) ??
+        null;
+      if (!currentRun) return;
+
+      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        void updateRun(currentRun.runId, { pinned: !currentRun.pinned });
+        return;
+      }
+
+      if (e.altKey && e.ctrlKey && !e.shiftKey && !e.metaKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        void updateRun(currentRun.runId, { archived: currentRun.status !== 'archived' });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [browserHudMode, dedicatedHud]);
+  }, [
+    browserHudMode,
+    dedicatedHud,
+    state.activeRunDetail?.run.runId,
+    state.runs,
+    state.selectedRunId,
+    updateRun,
+  ]);
+
+  const handleCopyText = useCallback(
+    (label: string, value: string) => {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard
+          .writeText(value)
+          .then(() => showToast(`已复制${label}`, 'emerald', 2000))
+          .catch(() => showToast(`复制${label}失败`, 'rose', 2200));
+      }
+    },
+    [showToast],
+  );
 
   const handleHudPrefsChange = useCallback((next: HudPrefs) => {
     setHudPrefs(next);
@@ -314,6 +368,11 @@ export function App() {
               onOpenNewSession={handleOpenNewSession}
               onEnterHudMode={handleEnterHudMode}
               onOpenSettings={() => setRoute({ kind: 'settings' })}
+              onUpdateRun={updateRun}
+              onDeleteRun={deleteRun}
+              onUpdateWorkspace={updateWorkspace}
+              onDeleteWorkspace={deleteWorkspace}
+              onCopyText={handleCopyText}
             />
 
             {/* Right Main Surface: GroupChatPane OR SettingsView */}
@@ -342,6 +401,8 @@ export function App() {
 
               {route.kind === 'settings' ? (
                 <SettingsView
+                  initialTab={route.tab}
+                  workflows={state.workflows}
                   roles={state.roles}
                   providers={state.providers}
                   standaloneSessions={state.standaloneSessions}
@@ -350,7 +411,6 @@ export function App() {
                   reducedMotion={reducedMotion}
                   hudPrefs={hudPrefs}
                   userAvatarUrl={userAvatarUrl}
-                  busyDemoAction={state.busyDemoAction}
                   onThemeChange={setTheme}
                   onReducedMotionChange={setReducedMotion}
                   onHudPrefsChange={handleHudPrefsChange}
@@ -358,7 +418,12 @@ export function App() {
                   onUpdateRole={updateRole}
                   onCreateRole={createRole}
                   onDeleteRole={deleteRole}
-                  onRunDemoAction={handleRunDemoAction}
+                  onCreateWorkflow={createWorkflow}
+                  onUpdateWorkflow={updateWorkflow}
+                  onDeleteWorkflow={deleteWorkflow}
+                  onResetWorkflow={resetWorkflow}
+                  onRefreshModels={refreshModels}
+                  onRefreshUsage={refreshUsage}
                 />
               ) : state.loading && !state.activeRunDetail ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-[13px]">
@@ -381,10 +446,23 @@ export function App() {
                   theme={theme}
                   reducedMotion={reducedMotion}
                   userAvatarUrl={userAvatarUrl}
+                  flightEvents={state.flightEvents.filter(
+                    (f) => f.runId === state.activeRunDetail?.run.runId,
+                  )}
                   lastPulledEvent={activeRunLastPulled}
                   retractedUndoMap={state.retractedUndoMap}
                   busyDemoAction={state.busyDemoAction}
                   onEnterHudMode={handleEnterHudMode}
+                  onStopRun={() =>
+                    updateRun(state.activeRunDetail!.run.runId, {
+                      status: 'paused',
+                    })
+                  }
+                  onResumeRun={() =>
+                    updateRun(state.activeRunDetail!.run.runId, {
+                      status: 'running',
+                    })
+                  }
                   onPostMessage={(input) =>
                     postMessage(state.activeRunDetail!.run.runId, input)
                   }
@@ -408,6 +486,9 @@ export function App() {
                       'hub',
                       freeformText,
                     )
+                  }
+                  onRetryMember={(roleId) =>
+                    retryMember(state.activeRunDetail!.run.runId, roleId)
                   }
                   onRunDemoAction={handleRunDemoAction}
                 />
@@ -441,8 +522,14 @@ export function App() {
               initialProjectId={newSessionProjectId}
               offeredProjects={state.offeredProjects}
               workflows={state.workflows}
+              roles={state.roles}
+              providers={state.providers}
+              theme={theme}
               reducedMotion={reducedMotion}
               onClose={() => setNewSessionOpen(false)}
+              onOpenWorkflowSettings={() =>
+                setRoute({ kind: 'settings', tab: 'workflows' })
+              }
               onStartRun={async (input) => {
                 const res = await startRun(input);
                 if (res.ok) {

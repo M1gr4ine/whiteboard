@@ -23,12 +23,17 @@ import {
   type BootstrapResponse,
   type CallerContext,
   type CreateRoleProfileRequest,
+  type CreateWorkflowPresetRequest,
+  type CreateWorkspaceRequest,
+  type DeleteRunResponse,
+  type DeleteWorkspaceResponse,
   type DecisionSurface,
   type DemoAction,
   type HealthResponse,
   type RunStatus,
   type UpdateRoleProfileRequest,
 } from '@whiteboard/protocol';
+import { removeBoardMirror } from './drivers/mirror.js';
 import { parseClientKind, resolveDefaultWebDistDir } from './config.js';
 
 export const SERVER_VERSION = '0.1.0';
@@ -70,6 +75,10 @@ export interface HttpServerOptions {
   sseKeepaliveMs?: number;
   walPollIntervalMs?: number;
   ssePageSize?: number;
+  onRefreshModels?: () => Promise<void> | void;
+  onRefreshUsage?: () => Promise<void> | void;
+  onStopRun?: (runId: string) => Promise<void> | void;
+  removeRunMirror?: typeof removeBoardMirror;
   onError?: (err: unknown) => void;
 }
 
@@ -104,14 +113,9 @@ class HttpRouteError extends Error {
 
 function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   const origin = req.headers.origin;
-  if (
-    origin &&
-    /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin)
-  ) {
+  if (origin && isBoardOrigin(origin, req)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*');
   }
   res.setHeader(
     'Access-Control-Allow-Methods',
@@ -121,6 +125,11 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
     'Access-Control-Allow-Headers',
     'Content-Type, Accept, Last-Event-ID, X-Call-Id, X-Whiteboard-Caller, X-Whiteboard-Role, X-Whiteboard-Client',
   );
+}
+
+function isBoardOrigin(origin: string, req: IncomingMessage): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|tauri\.localhost)(:\d+)?$/i.test(origin)
+    || origin === 'tauri://localhost' || origin === 'http://' + req.headers.host;
 }
 
 function sendJson(
@@ -556,11 +565,33 @@ export function createHttpServer(
   const walPollTimer = setInterval(flushAllClients, walPollIntervalMs);
   walPollTimer.unref();
 
+  async function deleteWithMirrors<T extends DeleteRunResponse | DeleteWorkspaceResponse>(mutate: () => T) {
+    const removed: Array<{ runId: string; workspaceCwd: string }> = [];
+    const unsubscribe = engine.subscribe(event => {
+      if (event.type === 'RunDeleted') removed.push(event);
+    });
+    let result: T;
+    try { result = mutate(); } finally { unsubscribe(); }
+    const failed: string[] = [];
+    for (const { runId, workspaceCwd } of removed) {
+      try { await (options.removeRunMirror ?? removeBoardMirror)(runId, workspaceCwd); }
+      catch (error) {
+        failed.push(runId);
+        options.onError?.(error);
+      }
+    }
+    return failed.length ? { ...result, mirrorCleanupFailedRunIds: failed } : result;
+  }
+
   const handleRequest = async (
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> => {
     const method = (req.method ?? 'GET').toUpperCase();
+    if (req.headers.origin && !isBoardOrigin(req.headers.origin, req)) {
+      sendJson(req, res, 403, { ok: false, code: 'INVALID_ARGUMENT', message: 'Unsupported Whiteboard origin' });
+      return;
+    }
 
     if (method === 'OPTIONS') {
       applyCorsHeaders(req, res);
@@ -700,7 +731,59 @@ export function createHttpServer(
         if (method === 'GET' && pathname === '/api/models') {
           const client = parseClientKind(url.searchParams.get('client'));
           const refresh = url.searchParams.get('refresh') === 'true';
+          if (refresh && options.onRefreshModels) {
+            await options.onRefreshModels();
+          }
           sendJson(req, res, 200, engine.listModels({ client, refresh }));
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/usage/refresh') {
+          await options.onRefreshUsage?.();
+          sendJson(req, res, 200, engine.listModels());
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/workflows') {
+          const body = await readJsonBody(req);
+          sendJson(req, res, 201, engine.createWorkflowPreset({
+            ...(body as unknown as CreateWorkflowPresetRequest), callId: resolveCallId(req, body),
+          }));
+          return;
+        }
+        const workflowMatch = pathname.match(/^\/api\/workflows\/([^/]+)(\/reset)?$/);
+        if (workflowMatch) {
+          const presetId = decodeURIComponent(workflowMatch[1]);
+          if (workflowMatch[2] && method === 'POST') {
+            sendJson(req, res, 200, engine.resetWorkflowPreset(presetId));
+            return;
+          }
+          if (!workflowMatch[2] && method === 'PATCH') {
+            const body = await readJsonBody(req);
+            sendJson(req, res, 200, engine.updateWorkflowPreset({ ...body, presetId, callId: resolveCallId(req, body) }));
+            return;
+          }
+          if (!workflowMatch[2] && method === 'DELETE') {
+            sendJson(req, res, 200, engine.deleteWorkflowPreset(presetId));
+            return;
+          }
+        }
+        if (method === 'POST' && pathname === '/api/workspaces') {
+          const body = await readJsonBody(req);
+          sendJson(req, res, 201, engine.createWorkspace(body as unknown as CreateWorkspaceRequest));
+          return;
+        }
+        const workspaceMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
+        if (workspaceMatch && method === 'PATCH') {
+          sendJson(req, res, 200, engine.updateWorkspace(decodeURIComponent(workspaceMatch[1]), await readJsonBody(req)));
+          return;
+        }
+        if (workspaceMatch && method === 'DELETE') {
+          sendJson(req, res, 200, await deleteWithMirrors(() => engine.deleteWorkspace(decodeURIComponent(workspaceMatch[1]))));
+          return;
+        }
+        const retryMatch = pathname.match(/^\/api\/runs\/([^/]+)\/members\/([^/]+)\/retry$/);
+        if (retryMatch && method === 'POST') {
+          sendJson(req, res, 200, engine.retryRunMember(decodeURIComponent(retryMatch[1]), decodeURIComponent(retryMatch[2])));
           return;
         }
 
@@ -802,6 +885,22 @@ export function createHttpServer(
 
         // GET /api/runs/:runId
         const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+        if (runDetailMatch && method === 'PATCH') {
+          const runId = decodeURIComponent(runDetailMatch[1]);
+          const body = await readJsonBody(req);
+          const updated = engine.updateRun(runId, body);
+          if (updated.run.status === 'paused' || updated.run.status === 'archived') {
+            await options.onStopRun?.(runId);
+          }
+          sendJson(req, res, 200, updated);
+          return;
+        }
+        if (runDetailMatch && method === 'DELETE') {
+          const runId = decodeURIComponent(runDetailMatch[1]);
+          await options.onStopRun?.(runId);
+          sendJson(req, res, 200, await deleteWithMirrors(() => engine.deleteRun(runId)));
+          return;
+        }
         if (method === 'GET' && runDetailMatch) {
           const runId = decodeURIComponent(runDetailMatch[1]);
           const detail = engine.getRunDetail(runId);

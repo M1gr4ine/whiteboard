@@ -77,22 +77,36 @@ export async function syncNativeHudMode(
   }
 }
 
-export function startNativeWindowDrag(): void {
-  if (typeof window === 'undefined') return;
+export async function startNativeWindowDrag(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
   const invoke = getInvoke();
   if (invoke) {
-    void invoke('start_hud_drag').catch(() => {
+    try {
+      const started = await invoke<boolean>('start_hud_drag');
+      return started !== false;
+    } catch {
       const w = window as unknown as TauriInvokeHolder;
       const win = w.__TAURI__?.window?.getCurrentWindow?.();
       if (win && typeof win.startDragging === 'function') {
-        void win.startDragging().catch(() => {});
+        try {
+          await win.startDragging();
+          return true;
+        } catch {
+          return false;
+        }
       }
-    });
-    return;
+      return false;
+    }
   }
   const w = window as unknown as TauriInvokeHolder;
   const win = w.__TAURI__?.window?.getCurrentWindow?.();
   if (win && typeof win.startDragging === 'function') {
-    void win.startDragging().catch(() => {});
+    try {
+      await win.startDragging();
+      return true;
+    } catch {
+      return false;
+    }
   }
+  return false;
 }

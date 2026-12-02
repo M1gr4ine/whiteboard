@@ -1,35 +1,132 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { BoardEngine } from '@whiteboard/engine';
+import { BoardEngine, type DoorbellTransport } from '@whiteboard/engine';
 import {
   isExecutedDirectly,
+  resolveLocalOfferedProjects,
   resolveServerConfig,
   type ServerConfig,
 } from './config.js';
+import {
+  createHostRuntime,
+  mergeProviderCapabilities,
+  type AgentDriver,
+  type HostAgentTransport,
+} from './drivers/index.js';
 import { createHttpServer, type WhiteboardHttpServer } from './http.js';
+import { applyProviderUsage, collectProviderUsage, type UsageByClient } from './usage/index.js';
 
 export * from './config.js';
+export * from './drivers/index.js';
 export * from './http.js';
 export * from './mcp.js';
 
 export interface StartedWhiteboardServer {
   engine: BoardEngine;
   httpServer: WhiteboardHttpServer;
+  hostRuntime: HostAgentTransport | null;
   config: ServerConfig;
   url: string;
+  refreshModels: () => Promise<void>;
+  refreshUsage: () => Promise<void>;
   close: () => Promise<void>;
 }
 
+export interface StartWhiteboardServerOptions extends Partial<ServerConfig> {
+  transport?: DoorbellTransport | null;
+  enableHostDrivers?: boolean;
+  drivers?: AgentDriver[];
+  discoverModelsOnStart?: boolean;
+  collectUsage?: () => Promise<UsageByClient>;
+}
+
 export async function startWhiteboardServer(
-  overrides: Partial<ServerConfig> & { transport?: import('@whiteboard/engine').DoorbellTransport } = {},
+  overrides: StartWhiteboardServerOptions = {},
 ): Promise<StartedWhiteboardServer> {
   const config = resolveServerConfig(overrides);
 
+  let hostRuntime: HostAgentTransport | null = null;
+  const useHostDrivers =
+    overrides.transport === undefined &&
+    process.env.WHITEBOARD_DISABLE_HOST_DRIVERS !== '1' &&
+    (overrides.enableHostDrivers ??
+      (Boolean(overrides.drivers) || config.dbPath !== ':memory:'));
+  const shouldDiscoverOnStart =
+    overrides.discoverModelsOnStart ??
+    (useHostDrivers && config.dbPath !== ':memory:');
+
+  const delegatingTransport: DoorbellTransport | null =
+    overrides.transport !== undefined
+      ? overrides.transport
+      : useHostDrivers
+        ? {
+            spawnSession: (payload) => {
+              if (!hostRuntime) {
+                throw new Error('Host runtime initializing');
+              }
+              return hostRuntime.spawnSession(payload);
+            },
+            enqueueDoorbell: (payload) => {
+              if (!hostRuntime) {
+                throw new Error('Host runtime initializing');
+              }
+              return hostRuntime.enqueueDoorbell(payload);
+            },
+          }
+        : null;
+
   const engine = new BoardEngine({
     dbPath: config.dbPath,
-    transport: overrides.transport ?? null,
+    transport: delegatingTransport,
+    offeredProjects: resolveLocalOfferedProjects(),
     autoSeedIfEmpty: config.autoSeed,
   });
+
+  if (useHostDrivers) {
+    hostRuntime = createHostRuntime(engine, {
+      drivers: overrides.drivers,
+      onError: (err) => {
+        process.stderr.write(`[whiteboard-driver] error: ${String(err)}\n`);
+      },
+    });
+  }
+
+  let closed = false;
+  let capabilities = engine.listModels().providers;
+  let usage: UsageByClient = {};
+  let usagePending: Promise<void> | undefined;
+  let modelsPending: Promise<void> | undefined;
+  const readUsage = overrides.collectUsage ?? (useHostDrivers && !overrides.drivers ? collectProviderUsage : undefined);
+  const publishProviders = () => {
+    if (!closed) engine.updateProviderCapabilities(applyProviderUsage(capabilities, usage));
+  };
+  const refreshUsage = async () => {
+    if (!readUsage || closed) return;
+    return usagePending ??= readUsage().then(result => {
+      usage = result;
+      publishProviders();
+    }).finally(() => { usagePending = undefined; });
+  };
+  const refreshModels = async () => {
+    if (closed) return;
+    if (hostRuntime && !modelsPending) {
+      modelsPending = hostRuntime.discoverProviderCapabilities().then(result => {
+        capabilities = mergeProviderCapabilities(result);
+        publishProviders();
+        if (!closed) engine.doorbell.recover();
+      }).finally(() => { modelsPending = undefined; });
+    }
+    await Promise.all([modelsPending, refreshUsage()]);
+  };
+  const reportRefreshFailure = (err: unknown) => process.emitWarning(String(err), 'WhiteboardRefresh');
+  if (shouldDiscoverOnStart) void refreshModels().catch(reportRefreshFailure);
+  else {
+    if (hostRuntime) engine.doorbell.recover();
+    void refreshUsage().catch(reportRefreshFailure);
+  }
+  const usageTimer = readUsage && setInterval(() => {
+    void refreshUsage().catch(reportRefreshFailure);
+  }, 180_000).unref();
 
   const httpServer = createHttpServer(engine, {
     host: config.host,
@@ -38,6 +135,10 @@ export async function startWhiteboardServer(
     webDistDir: config.webDistDir,
     sseKeepaliveMs: config.sseKeepaliveMs,
     walPollIntervalMs: config.walPollIntervalMs,
+    onRefreshModels: refreshModels,
+    onRefreshUsage: refreshUsage,
+    onStopRun: hostRuntime ? (runId) => hostRuntime!.stopRun(runId) : undefined,
+    removeRunMirror: hostRuntime?.mirror.removeRun.bind(hostRuntime.mirror),
     onError: (err) => {
       process.stderr.write(`[whiteboard-server] error: ${String(err)}\n`);
     },
@@ -45,12 +146,17 @@ export async function startWhiteboardServer(
 
   const bound = await httpServer.listen();
 
-  let closed = false;
   const close = async () => {
     if (closed) {
       return;
     }
     closed = true;
+    clearInterval(usageTimer);
+    engine.doorbell.close();
+    if (hostRuntime) {
+      await hostRuntime.close();
+    }
+    await Promise.allSettled([modelsPending, usagePending]);
     await httpServer.close();
     engine.close();
   };
@@ -58,8 +164,11 @@ export async function startWhiteboardServer(
   return {
     engine,
     httpServer,
+    hostRuntime,
     config: { ...config, port: bound.port },
     url: bound.url,
+    refreshModels,
+    refreshUsage,
     close,
   };
 }

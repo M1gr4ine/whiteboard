@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { CallerContext, ClientKind } from '@whiteboard/protocol';
+import type { CallerContext, ClientKind, OfferedProject } from '@whiteboard/protocol';
 
 const VALID_CLIENTS = new Set<ClientKind>([
   'claude',
@@ -133,6 +133,36 @@ export function resolveMcpCallerFromEnv(
   };
 }
 
+export function resolveLocalOfferedProjects(): OfferedProject[] {
+  const root = resolveWorkspaceRoot();
+  const projects: OfferedProject[] = [];
+  const seen = new Set<string>();
+
+  const addIfExists = (dirPath: string) => {
+    const resolved = path.resolve(dirPath);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key) || !fs.existsSync(resolved)) return;
+    seen.add(key);
+    const name = path.basename(resolved) || 'workspace';
+    const projectId =
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'project';
+    projects.push({ projectId, name, workspaceCwd: resolved });
+  };
+
+  addIfExists(root);
+  const parent = path.dirname(root);
+  if (parent && parent !== root) {
+    addIfExists(path.join(parent, 'agent-hud-open'));
+  }
+
+  return projects.length > 0
+    ? projects
+    : [{ projectId: 'whiteboard', name: 'whiteboard', workspaceCwd: root }];
+}
+
 export function resolveServerConfig(
   overrides: Partial<ServerConfig> = {},
 ): ServerConfig {
@@ -154,7 +184,7 @@ export function resolveServerConfig(
       : resolveDefaultWebDistDir(),
     autoSeed:
       overrides.autoSeed ??
-      process.env.WHITEBOARD_AUTO_SEED?.toLowerCase() !== 'false',
+      process.env.WHITEBOARD_AUTO_SEED?.toLowerCase() === 'true',
     sseKeepaliveMs: overrides.sseKeepaliveMs ?? 15_000,
     walPollIntervalMs: overrides.walPollIntervalMs ?? 500,
   };

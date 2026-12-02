@@ -17,14 +17,27 @@ import type {
   BootstrapResponse,
   CreateRoleProfileRequest,
   CreateRoleProfileResponse,
+  CreateWorkflowPresetRequest,
+  CreateWorkspaceRequest,
   DeleteRoleProfileResponse,
+  DeleteRunResponse,
+  DeleteWorkflowPresetResponse,
+  DeleteWorkspaceResponse,
   DemoAction,
   DemoActionResponse,
   DispatcherSummary,
   HealthResponse,
+  ListModelsResponse,
+  RetryRunMemberResponse,
   RunDetail,
   UpdateRoleProfileRequest,
   UpdateRoleProfileResponse,
+  UpdateRunRequest,
+  UpdateRunResponse,
+  UpdateWorkflowPresetRequest,
+  UpdateWorkspaceRequest,
+  WorkflowPresetMutationResponse,
+  WorkspaceMutationResponse,
 } from '@whiteboard/protocol';
 import { makeCallId } from './format';
 
@@ -109,6 +122,120 @@ export const whiteboardApi = {
 
   getWorkflows(): Promise<BoardListWorkflowsResponse> {
     return requestJson<BoardListWorkflowsResponse>('/api/workflows');
+  },
+
+  listModels(refresh = false): Promise<ListModelsResponse> {
+    const query = refresh ? '?refresh=true' : '';
+    return requestJson<ListModelsResponse>(`/api/models${query}`);
+  },
+
+  refreshUsage(): Promise<ListModelsResponse> {
+    return requestJson<ListModelsResponse>('/api/usage/refresh', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  createWorkflow(
+    input: Omit<CreateWorkflowPresetRequest, 'callId'>,
+  ): Promise<WorkflowPresetMutationResponse> {
+    return requestJson<WorkflowPresetMutationResponse>('/api/workflows', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        callId: makeCallId('wf_create'),
+      }),
+    });
+  },
+
+  updateWorkflow(
+    presetId: string,
+    patch: Omit<UpdateWorkflowPresetRequest, 'presetId' | 'callId'>,
+  ): Promise<WorkflowPresetMutationResponse> {
+    return requestJson<WorkflowPresetMutationResponse>(
+      `/api/workflows/${encodeURIComponent(presetId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          ...patch,
+          callId: makeCallId('wf_update'),
+        }),
+      },
+    );
+  },
+
+  deleteWorkflow(presetId: string): Promise<DeleteWorkflowPresetResponse> {
+    return requestJson<DeleteWorkflowPresetResponse>(
+      `/api/workflows/${encodeURIComponent(presetId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+  },
+
+  resetWorkflow(presetId: string): Promise<WorkflowPresetMutationResponse> {
+    return requestJson<WorkflowPresetMutationResponse>(
+      `/api/workflows/${encodeURIComponent(presetId)}/reset`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+  },
+
+  updateRun(
+    runId: string,
+    patch: UpdateRunRequest,
+  ): Promise<UpdateRunResponse> {
+    return requestJson<UpdateRunResponse>(`/api/runs/${encodeURIComponent(runId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  deleteRun(runId: string): Promise<DeleteRunResponse> {
+    return requestJson<DeleteRunResponse>(`/api/runs/${encodeURIComponent(runId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  retryMember(runId: string, roleId: string): Promise<RetryRunMemberResponse> {
+    return requestJson<RetryRunMemberResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/members/${encodeURIComponent(roleId)}/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+  },
+
+  createWorkspace(input: CreateWorkspaceRequest): Promise<WorkspaceMutationResponse> {
+    return requestJson<WorkspaceMutationResponse>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  updateWorkspace(
+    projectId: string,
+    patch: UpdateWorkspaceRequest,
+  ): Promise<WorkspaceMutationResponse> {
+    return requestJson<WorkspaceMutationResponse>(
+      `/api/workspaces/${encodeURIComponent(projectId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    );
+  },
+
+  deleteWorkspace(projectId: string): Promise<DeleteWorkspaceResponse> {
+    return requestJson<DeleteWorkspaceResponse>(
+      `/api/workspaces/${encodeURIComponent(projectId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   },
 
   startRun(input: BoardStartRunRequest): Promise<BoardStartRunResponse> {

@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { BoardEngine, type DoorbellTransport } from '@whiteboard/engine';
@@ -32,7 +33,8 @@ for (const boundary of ['after-command-commit', 'after-host-ack']) {
       if(boundary==='after-command-commit') process.exit(72);
       engine.observeSession({participantKey:'codex:recovery',client:'codex',state:'idle',openRequestCount:0,activeSubagentCount:0});
     `;
-    const child = spawnSync(process.execPath,['--input-type=module','-e',worker,board,host,boundary],{encoding:'utf8',timeout:20000});
+    const serverPkgDir = fileURLToPath(new URL('..', import.meta.url));
+    const child = spawnSync(process.execPath,['--input-type=module','-e',worker,board,host,boundary],{cwd:serverPkgDir,encoding:'utf8',timeout:20000});
     assert.equal(child.status,boundary==='after-host-ack'?73:72,child.stderr);
     const transport:DoorbellTransport = {
       spawnSession(){throw Error('unexpected spawn')},

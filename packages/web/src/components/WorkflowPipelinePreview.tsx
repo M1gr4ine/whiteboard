@@ -1,0 +1,507 @@
+import {
+  ArrowDown,
+  Check,
+  Crown,
+  Eye,
+  GitMerge,
+  ShieldCheck,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
+import type {
+  ProviderCapability,
+  RoleProfile,
+  StageProgress,
+  WorkflowPreset,
+} from '@whiteboard/protocol';
+import { AgentBotAvatar } from '../hud-bots';
+import {
+  getClientMeta,
+  getEffectiveModelLabel,
+  getRoleDisplayName,
+} from '../api/format';
+
+export interface WorkflowPipelinePreviewProps {
+  workflow: WorkflowPreset;
+  roles: RoleProfile[];
+  providers: ProviderCapability[];
+  stagesProgress?: StageProgress[];
+  theme: 'dark' | 'light';
+  compact?: boolean;
+}
+
+export function WorkflowPipelinePreview({
+  workflow,
+  roles,
+  providers,
+  stagesProgress,
+  theme,
+  compact = false,
+}: WorkflowPipelinePreviewProps) {
+  const isLight = theme === 'light';
+  const progressByStageId = new Map(
+    (stagesProgress ?? []).map((sp) => [sp.stage.id, sp]),
+  );
+
+  if (workflow.mode === 'swarm') {
+    const coordinatorRoleId =
+      workflow.coordinatorRoleId ?? workflow.stages[0]?.roleIds[0] ?? 'tech-lead';
+    const coordinatorProfile = roles.find((r) => r.roleId === coordinatorRoleId);
+    const coordinatorClient = coordinatorProfile?.client ?? 'antigravity';
+    const coordinatorModel = getEffectiveModelLabel(
+      coordinatorClient,
+      coordinatorProfile?.model ?? null,
+      providers,
+    );
+    const handoff = workflow.stages[0]?.handoff ?? 'user_gate';
+    const poolRoleIds = workflow.includeAllEnabledRoles
+      ? roles.filter((r) => r.enabled).map((r) => r.roleId)
+      : Array.from(
+          new Set([
+            coordinatorRoleId,
+            ...(workflow.stages[0]?.roleIds ?? []),
+          ]),
+        );
+    const workerRoleIds = poolRoleIds.filter((id) => id !== coordinatorRoleId);
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-2.5'}>
+        {workflow.description && (
+          <p
+            className="text-[12px] leading-relaxed"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            {workflow.description}
+          </p>
+        )}
+
+        {/* Coordinator Hub Card */}
+        <div
+          className={`border ${compact ? 'px-3 py-2.5' : 'px-3.5 py-3'}`}
+          style={{
+            borderRadius: '14px',
+            backgroundColor: 'var(--md-sys-color-surface-container)',
+            borderColor: 'var(--md-sys-color-primary)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full"
+                style={{
+                  backgroundColor: 'var(--md-sys-color-primary-container)',
+                }}
+              >
+                {coordinatorProfile?.avatarUrl ? (
+                  <img
+                    src={coordinatorProfile.avatarUrl}
+                    alt={coordinatorRoleId}
+                    className="h-full w-full rounded-full object-cover"
+                  />
+                ) : (
+                  <AgentBotAvatar
+                    client={coordinatorClient}
+                    size={16}
+                    activity="idle"
+                    light={isLight}
+                    reducedMotion
+                  />
+                )}
+              </span>
+              <span
+                className="inline-flex items-center gap-1 text-[12.5px] font-semibold"
+                style={{ color: 'var(--md-sys-color-on-surface)' }}
+              >
+                <Crown size={12} style={{ color: 'var(--md-sys-color-primary)' }} />
+                <span>{getRoleDisplayName(coordinatorRoleId, roles)}</span>
+              </span>
+              <span
+                className="wb-mono text-[10.5px]"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                {coordinatorModel}
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  borderRadius: '8px',
+                  backgroundColor: 'var(--md-sys-color-primary-container)',
+                  color: 'var(--md-sys-color-on-primary-container)',
+                }}
+              >
+                <Sparkles size={10} />
+                <span>主导人智能编排</span>
+              </span>
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  borderRadius: '8px',
+                  backgroundColor:
+                    handoff === 'user_gate'
+                      ? 'var(--m3-status-waiting-container)'
+                      : 'var(--md-sys-color-surface-container-high)',
+                  color:
+                    handoff === 'user_gate'
+                      ? 'var(--m3-status-waiting)'
+                      : 'var(--md-sys-color-on-surface-variant)',
+                }}
+              >
+                {handoff === 'user_gate' ? (
+                  <>
+                    <ShieldCheck size={10} />
+                    <span>交付人工确认</span>
+                  </>
+                ) : (
+                  <>
+                    <Zap size={10} />
+                    <span>汇总自动完成</span>
+                  </>
+                )}
+              </span>
+            </div>
+          </div>
+
+          <div
+            className="mt-1.5 text-[11.5px] leading-snug"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            启动时仅唤醒主导人；由主导人根据下方角色擅长方向自动拆解任务组、按需并行 @ 调度专家并更新看板（未调用角色保持待命不耗额度）
+          </div>
+        </div>
+
+        <div className="flex justify-center py-0.5" aria-hidden="true">
+          <ArrowDown
+            size={12}
+            style={{ color: 'var(--md-sys-color-primary)', opacity: 0.75 }}
+          />
+        </div>
+
+        {/* Dynamic Expert Pool */}
+        <div
+          className={`border ${compact ? 'px-3 py-2.5' : 'px-3.5 py-3'}`}
+          style={{
+            borderRadius: '14px',
+            backgroundColor: 'var(--md-sys-color-surface-container-low)',
+            borderColor: 'var(--md-sys-color-outline-variant)',
+          }}
+        >
+          <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
+            <span
+              className="font-medium"
+              style={{ color: 'var(--md-sys-color-on-surface)' }}
+            >
+              按需并行专家池 ({workerRoleIds.length} 位)
+            </span>
+            <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+              {workflow.includeAllEnabledRoles
+                ? '自动同步全部已启用角色'
+                : '自定义角色池'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {workerRoleIds.map((roleId) => {
+              const profile = roles.find((r) => r.roleId === roleId);
+              const client = profile?.client ?? 'antigravity';
+              const clientMeta = getClientMeta(client);
+              const modelLabel = getEffectiveModelLabel(
+                client,
+                profile?.model ?? null,
+                providers,
+              );
+              return (
+                <span
+                  key={roleId}
+                  className="inline-flex items-center gap-1.5 border px-2 py-0.5 text-[11px]"
+                  style={{
+                    borderRadius: '10px',
+                    backgroundColor: 'var(--md-sys-color-surface-container)',
+                    borderColor: 'var(--md-sys-color-outline-variant)',
+                    color: 'var(--md-sys-color-on-surface)',
+                  }}
+                  title={`${getRoleDisplayName(roleId, roles)} (@${roleId}) · ${clientMeta.name}/${modelLabel}\n${profile?.responsibilities ?? ''}`}
+                >
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center overflow-hidden rounded-full">
+                    {profile?.avatarUrl ? (
+                      <img
+                        src={profile.avatarUrl}
+                        alt={roleId}
+                        className="h-full w-full rounded-full object-cover"
+                      />
+                    ) : (
+                      <AgentBotAvatar
+                        client={client}
+                        size={14}
+                        activity="idle"
+                        light={isLight}
+                        reducedMotion
+                      />
+                    )}
+                  </span>
+                  <span className="font-medium">
+                    {getRoleDisplayName(roleId, roles)}
+                  </span>
+                  {profile?.sandboxMode === 'read-only' && (
+                    <span
+                      className="inline-flex items-center gap-0.5 text-[10px]"
+                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    >
+                      <Eye size={10} />
+                      <span>只读</span>
+                    </span>
+                  )}
+                  <span
+                    className="wb-mono text-[10px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {modelLabel}
+                  </span>
+                </span>
+              );
+            })}
+          </div>
+        </div>
+
+        <div
+          className="flex items-center justify-between pt-0.5 text-[11px]"
+          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+        >
+          <span>Swarm 动态编排（含消息流转与工作组看板）</span>
+          <span className="wb-tnum">
+            自驱上限 {workflow.maxAutonomousTurns} 轮
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={compact ? 'space-y-2' : 'space-y-2.5'}>
+      {workflow.description && (
+        <p
+          className="text-[12px] leading-relaxed"
+          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+        >
+          {workflow.description}
+        </p>
+      )}
+
+      <div className="space-y-1.5">
+        {workflow.stages.map((stage, idx) => {
+          const progress = progressByStageId.get(stage.id);
+          const isParallel = stage.roleIds.length > 1;
+          const isUserGate = stage.handoff === 'user_gate';
+          const isLast = idx === workflow.stages.length - 1;
+
+          const badgeBg =
+            progress?.status === 'completed'
+              ? 'var(--m3-status-done-container)'
+              : progress?.status === 'active'
+                ? 'var(--md-sys-color-primary-container)'
+                : 'var(--md-sys-color-surface-container-high)';
+          const badgeFg =
+            progress?.status === 'completed'
+              ? 'var(--m3-status-done)'
+              : progress?.status === 'active'
+                ? 'var(--md-sys-color-on-primary-container)'
+                : 'var(--md-sys-color-on-surface-variant)';
+
+          return (
+            <div key={stage.id}>
+              <div
+                className={`border ${compact ? 'px-3 py-2' : 'px-3.5 py-2.5'}`}
+                style={{
+                  borderRadius: '14px',
+                  backgroundColor:
+                    progress?.status === 'active'
+                      ? 'var(--md-sys-color-surface-container)'
+                      : 'var(--md-sys-color-surface-container-low)',
+                  borderColor:
+                    progress?.status === 'active'
+                      ? 'var(--md-sys-color-primary)'
+                      : 'var(--md-sys-color-outline-variant)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="wb-tnum inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
+                      style={{ backgroundColor: badgeBg, color: badgeFg }}
+                    >
+                      {progress?.status === 'completed' ? (
+                        <Check size={11} strokeWidth={2.6} />
+                      ) : (
+                        idx + 1
+                      )}
+                    </span>
+                    <span
+                      className="truncate text-[12.5px] font-medium"
+                      style={{ color: 'var(--md-sys-color-on-surface)' }}
+                    >
+                      {stage.title}
+                    </span>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {isParallel && (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-medium"
+                        style={{
+                          borderRadius: '8px',
+                          backgroundColor:
+                            'var(--md-sys-color-tertiary-container)',
+                          color: 'var(--md-sys-color-on-tertiary-container)',
+                        }}
+                      >
+                        <GitMerge size={10} />
+                        <span>并行汇合</span>
+                      </span>
+                    )}
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-medium"
+                      style={{
+                        borderRadius: '8px',
+                        backgroundColor: isUserGate
+                          ? 'var(--m3-status-waiting-container)'
+                          : 'var(--md-sys-color-surface-container-high)',
+                        color: isUserGate
+                          ? 'var(--m3-status-waiting)'
+                          : 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {isUserGate ? (
+                        <>
+                          <ShieldCheck size={10} />
+                          <span>人工确认</span>
+                        </>
+                      ) : (
+                        <>
+                          <Zap size={10} />
+                          <span>自动流转</span>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                </div>
+
+                {stage.description && (
+                  <div
+                    className="mt-1 pl-7 text-[11.5px] leading-snug"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {stage.description}
+                  </div>
+                )}
+
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-7">
+                  {stage.roleIds.map((roleId) => {
+                    const profile = roles.find((r) => r.roleId === roleId);
+                    const client = profile?.client ?? 'antigravity';
+                    const clientMeta = getClientMeta(client);
+                    const modelLabel = getEffectiveModelLabel(
+                      client,
+                      profile?.model ?? null,
+                      providers,
+                    );
+                    const disabled = profile ? !profile.enabled : false;
+                    const doneSeq = progress?.completedSeqs[roleId];
+
+                    return (
+                      <span
+                        key={roleId}
+                        className="inline-flex items-center gap-1.5 border px-2 py-0.5 text-[11px]"
+                        style={{
+                          borderRadius: '10px',
+                          backgroundColor:
+                            'var(--md-sys-color-surface-container)',
+                          borderColor:
+                            doneSeq !== undefined
+                              ? 'var(--m3-status-done)'
+                              : 'var(--md-sys-color-outline-variant)',
+                          color: 'var(--md-sys-color-on-surface)',
+                          opacity: disabled ? 0.55 : 1,
+                        }}
+                        title={`${getRoleDisplayName(roleId, roles)} (@${roleId}) · ${clientMeta.name} / ${modelLabel}${disabled ? '（已停用）' : ''}`}
+                      >
+                        <span className="flex h-4 w-4 shrink-0 items-center justify-center overflow-hidden rounded-full">
+                          {profile?.avatarUrl ? (
+                            <img
+                              src={profile.avatarUrl}
+                              alt={roleId}
+                              className="h-full w-full rounded-full object-cover"
+                            />
+                          ) : (
+                            <AgentBotAvatar
+                              client={client}
+                              size={14}
+                              activity="idle"
+                              light={isLight}
+                              reducedMotion
+                            />
+                          )}
+                        </span>
+                        <span className="font-medium">
+                          {getRoleDisplayName(roleId, roles)}
+                        </span>
+                        <span
+                          className="wb-mono text-[10px]"
+                          style={{
+                            color: 'var(--md-sys-color-on-surface-variant)',
+                          }}
+                        >
+                          {modelLabel}
+                        </span>
+                        {disabled && (
+                          <span
+                            className="text-[10px]"
+                            style={{ color: 'var(--md-sys-color-error)' }}
+                          >
+                            已停用
+                          </span>
+                        )}
+                        {doneSeq !== undefined && (
+                          <Check
+                            size={11}
+                            style={{ color: 'var(--m3-status-done)' }}
+                          />
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {!isLast && (
+                <div
+                  className="flex justify-center py-0.5"
+                  aria-hidden="true"
+                >
+                  <ArrowDown
+                    size={12}
+                    style={{
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                      opacity: 0.6,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div
+        className="flex items-center justify-between pt-0.5 text-[11px]"
+        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+      >
+        <span>共 {workflow.stages.length} 个阶段</span>
+        <span className="wb-tnum">
+          自驱上限 {workflow.maxAutonomousTurns} 轮
+        </span>
+      </div>
+    </div>
+  );
+}

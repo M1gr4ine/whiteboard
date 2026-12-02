@@ -3,6 +3,7 @@ import {
   DEFAULT_OFFERED_PROJECTS,
   DEFAULT_PROVIDER_CAPABILITIES,
   DEFAULT_UNDO_WINDOW_MS,
+  DEFAULT_WORKFLOW_PRESETS,
   ROLE_ID_REGEX,
   extractMentions,
   formatDecisionId,
@@ -59,10 +60,25 @@ import {
   type SessionRunState,
   type StandaloneSessionInfo,
   type StandingApprovalCard,
+  type SwarmGroupStatus,
+  type SwarmPlan,
   type UnreadBoardUpdatesResult,
   type UpdateRoleProfileRequest,
   type UpdateRoleProfileResponse,
+  type WorkflowMode,
   type WorkflowPreset,
+  type CreateWorkflowPresetRequest,
+  type UpdateWorkflowPresetRequest,
+  type WorkflowPresetMutationResponse,
+  type DeleteWorkflowPresetResponse,
+  type RetryRunMemberResponse,
+  type UpdateRunRequest,
+  type UpdateRunResponse,
+  type DeleteRunResponse,
+  type CreateWorkspaceRequest,
+  type UpdateWorkspaceRequest,
+  type WorkspaceMutationResponse,
+  type DeleteWorkspaceResponse,
 } from '@whiteboard/protocol';
 import {
   DoorbellManager,
@@ -98,6 +114,7 @@ import {
   findDisabledMentionedRoles,
   findPreviousStatusPostInStage,
   findReentryStage,
+  resolveSwarmCoordinatorRoleId,
 } from './workflow.js';
 import { runDemoDirectorAction, seedDemoData } from './seed.js';
 import { answerDecision } from './decision.js';
@@ -180,6 +197,48 @@ const VALID_AVATAR_DATA_URL_REGEX =
   /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 const VALID_AVATAR_HTTP_URL_REGEX = /^https?:\/\/\S+$/i;
 
+const VALID_SWARM_GROUP_STATUS = new Set<SwarmGroupStatus>([
+  'pending',
+  'in_progress',
+  'done',
+  'blocked',
+]);
+
+function normalizeSwarmPlanInput(
+  raw: BoardPostRequest['swarmPlan'],
+  enrolledRoles: Set<string>,
+  seq: number,
+  nowMs: number,
+): SwarmPlan | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const goal = typeof raw.goal === 'string' ? raw.goal.trim().slice(0, 300) : '';
+  if (!goal || !Array.isArray(raw.groups) || raw.groups.length === 0) return null;
+  const seen = new Set<string>();
+  const groups: SwarmPlan['groups'] = [];
+  for (let i = 0; i < Math.min(raw.groups.length, 16); i++) {
+    const item = raw.groups[i];
+    if (!item || typeof item !== 'object') continue;
+    const title = typeof item.title === 'string' ? item.title.trim().slice(0, 120) : '';
+    if (!title) continue;
+    const baseId = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 48) : `group-${i + 1}`;
+    const id = seen.has(baseId) ? `${baseId}-${i + 1}` : baseId;
+    seen.add(id);
+    const status: SwarmGroupStatus = VALID_SWARM_GROUP_STATUS.has(item.status) ? item.status : 'pending';
+    const ownerRoleIds = Array.isArray(item.ownerRoleIds)
+      ? Array.from(new Set(item.ownerRoleIds
+          .filter((r): r is string => typeof r === 'string')
+          .map(r => r.trim().toLowerCase().replace(/^@/, ''))
+          .filter(r => enrolledRoles.has(r))))
+      : [];
+    const summary = typeof item.summary === 'string' && item.summary.trim()
+      ? item.summary.trim().slice(0, 260)
+      : undefined;
+    groups.push({ id, title, ownerRoleIds, status, ...(summary ? { summary } : {}) });
+  }
+  if (!groups.length) return null;
+  return { goal, groups, updatedAtMs: nowMs, updatedBySeq: seq };
+}
+
 function normalizeAvatarUrl(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'string') {
@@ -210,8 +269,12 @@ export class BoardEngine {
   readonly store: BoardStore;
   readonly doorbell: DoorbellManager;
   private readonly now: () => number;
-  private readonly offeredProjects: OfferedProject[];
-  private readonly providerCapabilities: ProviderCapability[];
+  private get offeredProjects(): OfferedProject[] { return this.store.listWorkspaces(); }
+  private readonly initialProviders: ProviderCapability[];
+  private get providerCapabilities(): ProviderCapability[] {
+    const row = this.store.db.prepare("SELECT value FROM board_meta WHERE key='providers'").get();
+    return row ? JSON.parse(String(row.value)) as ProviderCapability[] : this.initialProviders;
+  }
   private readonly listeners = new Set<BoardDeltaListener>();
   private projectionCache: BoardSnapshotProjection | null = null;
   private projectionRevision = -1;
@@ -219,11 +282,11 @@ export class BoardEngine {
   constructor(options: BoardEngineOptions = {}) {
     this.dbPath = options.dbPath ?? ':memory:';
     this.now = options.now ?? (() => Date.now());
-    this.offeredProjects = options.offeredProjects ?? DEFAULT_OFFERED_PROJECTS;
-    this.providerCapabilities =
+    this.initialProviders =
       options.providerCapabilities ?? DEFAULT_PROVIDER_CAPABILITIES;
 
     this.store = new BoardStore(this.dbPath);
+    this.store.seedWorkspaces(options.offeredProjects ?? DEFAULT_OFFERED_PROJECTS, this.now());
     this.doorbell = new DoorbellManager({
       store: this.store,
       transport: options.transport,
@@ -316,6 +379,142 @@ export class BoardEngine {
     }
   }
 
+  updateRun(runId: string, req: UpdateRunRequest): UpdateRunResponse {
+    if (!req || typeof req !== 'object' || (req.title !== undefined && (typeof req.title !== 'string' || !req.title.trim())) ||
+        (req.status !== undefined && req.status !== 'paused' && req.status !== 'running') ||
+        ['pinned','unread','archived'].some(key => key in req && typeof req[key as 'pinned' | 'unread' | 'archived'] !== 'boolean')) {
+      throw new BoardEngineError('INVALID_ARGUMENT', 'Invalid run update');
+    }
+    const now = this.now();
+    const {run, events, stopped} = this.store.withWriteTransaction(() => {
+      const current = this.requireRun(runId);
+      const stopping = (req.archived === true && current.status !== 'archived') ||
+        (req.status === 'paused' && current.status !== 'paused' && current.status !== 'archived' && current.status !== 'completed');
+      const extraEvents: BoardDeltaEvent[] = [];
+      if (stopping) {
+        this.store.db.prepare("UPDATE board_doorbell_outbox SET status='delivered', lease_until_ms=NULL, lease_token=NULL, delivered_at_ms=? WHERE run_id=? AND status IN ('pending','leased')").run(now, runId);
+      }
+      const restoring = req.archived === false && current.status === 'archived';
+      const resuming = req.status === 'running' && current.status === 'paused';
+      const status = req.archived === true
+        ? 'archived'
+        : restoring
+          ? (current.preArchiveStatus ?? 'paused')
+          : req.status === 'paused' && current.status !== 'archived' && current.status !== 'completed'
+            ? 'paused'
+            : resuming
+              ? 'running'
+              : current.status;
+      const run = this.store.updateRun(runId, {status, updatedAtMs: now,
+        preArchiveStatus: restoring ? null : req.archived && current.status !== 'archived' ? current.status : current.preArchiveStatus,
+        ...(resuming ? { autonomousWakesSinceUser: 0 } : {}),
+        ...(req.title !== undefined ? {title: req.title.trim()} : {}),
+        ...(req.pinned !== undefined ? {pinned: req.pinned} : {}),
+        ...(req.unread !== undefined ? {unread: req.unread} : {})});
+      const globalRevision = this.store.nextGlobalRevision();
+      if (stopping) {
+        for (const member of this.store.listMembers(runId)) {
+          if (member.sessionState === 'working' || member.materialization === 'spawning') {
+            const updatedMember = this.store.updateMember(runId, member.roleId, {
+              sessionState: member.participantKey ? 'idle' : 'offline',
+              materialization: member.participantKey ? 'bound' : 'standby',
+              currentActivity: null,
+              updatedAtMs: now,
+            });
+            extraEvents.push(this.store.appendChange(runId, {
+              type: 'MemberUpdated', runId, member: stripStoredMemberMeta(updatedMember),
+              timestampMs: now, globalRevision,
+            }, now));
+          }
+        }
+      }
+      extraEvents.push(this.store.appendChange(runId, {type:'RunUpdated', runId, run, timestampMs:now, globalRevision}, now));
+      return {run, events: extraEvents, stopped: stopping};
+    });
+    if (stopped) {
+      this.doorbell.clearPendingForRun(runId);
+    }
+    for (const event of events) this.emit(event);
+    return {ok:true,run};
+  }
+
+  deleteRun(runId: string): DeleteRunResponse {
+    const now = this.now();
+    const events = this.store.withWriteTransaction(() => {
+      const run = this.requireRun(runId);
+      const children = this.store.deleteRun(runId);
+      const globalRevision = this.store.nextGlobalRevision();
+      return [...children.map(child => this.store.appendChange(child.runId,{type:'RunUpdated',runId:child.runId,run:child,timestampMs:now,globalRevision},now)),
+        this.store.appendChange(runId, {type:'RunDeleted',runId,workspaceCwd:run.workspaceCwd,timestampMs:now,globalRevision},now)];
+    });
+    this.doorbell.clearPendingForRun(runId);
+    for (const event of events) this.emit(event);
+    return {ok:true,runId};
+  }
+
+  createWorkspace(req: CreateWorkspaceRequest): WorkspaceMutationResponse {
+    if (!req || typeof req !== 'object' || typeof req.workspaceCwd !== 'string' || !req.workspaceCwd.trim() ||
+        (req.name !== undefined && (typeof req.name !== 'string' || !req.name.trim()))) throw new BoardEngineError('INVALID_ARGUMENT','workspaceCwd and name must not be empty');
+    const now = this.now();
+    const result = this.store.withWriteTransaction(() => {
+      const projects = this.offeredProjects;
+      const project = canonicalizeProject(req.workspaceCwd.trim(), projects);
+      if (projects.some(p => p.projectId === project.projectId)) {
+        throw new BoardEngineError('INVALID_ARGUMENT','Workspace already exists');
+      }
+      this.store.db.prepare('INSERT INTO board_workspaces(project_id,name,workspace_cwd,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?)').run(project.projectId,req.name?.trim() ?? project.name,project.workspaceCwd,now,now);
+      const offeredProjects = this.offeredProjects;
+      const workspace = offeredProjects.find(p=>p.projectId===project.projectId)!;
+      const event = this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:offeredProjects,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now);
+      return {workspace,offeredProjects,event};
+    });
+    this.emit(result.event);
+    return {ok:true,workspace:result.workspace,workspaces:result.offeredProjects};
+  }
+
+  updateWorkspace(projectId: string, req: UpdateWorkspaceRequest): WorkspaceMutationResponse {
+    if (!req || typeof req !== 'object' || (req.name !== undefined && (typeof req.name !== 'string' || !req.name.trim())) ||
+        ['pinned','archived'].some(key => key in req && typeof req[key as 'pinned' | 'archived'] !== 'boolean')) {
+      throw new BoardEngineError('INVALID_ARGUMENT','Invalid workspace update');
+    }
+    const now = this.now();
+    const result = this.store.withWriteTransaction(() => {
+      const current = this.offeredProjects.find(p=>p.projectId===projectId);
+      if (!current) throw new BoardEngineError('INVALID_ARGUMENT','Workspace not found');
+      this.store.db.prepare('UPDATE board_workspaces SET name=?, pinned=?, archived=?, updated_at_ms=? WHERE project_id=?')
+        .run(req.name?.trim() ?? current.name,(req.pinned ?? current.pinned) ? 1 : 0,(req.archived ?? current.archived) ? 1 : 0,now,projectId);
+      const offeredProjects = this.offeredProjects;
+      const workspace = offeredProjects.find(p=>p.projectId===projectId)!;
+      const event = this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:offeredProjects,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now);
+      return {workspace,offeredProjects,event};
+    });
+    this.emit(result.event);
+    return {ok:true,workspace:result.workspace,workspaces:result.offeredProjects};
+  }
+
+  deleteWorkspace(projectId: string): DeleteWorkspaceResponse {
+    const now = this.now();
+    const result = this.store.withWriteTransaction(() => {
+      if (!this.offeredProjects.some(p=>p.projectId===projectId)) throw new BoardEngineError('INVALID_ARGUMENT','Workspace not found');
+      const runs = this.store.listRuns({projectId});
+      const deletedIds = new Set(runs.map(run=>run.runId));
+      const events: BoardDeltaEvent[] = [];
+      for (const run of runs) {
+        const children = this.store.deleteRun(run.runId);
+        for (const child of children.filter(child=>!deletedIds.has(child.runId))) {
+          events.push(this.store.appendChange(child.runId,{type:'RunUpdated',runId:child.runId,run:child,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now));
+        }
+        events.push(this.store.appendChange(run.runId,{type:'RunDeleted',runId:run.runId,workspaceCwd:run.workspaceCwd,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now));
+      }
+      this.store.db.prepare('DELETE FROM board_workspaces WHERE project_id=?').run(projectId);
+      const offeredProjects = this.offeredProjects;
+      events.push(this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:offeredProjects,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now));
+      return {runs,events,offeredProjects};
+    });
+    for (const event of result.events) this.emit(event);
+    return {ok:true,projectId,deletedRunIds:result.runs.map(r=>r.runId),workspaces:result.offeredProjects};
+  }
+
   /* ------------------------------------------------------------------------ */
   /* 1. board_list_workflows                                                  */
   /* ------------------------------------------------------------------------ */
@@ -405,7 +604,15 @@ export class BoardEngine {
         );
       }
 
-      const project = canonicalizeProject(req.project, this.offeredProjects);
+      const projects = this.offeredProjects;
+      const project = canonicalizeProject(req.project, projects);
+      const workspace = projects.find(p => p.projectId === project.projectId);
+      if (!workspace || workspace.archived) {
+        this.store.db.prepare(`INSERT INTO board_workspaces(project_id,name,workspace_cwd,created_at_ms,updated_at_ms)
+          VALUES(?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET archived=0,updated_at_ms=excluded.updated_at_ms`)
+          .run(project.projectId,project.name,project.workspaceCwd,nowMs,nowMs);
+        committedEvents.push(this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:this.offeredProjects,timestampMs:nowMs,globalRevision:this.store.nextGlobalRevision()},nowMs));
+      }
       const runId = `run_${crypto.randomBytes(6).toString('hex')}`;
       const firstStage = preset.stages[0] ?? null;
       const globalRevision = this.store.nextGlobalRevision();
@@ -430,9 +637,14 @@ export class BoardEngine {
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       };
-      this.store.insertRun(run);
-
       const candidateRoles = collectPresetRoleIds(preset);
+      if (preset.mode === 'swarm' && preset.includeAllEnabledRoles) {
+        for (const profile of this.store.listRoleProfiles(false)) {
+          if (!candidateRoles.includes(profile.roleId)) {
+            candidateRoles.push(profile.roleId);
+          }
+        }
+      }
       if (req.bindCallerAs && !candidateRoles.includes(req.bindCallerAs)) {
         candidateRoles.unshift(req.bindCallerAs);
       }
@@ -482,8 +694,27 @@ export class BoardEngine {
           contextUsagePct: isBoundCaller ? 12 : 0,
           updatedAtMs: nowMs,
         };
-        this.store.insertMember(member);
         enrolledMembers.push(member);
+      }
+
+      const resolvedPreset: WorkflowPreset =
+        preset.mode === 'swarm' && enrolledMembers.length > 0 && preset.stages.length > 0
+          ? {
+              ...preset,
+              coordinatorRoleId:
+                resolveSwarmCoordinatorRoleId(preset, enrolledMembers) ??
+                preset.coordinatorRoleId,
+              stages: preset.stages.map((stage, idx) =>
+                idx === 0
+                  ? { ...stage, roleIds: enrolledMembers.map((m) => m.roleId) }
+                  : stage,
+              ),
+            }
+          : preset;
+
+      this.store.insertRun(run, resolvedPreset);
+      for (const member of enrolledMembers) {
+        this.store.insertMember(member);
       }
 
       const specAuthorRole =
@@ -519,16 +750,27 @@ export class BoardEngine {
         updatedAtMs: nowMs,
       };
       this.store.insertPost(specStored);
+      run.unread = specAuthorRole !== 'user';
+      run.pinned = false;
 
       const analysis = analyzeSupersedeChains([specStored]);
       const specPost = enrichPostForView(specStored, enrolledMembers, analysis);
 
       if (firstStage) {
         const enrolledSet = new Set(enrolledMembers.map((m) => m.roleId));
-        const targets = firstStage.roleIds.filter(
-          (r) => enrolledSet.has(r) && r !== req.bindCallerAs,
-        );
-        startupRecords = this.queueDoorbells(run, targets, 1, false);
+        if (resolvedPreset.mode === 'swarm') {
+          const coordinator = resolveSwarmCoordinatorRoleId(resolvedPreset, enrolledMembers);
+          const targets =
+            coordinator && enrolledSet.has(coordinator) && coordinator !== req.bindCallerAs
+              ? [coordinator]
+              : [];
+          startupRecords = this.queueDoorbells(run, targets, 1, false);
+        } else {
+          const targets = firstStage.roleIds.filter(
+            (r) => enrolledSet.has(r) && r !== req.bindCallerAs,
+          );
+          startupRecords = this.queueDoorbells(run, targets, 1, false);
+        }
       }
 
       committedEvents.push(
@@ -551,7 +793,7 @@ export class BoardEngine {
         run,
         specPost,
         members: enrolledMembers,
-        preset,
+        preset: resolvedPreset,
       };
 
       if (req.callId) {
@@ -634,7 +876,7 @@ export class BoardEngine {
 
     const response = this.store.withWriteTransaction(() => {
       const run = this.requireRun(runId);
-      const preset = this.requirePreset(run.presetId);
+      const preset = this.requirePreset(run.runId);
       const members = this.store.listMembers(runId);
       const rawPosts = this.store.listPosts(runId);
 
@@ -785,6 +1027,7 @@ export class BoardEngine {
       expireAfterCurrentStage: req.expireAfterCurrentStage ?? false,
       expectedStageEpoch: req.expectedStageEpoch ?? null,
       pullAckToken: req.pullAckToken ?? null,
+      swarmPlan: req.swarmPlan ?? null,
       asRoleId: req.asRoleId ?? null,
     });
 
@@ -827,7 +1070,8 @@ export class BoardEngine {
         }
       }
 
-      const preset = this.requirePreset(run.presetId);
+      if (run.status === 'archived') throw new BoardEngineError('INVALID_ARGUMENT', 'Cannot post to an archived run');
+      const preset = this.requirePreset(run.runId);
       const allRoles = this.store.listRoleProfiles(true);
       const rawPosts = this.store.listPosts(runId);
 
@@ -878,14 +1122,16 @@ export class BoardEngine {
             runId, expectedStageEpoch: req.expectedStageEpoch, currentStageEpoch: run.stageEpoch, currentStageId: run.currentStageId };
         }
         const stage = preset.stages.find(s => s.id === run.currentStageId);
-        if (run.status !== 'running' || !member || !stage?.roleIds.includes(authorRole)) {
+        const allowedInStage = preset.mode === 'swarm' ? Boolean(member) : Boolean(stage?.roleIds.includes(authorRole));
+        if (run.status !== 'running' || !member || !allowedInStage) {
           throw new BoardEngineError('INVALID_ARGUMENT', 'Status change requires an active role in the running stage');
         }
       }
       if ((req.statusTag === 'done' || req.statusTag === 'approved') && member) {
         const pending = this.pendingBatch(member, posts, analysis);
         const unconfirmed = req.pullAckToken !== member.pendingPullAckToken ? pending : [];
-        const unread = collectUnreadRelevantPosts(posts, members, member, analysis);
+        const swarmCoordinatorId = resolveSwarmCoordinatorRoleId(preset, members);
+        const unread = collectUnreadRelevantPosts(posts, members, member, analysis, swarmCoordinatorId);
         if (unconfirmed.length || unread.length) {
           const batch = [...new Set([...unconfirmed, ...unread.map(p => p.seq)])].sort((a,b) => a-b);
           const token = unread.length || !member.pendingPullAckToken ? mintPullAckToken() : member.pendingPullAckToken;
@@ -984,9 +1230,23 @@ export class BoardEngine {
         }
       }
 
+      const previouslyUnread = run.unread;
+      const swarmCoordinator = resolveSwarmCoordinatorRoleId(preset, members);
+      const nextSwarmPlan =
+        preset.mode === 'swarm' &&
+        req.swarmPlan &&
+        (authorRole === swarmCoordinator || authorRole === 'user' || authorRole === 'system')
+          ? normalizeSwarmPlanInput(
+              req.swarmPlan,
+              new Set(members.map((m) => m.roleId)),
+              seq,
+              nowMs,
+            )
+          : null;
       run = this.store.updateRun(runId, {
-        nextSeq: seq + 1,
+        nextSeq: seq + 1, unread: authorRole !== 'user',
         ...(authorRole === 'user' ? { autonomousWakesSinceUser: 0 } : {}),
+        ...(nextSwarmPlan ? { swarmPlan: nextSwarmPlan } : {}),
         updatedAtMs: nowMs,
       });
 
@@ -1249,9 +1509,11 @@ export class BoardEngine {
             const isFinalStage = joinBarrierState.nextStageId === null;
             const gateSpec: BoardDecisionSpec = {
               decisionId: gateDecisionId,
-              question: isFinalStage
-                ? `阶段「${joinBarrierState.stageTitle}」已全部完成，是否批准交付并关闭本需求？`
-                : `阶段「${joinBarrierState.stageTitle}」已全部完成，是否放行进入下一阶段？`,
+              question: preset.mode === 'swarm'
+                ? `主导人 @${swarmCoordinator ?? authorRole} 已完成本轮智能编排与汇总，是否批准交付并关闭本需求？`
+                : isFinalStage
+                  ? `阶段「${joinBarrierState.stageTitle}」已全部完成，是否批准交付并关闭本需求？`
+                  : `阶段「${joinBarrierState.stageTitle}」已全部完成，是否放行进入下一阶段？`,
               whyAsking: `该阶段配置为人工门禁（user_gate），需由你在 HUD 或白板确认放行。`,
               options: isFinalStage
                 ? [
@@ -1286,6 +1548,7 @@ export class BoardEngine {
 
             run = this.store.updateRun(runId, {
               nextSeq: gateSeq + 1,
+              unread: true,
               status: 'waiting_decision',
               updatedAtMs: nowMs,
             });
@@ -1368,6 +1631,10 @@ export class BoardEngine {
         }
       }
 
+      if (previouslyUnread !== run.unread || nextSwarmPlan !== null) {
+        committedEvents.push(this.store.appendChange(runId, { type: 'RunUpdated', runId, run,
+          globalRevision: this.store.getGlobalRevision(), timestampMs: nowMs }, nowMs));
+      }
       const doorbellTargets = this.computeDoorbellTargetsAfterPost({
         run,
         preset,
@@ -1535,9 +1802,10 @@ export class BoardEngine {
 
       const nextStatus = 'waiting_decision' as const;
 
-      this.store.updateRun(runId, {
+      const updatedRun = this.store.updateRun(runId, {
         nextSeq: seq + 1,
         status: nextStatus,
+        unread: authorRole !== 'user',
         updatedAtMs: nowMs,
       });
 
@@ -1569,6 +1837,7 @@ export class BoardEngine {
         updatedAtMs: nowMs,
       };
       this.store.insertPost(stored);
+      committedEvents.push(this.store.appendChange(runId,{type:'RunUpdated',runId,run:updatedRun,globalRevision,timestampMs:nowMs},nowMs));
 
       const allPosts = this.store.listPosts(runId);
       const analysis = analyzeSupersedeChains(allPosts);
@@ -2052,7 +2321,7 @@ export class BoardEngine {
   getRunDetail(runId: string): RunDetail | null {
     const run = this.store.getRun(runId);
     if (!run) return null;
-    const preset = this.requirePreset(run.presetId);
+    const preset = this.requirePreset(run.runId);
     const members = this.store.listMembers(runId);
     const rawPosts = this.store.listPosts(runId);
 
@@ -2222,6 +2491,190 @@ export class BoardEngine {
     };
   }
 
+  updateProviderCapabilities(providers: ProviderCapability[]): void {
+    const encoded = JSON.stringify(providers);
+    const change = this.store.withWriteTransaction(() => {
+      const prior = this.store.db.prepare("SELECT value FROM board_meta WHERE key='providers'").get();
+      if (encoded === (prior?.value ?? JSON.stringify(this.initialProviders))) return;
+      this.store.db.prepare("INSERT OR REPLACE INTO board_meta(key,value) VALUES('providers',?)").run(encoded);
+      const timestampMs = this.now();
+      return this.store.appendChange(null, { type: 'ProvidersUpdated', providers,
+        timestampMs, globalRevision: this.store.nextGlobalRevision() }, timestampMs);
+    });
+    this.doorbell.setProviders(providers);
+    if (change) this.emit(change);
+  }
+
+  retryRunMember(runId: string, roleId: string): RetryRunMemberResponse {
+    const now = this.now();
+    const change = this.store.withWriteTransaction(() => {
+      const run = this.requireRun(runId);
+      const member = this.store.getMember(runId, roleId);
+      if (!member || run.status !== 'running') throw new BoardEngineError('INVALID_ARGUMENT', 'Retry requires a member of a running board');
+      const runPreset = this.requirePreset(runId);
+      const currentStage = runPreset.stages.find(stage => stage.id === run.currentStageId);
+      if (runPreset.mode !== 'swarm' && !member.participantKey && !currentStage?.roleIds.includes(roleId)) {
+        throw new BoardEngineError('INVALID_ARGUMENT', 'This role has not reached its workflow stage');
+      }
+      const targetSeq = run.nextSeq - 1;
+      this.store.supersedePendingOutbox(runId, roleId, targetSeq, now);
+      const pending = this.store.db.prepare(`SELECT event_id FROM board_doorbell_outbox
+        WHERE run_id=? AND role_id=? AND target_seq=? AND status IN ('pending','leased')
+        ORDER BY status LIMIT 1`).get(runId, roleId, targetSeq);
+      if (pending) {
+        this.store.db.prepare(`UPDATE board_doorbell_outbox SET kind='manual_retry',count_toward_autonomous_budget=0
+          WHERE event_id=? AND status='pending'`).run(pending.event_id);
+      } else {
+        this.store.enqueueOutbox({ runId, roleId, targetSeq, kind: 'manual_retry', nowMs: now,
+          countTowardAutonomousBudget: false, payloadText: formatDoorbellText({
+            runId, roleId, runTitle: run.title, throughSeq: targetSeq, lastPulledSeq: member.lastPulledSeq,
+          }) });
+      }
+      // Older hosts persisted this terminal error as unverified. Retry starts a new
+      // host session from the board mirror, without treating the old session as idle.
+      const legacySpawn = member.sessionState === 'unverified' &&
+        member.currentActivity === 'Error: Agent returned an empty board post' && member.spawnRequestId
+        ? this.store.getOutboxRecord(member.spawnRequestId) : null;
+      const replaceEndedHost = legacySpawn?.status === 'delivered' && legacySpawn.kind === 'spawn'
+        && legacySpawn.runId === runId && legacySpawn.roleId === roleId;
+      const updated = this.store.updateMember(runId, roleId, { statusReason: null, updatedAtMs: now,
+        ...(replaceEndedHost ? { materialization: 'standby' as const, participantKey: null, spawnRequestId: null,
+          currentActivity: null, pendingPullAckToken: null, pendingPullAckSeqs: [] } : {}),
+      });
+      return this.store.appendChange(runId, { type: 'MemberUpdated', runId, member: stripStoredMemberMeta(updated),
+        timestampMs: now, globalRevision: this.store.nextGlobalRevision() }, now);
+    });
+    this.emit(change);
+    this.doorbell.recover(runId, roleId);
+    return { ok: true, member: stripStoredMemberMeta(this.store.getMember(runId, roleId)!) };
+  }
+
+  recordHostedTurnFailure(runId: string, roleId: string, participantKey: string, message: string): void {
+    const now = this.now();
+    const events = this.store.withWriteTransaction((): BoardDeltaEvent[] => {
+      const member = this.store.getMember(runId, roleId);
+      if (!member || member.participantKey !== participantKey) return [];
+      const run = this.requireRun(runId);
+      const globalRevision = this.store.nextGlobalRevision();
+      const base = { runId, globalRevision, timestampMs: now };
+      const updated = this.store.updateMember(runId, roleId, {
+        statusReason: message, sessionState: 'idle', currentActivity: null, updatedAtMs: now,
+      });
+      const changes = [this.store.appendChange(runId, { ...base, type: 'MemberUpdated', member: stripStoredMemberMeta(updated) }, now)];
+      if (run.status === 'archived') return changes;
+      const seq = run.nextSeq;
+      const post: StoredBoardPost = {
+        runId, seq, rootSeq: seq, globalRevision, stageEpoch: run.stageEpoch, authorKey: 'system', authorRole: 'system',
+        kind: 'status', body: `岗位 ${roleId} 的回合失败：${message}`, mentions: ['@user'],
+        replyToSeq: null, supersedesSeq: null, supersededBySeq: null, statusTag: null, decision: null,
+        attachments: [], status: 'active', priorStatus: null, retractedAtMs: null, expiresAtMs: null,
+        expireAfterStageId: null, expireAfterStageEpoch: null, callId: null, createdAtMs: now, updatedAtMs: now,
+      };
+      this.store.insertPost(post);
+      const changedRun = this.store.updateRun(runId, { nextSeq: seq + 1, updatedAtMs: now, unread: true });
+      changes.push(this.store.appendChange(runId, { ...base, type: 'PostCreated', post }, now));
+      changes.push(this.store.appendChange(runId, { ...base, type: 'RunUpdated', run: changedRun }, now));
+      return changes;
+    });
+    for (const event of events) this.emit(event);
+  }
+
+  createWorkflowPreset(req: CreateWorkflowPresetRequest): WorkflowPresetMutationResponse {
+    return this.saveWorkflow('create', req);
+  }
+
+  updateWorkflowPreset(req: UpdateWorkflowPresetRequest): WorkflowPresetMutationResponse {
+    return this.saveWorkflow('update', req);
+  }
+
+  resetWorkflowPreset(presetId: string): WorkflowPresetMutationResponse {
+    const builtin = DEFAULT_WORKFLOW_PRESETS.find(preset => preset.presetId === presetId);
+    if (!builtin) throw new BoardEngineError('INVALID_ARGUMENT', 'Only built-in workflow presets can be reset');
+    return this.saveWorkflow('reset', builtin);
+  }
+
+  private saveWorkflow(action: 'create' | 'update' | 'reset', req: CreateWorkflowPresetRequest | UpdateWorkflowPresetRequest): WorkflowPresetMutationResponse {
+    let change: BoardDeltaEvent | undefined;
+    const result = this.store.withWriteTransaction((): WorkflowPresetMutationResponse => {
+      const toolName = action + '_workflow_preset';
+      const paramsHash = hashCallParams(req);
+      if (req.callId) {
+        const replay = this.store.lookupIdempotentResponse<WorkflowPresetMutationResponse>(req.callId, 'user', toolName, paramsHash);
+        if (replay.status === 'conflict') throw new BoardEngineError('IDEMPOTENCY_CONFLICT', replay.message);
+        if (replay.status === 'hit') return replay.response;
+      }
+      const presetId = req.presetId === undefined && action === 'create' ? 'workflow_' + crypto.randomUUID() : req.presetId;
+      if (typeof presetId !== 'string' || !presetId.trim() || presetId.includes('/')) {
+        throw new BoardEngineError('INVALID_ARGUMENT', 'A nonempty presetId without slashes is required');
+      }
+      const existing = this.store.getWorkflowPreset(presetId);
+      if (action === 'create' && existing) throw new BoardEngineError('INVALID_ARGUMENT', 'Workflow preset already exists');
+      if (action !== 'create' && !existing) throw new BoardEngineError('INVALID_ARGUMENT', 'Unknown workflow preset');
+      const name = req.name === undefined ? existing?.name : req.name;
+      const description = req.description === undefined ? existing?.description : req.description;
+      const mode: WorkflowMode = req.mode === undefined ? (existing?.mode ?? 'pipeline') : req.mode;
+      const coordinatorRoleId = req.coordinatorRoleId === undefined ? existing?.coordinatorRoleId : req.coordinatorRoleId;
+      const includeAllEnabledRoles = req.includeAllEnabledRoles === undefined ? existing?.includeAllEnabledRoles : req.includeAllEnabledRoles;
+      const stages = req.stages === undefined ? existing?.stages : req.stages;
+      const budget = req.maxAutonomousTurns === undefined ? existing?.maxAutonomousTurns ?? 20 : req.maxAutonomousTurns;
+      if (mode !== 'pipeline' && mode !== 'swarm') {
+        throw new BoardEngineError('INVALID_ARGUMENT', 'Workflow mode must be pipeline or swarm');
+      }
+      if (typeof name !== 'string' || !name.trim() || (description !== undefined && typeof description !== 'string')) {
+        throw new BoardEngineError('INVALID_ARGUMENT', 'Workflow name is required and description must be text');
+      }
+      if (!Number.isInteger(budget) || budget < 1 || budget > 100) throw new BoardEngineError('INVALID_ARGUMENT', 'maxAutonomousTurns must be an integer from 1 to 100');
+      if (!Array.isArray(stages) || !stages.length) throw new BoardEngineError('INVALID_ARGUMENT', 'Workflow must contain at least one stage');
+      const roles = new Set(this.store.listRoleProfiles().map(role => role.roleId));
+      const ids = new Set<string>();
+      for (const stage of stages) {
+        if (!stage || typeof stage.id !== 'string' || !stage.id.trim() || ids.has(stage.id) ||
+            typeof stage.title !== 'string' || !stage.title.trim() ||
+            (stage.description !== undefined && typeof stage.description !== 'string') ||
+            !['auto_on_done', 'user_gate'].includes(stage.handoff) || !Array.isArray(stage.roleIds) ||
+            !stage.roleIds.length || new Set(stage.roleIds).size !== stage.roleIds.length || !stage.roleIds.every(id => roles.has(id))) {
+          throw new BoardEngineError('INVALID_ARGUMENT', 'Each stage needs a unique id, a title, known roles and a valid handoff');
+        }
+        ids.add(stage.id);
+      }
+      const effectiveCoordinator = mode === 'swarm'
+        ? (coordinatorRoleId?.trim() || stages[0].roleIds[0])
+        : undefined;
+      if (mode === 'swarm' && (!effectiveCoordinator || !roles.has(effectiveCoordinator))) {
+        throw new BoardEngineError('INVALID_ARGUMENT', 'Swarm workflow requires a valid coordinatorRoleId');
+      }
+      const workflow: WorkflowPreset = { presetId, name: name.trim(), description, builtin: existing?.builtin ?? false,
+        mode, ...(effectiveCoordinator ? { coordinatorRoleId: effectiveCoordinator } : {}),
+        ...(mode === 'swarm' && includeAllEnabledRoles ? { includeAllEnabledRoles: true } : {}),
+        stages, maxAutonomousTurns: budget };
+      this.store.saveWorkflowPreset(workflow);
+      const workflows = this.store.listWorkflowPresets();
+      const nowMs = this.now();
+      const response = { ok: true as const, workflow, workflows };
+      change = this.store.appendChange(null, { type: 'WorkflowsUpdated', workflows,
+        timestampMs: nowMs, globalRevision: this.store.nextGlobalRevision() }, nowMs);
+      if (req.callId) this.store.saveIdempotentResponse({ callId: req.callId, principal: 'user', toolName, paramsHash, runId: null, nowMs, response });
+      return response;
+    });
+    if (change) this.emit(change);
+    return result;
+  }
+
+  deleteWorkflowPreset(presetId: string): DeleteWorkflowPresetResponse {
+    const { workflows, change } = this.store.withWriteTransaction(() => {
+      const preset = this.store.getWorkflowPreset(presetId);
+      if (!preset || preset.builtin) throw new BoardEngineError('INVALID_ARGUMENT', 'Only custom workflow presets can be deleted');
+      this.store.db.prepare('DELETE FROM board_workflow_presets WHERE preset_id=?').run(presetId);
+      const workflows = this.store.listWorkflowPresets();
+      const now = this.now();
+      const change = this.store.appendChange(null, { type: 'WorkflowsUpdated', workflows,
+        timestampMs: now, globalRevision: this.store.nextGlobalRevision() }, now);
+      return { workflows, change };
+    });
+    this.emit(change);
+    return { ok: true, presetId, workflows };
+  }
+
   createRoleProfile(
     req: CreateRoleProfileRequest,
   ): CreateRoleProfileResponse {
@@ -2263,6 +2716,8 @@ export class BoardEngine {
         model: req.model ?? null,
         codexLaunchMode: req.codexLaunchMode ?? 'auto',
         workspaceMode: req.workspaceMode ?? 'shared',
+        sandboxMode:
+          req.sandboxMode ?? (roleId === 'reviewer' ? 'read-only' : 'workspace-write'),
         enabled: req.enabled ?? true,
         sortOrder,
         accentColor: req.accentColor,
@@ -2326,6 +2781,9 @@ export class BoardEngine {
           : {}),
         ...(req.workspaceMode !== undefined
           ? { workspaceMode: req.workspaceMode }
+          : {}),
+        ...(req.sandboxMode !== undefined
+          ? { sandboxMode: req.sandboxMode }
           : {}),
         ...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
         ...(req.accentColor !== undefined ? { accentColor: req.accentColor } : {}),
@@ -2484,12 +2942,12 @@ export class BoardEngine {
     return run;
   }
 
-  private requirePreset(presetId: string): WorkflowPreset {
-    const preset = this.store.getWorkflowPreset(presetId);
+  private requirePreset(runId: string): WorkflowPreset {
+    const preset = this.store.getRunPreset(runId);
     if (!preset) {
       throw new BoardEngineError(
         'INVALID_ARGUMENT',
-        `Workflow preset not found: ${presetId}`,
+        `Workflow snapshot not found for run: ${runId}`,
       );
     }
     return preset;
@@ -2509,6 +2967,36 @@ export class BoardEngine {
     }
 
     const enrolledSet = new Set(members.map((m) => m.roleId));
+    const hasBroadcast = mentions.some((m) => m === 'at-all' || m === '@all');
+
+    // Swarm mode: all enrolled pool members are unlocked from turn 1; coordinator dynamically dispatches via @mentions
+    // and workers auto-return to coordinator when posting without explicit peer mentions.
+    if (preset.mode === 'swarm') {
+      const coordinator = resolveSwarmCoordinatorRoleId(preset, members);
+      if (hasBroadcast) {
+        return members
+          .filter((m) => m.roleId !== authorRole)
+          .map((m) => m.roleId);
+      }
+      const mentionedRoles = Array.from(
+        new Set(
+          mentions
+            .filter((m) => m.startsWith('@'))
+            .map((m) => m.slice(1).toLowerCase())
+            .filter((r) => r !== authorRole && enrolledSet.has(r)),
+        ),
+      );
+      if (mentionedRoles.length > 0) {
+        return mentionedRoles;
+      }
+      if (authorRole === 'user') {
+        return coordinator && enrolledSet.has(coordinator) ? [coordinator] : [];
+      }
+      if (coordinator && authorRole !== coordinator && enrolledSet.has(coordinator)) {
+        return [coordinator];
+      }
+      return [];
+    }
 
     if (stageAdvanced && stageAdvanced.toStageId) {
       const targetStage = preset.stages.find(
@@ -2540,7 +3028,6 @@ export class BoardEngine {
       }
     }
 
-    const hasBroadcast = mentions.some((m) => m === 'at-all' || m === '@all');
     if (hasBroadcast) {
       return members
         .filter((m) => m.roleId !== authorRole && unlockedRoleSet.has(m.roleId))
@@ -2642,19 +3129,24 @@ export class BoardEngine {
   private createDoorbellDecision(record: OutboxRecord, outcome: DoorbellNotifyOutcome): void {
     const {runId,roleId} = record;
       if (outcome.status === 'hold_confirm') {
+        const member = this.store.getMember(runId, roleId);
+        const provider = member
+          ? this.providerCapabilities.find((p) => p.client === member.effectiveClient)
+          : undefined;
+        const providerLabel = provider?.displayName ?? member?.effectiveClient ?? '当前客户端';
         this.askUser({
           runId,
           asRoleId: 'system',
           category: 'hold_confirm',
           targetRoleIds: [roleId],
           callId: `hold:${record.eventId}`,
-          question: `Windows Codex 无法在启动时强锁模型「${outcome.requestedModel}」，是否改用客户端默认模型「${outcome.defaultModel}」继续执行 @${roleId}？`,
-          whyAsking: `Windows 端 Codex 遵循客户端默认模型（${outcome.defaultModel}），白板坚持如实呈现模型能力而不静默降级。`,
+          question: `${providerLabel} 当前驱动无法在启动时强锁模型「${outcome.requestedModel}」，是否改用客户端默认模型「${outcome.defaultModel}」继续执行 @${roleId}？`,
+          whyAsking: `${providerLabel} 当前遵循默认模型（${outcome.defaultModel}），白板坚持如实呈现模型能力而不静默降级。`,
           options: [
             {
               id: 'use-client-default',
               label: `使用客户端默认 (${outcome.defaultModel})`,
-              description: '继续由 Codex 客户端默认模型承接该岗位',
+              description: `继续由 ${providerLabel} 默认模型承接该岗位`,
               recommended: true,
             },
             {
@@ -2741,7 +3233,7 @@ export class BoardEngine {
     run: BoardRun,
     nowMs: number,
   ): { card: RunSummaryCard; activeDecisions: ActiveDecision[] } {
-    const preset = this.store.getWorkflowPreset(run.presetId);
+    const preset = this.store.getRunPreset(run.runId);
     const members = this.store.listMembers(run.runId);
     const rawPosts = this.store.listPosts(run.runId);
     const { posts } = evaluateLazyExpiry(this.store, run, rawPosts, nowMs, false);
@@ -2792,8 +3284,13 @@ export class BoardEngine {
         projectId: run.projectId,
         workspaceCwd: run.workspaceCwd,
         title: run.title,
+        pinned: run.pinned,
+        unread: run.unread,
+        preArchiveStatus: run.preArchiveStatus,
         presetId: run.presetId,
         presetName: preset?.name ?? run.presetId,
+        workflowMode: preset?.mode ?? 'pipeline',
+        coordinatorRoleId: preset ? resolveSwarmCoordinatorRoleId(preset, members) : null,
         status: run.status,
         currentStageId: run.currentStageId,
         currentStageTitle:

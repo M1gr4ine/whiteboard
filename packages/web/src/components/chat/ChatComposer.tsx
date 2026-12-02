@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowUp, AtSign, Loader2, Users, X } from 'lucide-react';
+import { ArrowUp, AtSign, Loader2, Square, Users, X } from 'lucide-react';
 import type {
   BoardPost,
   BoardPostRequest,
@@ -19,6 +19,9 @@ export interface ChatComposerProps {
   roles: RoleProfile[];
   supersedeTarget: BoardPost | null;
   onClearSupersede: () => void;
+  pendingMention?: { token: string; nonce: number } | null;
+  isWorking?: boolean;
+  onStopRun?: () => Promise<unknown> | void;
   isLight: boolean;
   reducedMotion: boolean;
   onSubmitPost: (input: Omit<BoardPostRequest, 'runId'>) => Promise<unknown>;
@@ -29,16 +32,36 @@ export function ChatComposer({
   roles,
   supersedeTarget,
   onClearSupersede,
+  pendingMention,
+  isWorking = false,
+  onStopRun,
   isLight,
   reducedMotion,
   onSubmitPost,
 }: ChatComposerProps) {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const lastMentionNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!pendingMention || pendingMention.nonce === lastMentionNonceRef.current) {
+      return;
+    }
+    lastMentionNonceRef.current = pendingMention.nonce;
+    const token = pendingMention.token;
+    setText((prev) => {
+      const trimmedEnd = prev.trimEnd();
+      if (!trimmedEnd) return `${token} `;
+      if (trimmedEnd.includes(token)) return prev;
+      return `${trimmedEnd} ${token} `;
+    });
+    textareaRef.current?.focus();
+  }, [pendingMention]);
 
   // Close mention chip picker on outside click
   useEffect(() => {
@@ -104,6 +127,21 @@ export function ChatComposer({
       setSending(false);
     }
   };
+
+  const handleStop = async () => {
+    if (!onStopRun || stopping) return;
+    setStopping(true);
+    try {
+      await onStopRun();
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const hasInput = text.trim().length > 0;
+  const showStopButton = Boolean(
+    isWorking && onStopRun && !hasInput && !sending,
+  );
 
   return (
     <div
@@ -268,23 +306,46 @@ export function ChatComposer({
             }}
           />
 
-          <button
-            type="button"
-            disabled={sending || !text.trim()}
-            onClick={() => void handleSubmit()}
-            className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-40"
-            style={{
-              backgroundColor: 'var(--md-sys-color-primary)',
-              color: 'var(--md-sys-color-on-primary)',
-            }}
-          >
-            {sending ? (
-              <Loader2 size={14} className="wb-animate-spin" />
-            ) : (
-              <ArrowUp size={15} strokeWidth={2.3} />
-            )}
-            <span>发送</span>
-          </button>
+          {showStopButton ? (
+            <button
+              type="button"
+              data-testid="chat-stop-run"
+              disabled={stopping}
+              onClick={() => void handleStop()}
+              className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-60"
+              style={{
+                backgroundColor: 'var(--md-sys-color-error-container)',
+                color: 'var(--md-sys-color-on-error-container)',
+              }}
+              title="立即停止本会话的后台派发与当前执行回合"
+            >
+              {stopping ? (
+                <Loader2 size={14} className="wb-animate-spin" />
+              ) : (
+                <Square size={12} fill="currentColor" />
+              )}
+              <span>停止</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="chat-send-message"
+              disabled={sending || !hasInput}
+              onClick={() => void handleSubmit()}
+              className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-40"
+              style={{
+                backgroundColor: 'var(--md-sys-color-primary)',
+                color: 'var(--md-sys-color-on-primary)',
+              }}
+            >
+              {sending ? (
+                <Loader2 size={14} className="wb-animate-spin" />
+              ) : (
+                <ArrowUp size={15} strokeWidth={2.3} />
+              )}
+              <span>发送</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -1,0 +1,182 @@
+import { randomUUID } from 'node:crypto';
+import { appendFile, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { BoardEngine } from '@whiteboard/engine';
+import type { BoardPost, RunDetail } from '@whiteboard/protocol';
+
+export function renderBoardPost(post: BoardPost): string {
+  return [
+    `## #${post.seq} · @${post.authorRole} · ${post.kind}${post.statusTag ? ' [' + post.statusTag + ']' : ''}`,
+    post.mentions.join(' '),
+    post.body,
+    ...post.attachments.map(item => JSON.stringify(item)),
+  ].filter(Boolean).join('\n');
+}
+
+export interface MirrorSnapshot {
+  file: string;
+  content: string;
+  detail: RunDetail;
+}
+
+async function statIfPresent(file: string) {
+  try { return await lstat(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+export async function removeBoardMirror(runId: string, workspaceCwd: string): Promise<void> {
+  const directory = path.join(workspaceCwd, '.whiteboard');
+  const stat = await statIfPresent(directory);
+  if (!stat) return;
+  if (!stat.isDirectory() || path.basename(runId) !== runId) {
+    throw new Error('Invalid board mirror path');
+  }
+  await rm(path.join(directory, 'run-' + runId + '.md'), { force: true });
+}
+
+async function excludeMirror(cwd: string) {
+  const git = path.join(cwd, '.git');
+  if (!(await statIfPresent(git))?.isDirectory()) return;
+  const info = path.join(git, 'info');
+  if (!(await statIfPresent(info))?.isDirectory()) return;
+  const file = path.join(info, 'exclude');
+  const stat = await statIfPresent(file);
+  if (stat && !stat.isFile()) throw new Error(`Expected a regular file: ${file}`);
+  const prior = stat ? await readFile(file, 'utf8') : '';
+  if (!prior.split(/\r?\n/).includes('.whiteboard/')) {
+    await appendFile(file, (prior && !prior.endsWith('\n') ? '\n' : '') + '.whiteboard/\n');
+  }
+}
+
+export class WorkspaceBoardMirror {
+  private readonly unsubscribe: () => void;
+  private readonly queues = new Map<string, Promise<MirrorSnapshot>>();
+  private readonly scheduled = new Map<string, NodeJS.Immediate>();
+  private readonly expirations = new Map<string, NodeJS.Timeout>();
+  private closed = false;
+
+  constructor(private readonly engine: BoardEngine, private readonly onError = (err: Error) => process.emitWarning(err)) {
+    this.unsubscribe = engine.subscribe(event => {
+      switch (event.type) {
+        case 'RunCreated': this.schedule(event.run.runId); break;
+        case 'RunUpdated': case 'PostCreated': case 'PostEdited': case 'PostRetracted': case 'PostSuperseded':
+        case 'DecisionRequested': case 'DecisionResolved': case 'StageAdvanced':
+          this.schedule(event.runId);
+      }
+    });
+  }
+
+  private schedule(runId: string) {
+    if (this.scheduled.has(runId) || this.engine.store.isDemoRun(runId)) return;
+    this.scheduled.set(runId, setImmediate(() => {
+      this.scheduled.delete(runId);
+      void this.syncRun(runId).catch(this.onError);
+    }));
+  }
+
+  async syncRun(runId: string): Promise<MirrorSnapshot> {
+    if (this.closed) throw new Error('Board mirror is closed');
+    const scheduled = this.scheduled.get(runId);
+    if (scheduled) {
+      clearImmediate(scheduled);
+      this.scheduled.delete(runId);
+    }
+    const run = this.engine.store.getRun(runId);
+    if (!run) throw new Error(`Unknown run ${runId}`);
+    const cwd = path.resolve(run.workspaceCwd);
+    const write = () => this.writeSnapshot(runId, cwd);
+    const prior = this.queues.get(cwd);
+    const task = prior ? prior.then(write, write) : write();
+    this.queues.set(cwd, task);
+    try { return await task; }
+    finally { if (this.queues.get(cwd) === task) this.queues.delete(cwd); }
+  }
+
+  private async writeSnapshot(runId: string, cwd: string): Promise<MirrorSnapshot> {
+    const dir = path.join(cwd, '.whiteboard');
+    try { await mkdir(dir); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    if (!(await lstat(dir)).isDirectory()) throw new Error(`Expected a workspace directory: ${dir}`);
+    await excludeMirror(cwd);
+    const detail = this.engine.store.withReadTransaction(() => this.engine.getRunDetail(runId)!);
+    const live = detail.posts.filter(p => !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited'));
+    const { run, preset, members } = detail;
+    const isSwarm = preset.mode === 'swarm';
+    const teamLine = members
+      .map(m => {
+        const st = m.sessionState === 'working' ? 'working' : m.materialization === 'standby' ? 'standby' : m.sessionState ?? 'idle';
+        return `@${m.roleId}(${st}${m.currentActivity ? `: ${m.currentActivity}` : ''})`;
+      })
+      .join(' · ');
+    const swarmLines = isSwarm && run.swarmPlan
+      ? [
+          `## Swarm 当前任务组 · ${run.swarmPlan.goal}`,
+          ...run.swarmPlan.groups.map(g => `- [${g.status}] ${g.title} (${g.ownerRoleIds.map(r => '@' + r).join(', ') || '待指派'})${g.summary ? ` — ${g.summary}` : ''}`),
+        ].join('\n')
+      : null;
+    const content = [
+      `# ${run.title} (${runId})`,
+      isSwarm
+        ? `Mode: swarm · Coordinator: @${preset.coordinatorRoleId ?? members[0]?.roleId ?? 'tech-lead'} · epoch ${run.stageEpoch} · ${run.status}`
+        : `Stage: ${run.currentStageId ?? '—'} · epoch ${run.stageEpoch} · ${run.status}`,
+      teamLine ? `Team: ${teamLine}` : null,
+      swarmLines,
+      ...live.map(renderBoardPost),
+      ...detail.activeDecisions.map(d => `## 活跃拍板卡 #${d.seq}\n${d.spec.question}\n${d.spec.whyAsking}\n${d.spec.options.map(o => '- ' + o.label + (o.description ? ' — ' + o.description : '')).join('\n')}`),
+    ].filter(Boolean).join('\n\n') + '\n';
+    const file = path.join(dir, 'run-' + runId + '.md');
+    const tmp = path.join(dir, randomUUID() + '.tmp');
+    try {
+      await writeFile(tmp, content, { flag: 'wx' });
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(tmp, file);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if ((code === 'EPERM' || code === 'EACCES') && attempt < 3) {
+            await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+            continue;
+          }
+          if (code === 'EPERM' || code === 'EACCES') {
+            await writeFile(file, content, 'utf8');
+            break;
+          }
+          throw err;
+        }
+      }
+    } finally { await rm(tmp, { force: true }); }
+    clearTimeout(this.expirations.get(runId));
+    this.expirations.delete(runId);
+    let expires = Infinity;
+    for (const post of live) if (post.expiresAtMs !== null) expires = Math.min(expires, post.expiresAtMs);
+    if (!this.closed && Number.isFinite(expires)) {
+      const delay = Math.min(2_147_483_647, Math.max(1, expires - this.engine.getNowMs()));
+      this.expirations.set(runId, setTimeout(() => this.schedule(runId), delay).unref());
+    }
+    return { file, content, detail };
+  }
+
+  async removeRun(runId: string, workspaceCwd: string): Promise<void> {
+    clearImmediate(this.scheduled.get(runId));
+    this.scheduled.delete(runId);
+    const pending = this.queues.get(path.resolve(workspaceCwd));
+    if (pending) await Promise.allSettled([pending]);
+    clearTimeout(this.expirations.get(runId));
+    this.expirations.delete(runId);
+    await removeBoardMirror(runId, workspaceCwd);
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.unsubscribe();
+    for (const timer of this.scheduled.values()) clearImmediate(timer);
+    for (const timer of this.expirations.values()) clearTimeout(timer);
+    this.scheduled.clear();
+    this.expirations.clear();
+    await Promise.allSettled(this.queues.values());
+  }
+}

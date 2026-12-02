@@ -1,0 +1,464 @@
+import { useMemo, useState } from 'react';
+import {
+  AtSign,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  MessageSquare,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
+import {
+  formatTokensShort,
+  type BoardPost,
+  type BoardRunMember,
+  type ProviderCapability,
+  type RoleProfile,
+  type RunDetail,
+} from '@whiteboard/protocol';
+import {
+  getEffectiveModelLabel,
+  getRoleDisplayName,
+} from '../../api/format';
+import {
+  getMemberBotActivity,
+  getRoleAvatarUrl,
+} from '../chat/chatUtils';
+import {
+  getMemberDotStatus,
+  SquareBotAvatar,
+  summarizePostBody,
+} from './swarmTypes';
+
+export interface SwarmMembersTabProps {
+  runDetail: RunDetail;
+  roles: RoleProfile[];
+  providers: ProviderCapability[];
+  theme: 'dark' | 'light';
+  reducedMotion: boolean;
+  onFilterBoardByRole: (roleId: string, label: string) => void;
+  onSelectSeq?: (seq: number) => void;
+  onMentionRole?: (roleId: string) => void;
+  onRetryMember?: (roleId: string) => void;
+}
+
+export function SwarmMembersTab({
+  runDetail,
+  roles,
+  providers,
+  theme,
+  reducedMotion,
+  onFilterBoardByRole,
+  onSelectSeq,
+  onMentionRole,
+  onRetryMember,
+}: SwarmMembersTabProps) {
+  const isLight = theme === 'light';
+  const { preset, members, posts } = runDetail;
+  const isSwarm = preset?.mode === 'swarm';
+  const [query, setQuery] = useState('');
+  const [standbyOpen, setStandbyOpen] = useState(true);
+
+  const coordinatorRoleId =
+    preset?.coordinatorRoleId ?? members[0]?.roleId ?? 'tech-lead';
+
+  const roleMap = useMemo(
+    () => new Map(roles.map((r) => [r.roleId, r])),
+    [roles],
+  );
+
+  const latestPostByRole = useMemo(() => {
+    const map = new Map<string, BoardPost>();
+    for (const p of posts) {
+      if (
+        p.seq > 1 &&
+        !p.isDeadChain &&
+        p.supersededBySeq === null &&
+        (p.status === 'active' || p.status === 'edited')
+      ) {
+        map.set(p.authorRole, p);
+      }
+    }
+    return map;
+  }, [posts]);
+
+  const matchesQuery = (m: BoardRunMember): boolean => {
+    const q = query.trim().toLowerCase();
+    if (!q) return true;
+    const name = getRoleDisplayName(m.roleId, roles).toLowerCase();
+    const prof = roleMap.get(m.roleId);
+    const model = getEffectiveModelLabel(
+      m.effectiveClient,
+      m.effectiveModel,
+      providers,
+    ).toLowerCase();
+    return (
+      m.roleId.toLowerCase().includes(q) ||
+      name.includes(q) ||
+      model.includes(q) ||
+      Boolean(prof?.responsibilities?.toLowerCase().includes(q)) ||
+      Boolean(prof?.title?.toLowerCase().includes(q))
+    );
+  };
+
+  const coordinatorMember = useMemo(() => {
+    const found =
+      members.find((m) => m.roleId === coordinatorRoleId) ?? members[0] ?? null;
+    return found && matchesQuery(found) ? found : null;
+  }, [members, coordinatorRoleId, query, roles, providers, roleMap]);
+
+  const { activeTeam, standbyTeam } = useMemo(() => {
+    const rest = members.filter(
+      (m) =>
+        m.roleId !== (preset?.coordinatorRoleId ?? members[0]?.roleId) &&
+        matchesQuery(m),
+    );
+    const active: BoardRunMember[] = [];
+    const standby: BoardRunMember[] = [];
+
+    for (const m of rest) {
+      if (
+        m.materialization !== 'standby' ||
+        latestPostByRole.has(m.roleId) ||
+        Boolean(m.statusReason)
+      ) {
+        active.push(m);
+      } else {
+        standby.push(m);
+      }
+    }
+    return { activeTeam: active, standbyTeam: standby };
+  }, [members, preset?.coordinatorRoleId, latestPostByRole, query, roles, providers, roleMap]);
+
+  const renderMemberRow = (
+    member: BoardRunMember,
+    isCoordinatorRow = false,
+  ) => {
+    const prof = roleMap.get(member.roleId);
+    const act = getMemberBotActivity(member, runDetail);
+    const displayName = getRoleDisplayName(member.roleId, roles);
+    const modelLabel = getEffectiveModelLabel(
+      member.effectiveClient,
+      member.effectiveModel,
+      providers,
+    );
+    const latestPost = latestPostByRole.get(member.roleId) ?? null;
+    const isStandby =
+      member.materialization === 'standby' && !latestPost && !member.statusReason;
+
+    return (
+      <div
+        key={member.roleId}
+        data-testid={`swarm-member-row-${member.roleId}`}
+        className="group py-3"
+        style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+      >
+        <div className="flex items-start gap-3">
+          <SquareBotAvatar
+            client={member.effectiveClient}
+            avatarUrl={getRoleAvatarUrl(member.roleId, roles)}
+            name={displayName}
+            size={38}
+            botSize={23}
+            radius={10}
+            activity={act}
+            isLight={isLight}
+            reducedMotion={reducedMotion}
+            statusDot={getMemberDotStatus(member, runDetail)}
+            dimmed={isStandby}
+            className="mt-0.5"
+          />
+
+          <div className="min-w-0 flex-1">
+            {/* Top row: @role + specialty  |  model · #seq */}
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 truncate">
+                <span
+                  className="shrink-0 text-[13px] font-semibold"
+                  style={{ color: 'var(--md-sys-color-on-surface)' }}
+                >
+                  @{displayName}
+                </span>
+                <span
+                  className="truncate text-[11.5px]"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  {isCoordinatorRow && isSwarm
+                    ? '主导人'
+                    : prof?.responsibilities || `@${member.roleId}`}
+                </span>
+                {prof?.sandboxMode === 'read-only' && (
+                  <span
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[10px]"
+                    style={{
+                      backgroundColor:
+                        'var(--md-sys-color-surface-container-high)',
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                    title="只读沙箱"
+                  >
+                    <Eye size={10} />
+                    <span>只读</span>
+                  </span>
+                )}
+              </div>
+
+              <div
+                className="wb-mono flex shrink-0 items-center gap-1 text-[11px]"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                <span className="max-w-[120px] truncate" title={modelLabel}>
+                  {modelLabel}
+                </span>
+                {latestPost && (
+                  <>
+                    <span>·</span>
+                    <button
+                      type="button"
+                      onClick={() => onSelectSeq?.(latestPost.seq)}
+                      className="hover:underline"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                      title={`定位到 #${latestPost.seq}`}
+                    >
+                      #{latestPost.seq}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Second row: status / latest post summary */}
+            <div className="mt-1 flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1 text-[12px] leading-snug">
+                {member.statusReason ? (
+                  <span style={{ color: 'var(--md-sys-color-error)' }}>
+                    异常：{member.statusReason}
+                  </span>
+                ) : member.currentActivity ? (
+                  <span style={{ color: 'var(--md-sys-color-primary)' }}>
+                    {member.currentActivity}
+                  </span>
+                ) : latestPost ? (
+                  <span
+                    className="line-clamp-2"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {summarizePostBody(latestPost, 110)}
+                  </span>
+                ) : (
+                  <span
+                    style={{
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                      opacity: 0.72,
+                    }}
+                  >
+                    {isStandby
+                      ? '待命中 · 按需 @ 唤醒（不消耗额度）'
+                      : prof?.responsibilities || '空闲'}
+                  </span>
+                )}
+              </div>
+
+              {/* Subtle Quick Actions */}
+              <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                {member.statusReason && onRetryMember && (
+                  <button
+                    type="button"
+                    onClick={() => onRetryMember(member.roleId)}
+                    className="m3-interactive inline-flex h-6 items-center gap-1 rounded-[8px] px-2 text-[11px] font-medium"
+                    style={{
+                      backgroundColor: 'var(--md-sys-color-error-container)',
+                      color: 'var(--md-sys-color-on-error-container)',
+                    }}
+                    title="重试唤醒"
+                  >
+                    <RefreshCw size={10} />
+                    <span>重试</span>
+                  </button>
+                )}
+
+                {latestPost && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onFilterBoardByRole(
+                        member.roleId,
+                        `成员：${displayName}`,
+                      )
+                    }
+                    className="m3-interactive inline-flex h-6 items-center gap-1 rounded-[8px] px-2 text-[11px]"
+                    style={{
+                      backgroundColor:
+                        'var(--md-sys-color-surface-container-high)',
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                    title="在看板中查看该成员记录"
+                  >
+                    <MessageSquare size={10} />
+                    <span>记录</span>
+                  </button>
+                )}
+
+                {onMentionRole && (
+                  <button
+                    type="button"
+                    onClick={() => onMentionRole(member.roleId)}
+                    className="m3-interactive inline-flex h-6 items-center gap-1 rounded-[8px] px-2 text-[11px] font-medium"
+                    style={{
+                      backgroundColor: 'var(--md-sys-color-primary-container)',
+                      color: 'var(--md-sys-color-on-primary-container)',
+                    }}
+                    title={`在输入框点名 @${member.roleId}`}
+                  >
+                    <AtSign size={10} />
+                    <span>点名</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {member.tokensTotal > 0 && (
+              <div
+                className="wb-mono mt-1 text-[10.5px]"
+                style={{
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                  opacity: 0.72,
+                }}
+              >
+                累计消耗 {formatTokensShort(member.tokensTotal)} tokens
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const noResults =
+    !coordinatorMember && activeTeam.length === 0 && standbyTeam.length === 0;
+
+  return (
+    <div
+      data-testid="swarm-members-tab"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
+      {/* Search Members Bar */}
+      <div className="shrink-0 px-4 pb-2 pt-3">
+        <div
+          className="flex h-9 items-center gap-2 rounded-[10px] border px-3"
+          style={{
+            backgroundColor: 'var(--md-sys-color-surface-container)',
+            borderColor: 'var(--md-sys-color-outline-variant)',
+          }}
+        >
+          <Search
+            size={14}
+            className="shrink-0"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索成员、职责或模型…"
+            className="wb-plain-input min-w-0 flex-1 bg-transparent text-[12.5px]"
+            style={{ color: 'var(--md-sys-color-on-surface)' }}
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              className="rounded p-0.5 opacity-70 hover:opacity-100"
+              aria-label="清空搜索"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Directory */}
+      <div className="flex-1 overflow-y-auto px-4 pb-6">
+        {noResults ? (
+          <div
+            className="py-12 text-center text-[12.5px]"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            未找到匹配的成员
+          </div>
+        ) : (
+          <div>
+            {/* Featured Lead / Coordinator */}
+            {coordinatorMember && (
+              <div
+                className="border-b"
+                style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+              >
+                {renderMemberRow(coordinatorMember, true)}
+              </div>
+            )}
+
+            {/* Active Team */}
+            {activeTeam.length > 0 && (
+              <div className="pt-3">
+                <div
+                  className="pb-1 text-[11px] font-semibold uppercase tracking-[0.06em]"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  团队协作 · <span className="wb-tnum">{activeTeam.length}</span>
+                </div>
+                <div
+                  className="divide-y"
+                  style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+                >
+                  {activeTeam.map((m) => renderMemberRow(m, false))}
+                </div>
+              </div>
+            )}
+
+            {/* Standby Pool */}
+            {standbyTeam.length > 0 && (
+              <div className="pt-3">
+                <button
+                  type="button"
+                  onClick={() => setStandbyOpen((v) => !v)}
+                  className="flex w-full items-center justify-between py-1 text-left text-[11px] font-semibold uppercase tracking-[0.06em]"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  <span className="flex items-center gap-1">
+                    {standbyOpen ? (
+                      <ChevronDown size={12} />
+                    ) : (
+                      <ChevronRight size={12} />
+                    )}
+                    <span>
+                      按需待命池 ·{' '}
+                      <span className="wb-tnum">{standbyTeam.length}</span>
+                    </span>
+                  </span>
+                </button>
+
+                <div
+                  className="wb-accordion"
+                  data-collapsed={standbyOpen ? 'false' : 'true'}
+                >
+                  <div className="wb-accordion-inner">
+                    <div
+                      className="divide-y"
+                      style={{
+                        borderColor: 'var(--md-sys-color-outline-variant)',
+                      }}
+                    >
+                      {standbyTeam.map((m) => renderMemberRow(m, false))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

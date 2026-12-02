@@ -421,6 +421,34 @@ select:not(.wb-plain-input):focus {
   }
 }
 
+@keyframes wb-flow-dash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes wb-flight-pulse {
+  0% {
+    opacity: 0;
+    transform: translateX(-8px) scale(0.96);
+  }
+  18% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  85% {
+    opacity: 1;
+    transform: translateX(3px) scale(1);
+  }
+  100% {
+    opacity: 0.7;
+    transform: translateX(6px) scale(0.98);
+  }
+}
+
 .wb-animate-breathe {
   animation: wb-breathe 2.4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
@@ -435,6 +463,15 @@ select:not(.wb-plain-input):focus {
 
 .wb-animate-spin {
   animation: wb-spin 1s linear infinite;
+}
+
+.wb-flow-dash {
+  stroke-dasharray: 6 6;
+  animation: wb-flow-dash 900ms linear infinite;
+}
+
+.wb-flight-pulse {
+  animation: wb-flight-pulse 2.2s cubic-bezier(0.2, 0.9, 0.2, 1) forwards;
 }
 
 /* Reduced-Motion Overrides (OS preference OR live Settings toggle) */
@@ -457,7 +494,9 @@ select:not(.wb-plain-input):focus {
   }
   .wb-animate-breathe,
   .wb-animate-sheen,
-  .wb-animate-ripple {
+  .wb-animate-ripple,
+  .wb-flow-dash,
+  .wb-flight-pulse {
     animation: none !important;
   }
 }
@@ -481,6 +520,8 @@ select:not(.wb-plain-input):focus {
 
 [data-reduced-motion='true'] .wb-animate-breathe,
 [data-reduced-motion='true'] .wb-animate-sheen,
-[data-reduced-motion='true'] .wb-animate-ripple {
+[data-reduced-motion='true'] .wb-animate-ripple,
+[data-reduced-motion='true'] .wb-flow-dash,
+[data-reduced-motion='true'] .wb-flight-pulse {
   animation: none !important;
 }

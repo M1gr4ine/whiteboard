@@ -102,13 +102,21 @@ it('resumes explicit system targets and pauses when the user chooses pause', () 
     assert.equal(r.ok, true);
     if (r.ok) assert.deepEqual(new Set(r.doorbellTargets), new Set(['backend', 'reviewer']));
     assert.equal(engine.store.getRun(runId)?.autonomousWakesSinceUser, 0);
+    const h = card(engine, runId, {
+      category: 'hold_confirm',
+      targetRoleIds: ['backend'],
+      options: [{ id: 'use-client-default', label: 'Default' }, { id: 'pause-reconfigure', label: 'Pause' }],
+    }, 'system');
+    assert.throws(() => answer(engine, h.decisionId, [], { freeformText: 'try default' }), /option|select|freeform|answer/i);
+    assert.equal(answer(engine, h.decisionId, ['use-client-default']).ok, true);
     const d = card(engine, runId, { category: 'turn_budget', targetRoleIds: ['backend'], options }, 'system');
+    assert.throws(() => answer(engine, d.decisionId, [], { freeformText: 'keep going' }), /option|select|freeform|answer/i);
     assert.equal(answer(engine, d.decisionId, ['pause-run']).ok, true);
     assert.equal(engine.store.getRun(runId)?.status, 'paused');
   } finally { engine.close(); }
 });
 
-it('user_gate handles rework, approve-next, approve-complete, and hides stale/terminal active decisions', () => {
+it('user_gate handles rework, freeform rework, approve-next, approve-complete, and hides stale/terminal active decisions', () => {
   const { engine, runId } = setup('parallel-feature');
   try {
     engine.store.updateRun(runId, { currentStageId: 'parallel-build', stageEpoch: 2, stageStartedSeq: 1 });
@@ -119,17 +127,29 @@ it('user_gate handles rework, approve-next, approve-complete, and hides stale/te
     assert.equal(engine.store.getRun(runId)?.currentStageId, 'parallel-build');
     if (r1.ok) assert.deepEqual(new Set(r1.doorbellTargets), new Set(['backend', 'frontend']));
 
-    // approve-next advances to final stage 'verify' (epoch 4) and wakes qa
+    // freeform-only answer on user_gate stays in current stage (rework) and wakes current stage roles
+    const freeformGate = card(engine, runId, { category: 'user_gate', freeformAllowed: true, options: [{ id: 'approve-next', label: 'Next' }, { id: 'request-rework', label: 'Rework' }] }, 'system');
+    const rf = answer(engine, freeformGate.decisionId, [], { freeformText: '请再补一组边界测试' });
+    assert.equal(rf.ok, true);
+    assert.equal(engine.store.getRun(runId)?.stageEpoch, 4);
+    assert.equal(engine.store.getRun(runId)?.currentStageId, 'parallel-build');
+    assert.equal(engine.store.getRun(runId)?.status, 'running');
+    if (rf.ok) {
+      assert.deepEqual(new Set(rf.doorbellTargets), new Set(['backend', 'frontend']));
+      assert.equal(rf.replyPost.body, `已拍板 #${freeformGate.post.seq}：请再补一组边界测试`);
+    }
+
+    // approve-next advances to final stage 'verify' (epoch 5) and wakes qa
     const nextGate = card(engine, runId, { category: 'user_gate', options: [{ id: 'approve-next', label: 'Next' }, { id: 'request-rework', label: 'Rework' }] }, 'system');
     const r2 = answer(engine, nextGate.decisionId, ['approve-next']);
     assert.equal(r2.ok, true);
-    assert.equal(engine.store.getRun(runId)?.stageEpoch, 4);
+    assert.equal(engine.store.getRun(runId)?.stageEpoch, 5);
     assert.equal(engine.store.getRun(runId)?.currentStageId, 'verify');
     if (r2.ok) assert.deepEqual(r2.doorbellTargets, ['qa']);
 
     // D7: an unresolved decision left over from an earlier epoch is excluded from activeDecisions
     const staleCard = card(engine, runId, {}, 'qa');
-    engine.store.updateRun(runId, { stageEpoch: 5, status: 'running' });
+    engine.store.updateRun(runId, { stageEpoch: 6, status: 'running' });
     assert.equal(engine.getRunDetail(runId)?.activeDecisions.some((d) => d.seq === staleCard.post.seq), false);
 
     // approve-complete on final stage transitions run to completed and clears active decisions

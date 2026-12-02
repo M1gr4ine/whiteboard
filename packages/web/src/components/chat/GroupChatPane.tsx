@@ -6,13 +6,25 @@ import {
   useRef,
   useState,
 } from 'react';
-import { AnimatePresence, LayoutGroup, MotionConfig, motion, useReducedMotion } from 'motion/react';
 import {
+  AnimatePresence,
+  LayoutGroup,
+  MotionConfig,
+  motion,
+  useReducedMotion,
+} from 'motion/react';
+import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
+  GitBranch,
   MoreHorizontal,
+  PanelRight,
   PictureInPicture2,
+  Play,
+  RefreshCw,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import type {
   AnswerCardResponse,
@@ -29,6 +41,10 @@ import type {
   RoleProfile,
   RunDetail,
 } from '@whiteboard/protocol';
+import {
+  SwarmSidePanel,
+  type FlightDeltaEvent,
+} from '../swarm';
 import { BriefMessageRow } from './BriefMessageRow';
 import { ChatComposer } from './ChatComposer';
 import {
@@ -56,10 +72,13 @@ export interface GroupChatPaneProps {
   userAvatarUrl?: string | null;
   theme: 'dark' | 'light';
   reducedMotion: boolean;
+  flightEvents?: FlightDeltaEvent[];
   lastPulledEvent?: MemberPulledDeltaEvent | null;
   retractedUndoMap?: Record<number, number>;
   busyDemoAction?: DemoAction | null;
   onEnterHudMode: () => void;
+  onStopRun?: () => Promise<unknown> | void;
+  onResumeRun?: () => Promise<unknown> | void;
   onPostMessage: (
     input: Omit<BoardPostRequest, 'runId'>,
   ) => Promise<BoardPostResponse | null | void>;
@@ -77,6 +96,7 @@ export interface GroupChatPaneProps {
     selectedOptionIds: string[],
     freeformText?: string,
   ) => Promise<AnswerCardResponse | null | void>;
+  onRetryMember?: (roleId: string) => Promise<unknown> | void;
   onRunDemoAction?: (action: DemoAction) => Promise<unknown> | void;
 }
 
@@ -90,28 +110,43 @@ const DEMO_MENU_ITEMS: { action: DemoAction; label: string }[] = [
 export function GroupChatPane({
   runDetail,
   roles,
+  providers = [],
   userAvatarUrl,
   theme,
   reducedMotion,
+  flightEvents = [],
   lastPulledEvent,
   retractedUndoMap,
   busyDemoAction,
   onEnterHudMode,
+  onStopRun,
+  onResumeRun,
   onPostMessage,
   onEditPost,
   onRetractPost,
   onUndoRetract,
   onPullBoard,
   onAnswerDecision,
+  onRetryMember,
   onRunDemoAction,
 }: GroupChatPaneProps) {
   const osReducedMotion = useReducedMotion();
   const effectiveReducedMotion = Boolean(reducedMotion || osReducedMotion);
   const isLight = theme === 'light';
 
-  const { run, members, posts } = runDetail;
+  const { run, preset, members, posts, stages } = runDetail;
+  const isSwarm = preset?.mode === 'swarm';
 
   const [specExpanded, setSpecExpanded] = useState(false);
+  const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(() =>
+    Boolean(preset?.mode === 'swarm'),
+  );
+  const [retryingRoleId, setRetryingRoleId] = useState<string | null>(null);
+  const [togglingRunState, setTogglingRunState] = useState(false);
+  const [pendingMention, setPendingMention] = useState<{
+    token: string;
+    nonce: number;
+  } | null>(null);
   const [supersedeTarget, setSupersedeTarget] = useState<BoardPost | null>(
     null,
   );
@@ -200,6 +235,58 @@ export function GroupChatPane({
     [streamPosts, members],
   );
 
+  const workingCount = useMemo(
+    () =>
+      members.filter((m) => getMemberBotActivity(m, runDetail) === 'working')
+        .length,
+    [members, runDetail],
+  );
+
+  // Whether the session is actively working (drives Stop vs Send in ChatComposer)
+  const isWorking = useMemo(
+    () =>
+      run.status === 'running' &&
+      members.some(
+        (m) =>
+          m.sessionState === 'working' ||
+          m.materialization === 'spawning' ||
+          (m.doorbellSeq > m.lastPulledSeq && !m.statusReason),
+      ),
+    [run.status, members],
+  );
+
+  // Compact header avatars: in Swarm mode, prioritize woken members so 7+ standby bots don't crowd the header
+  const headerMembers = useMemo(() => {
+    if (!isSwarm) return members;
+    const woken = members.filter((m) => m.materialization !== 'standby');
+    return woken.length > 0 ? woken : members.slice(0, 4);
+  }, [isSwarm, members]);
+
+  const scrollToSeq = useCallback(
+    (seq: number) => {
+      if (seq === 1 && specPost && !sidePanelOpen) {
+        setSpecExpanded(true);
+        return;
+      }
+      const container = scrollRef.current;
+      if (!container) return;
+      const target = container.querySelector<HTMLElement>(
+        `[data-post-seq="${seq}"]`,
+      );
+      if (target) {
+        target.scrollIntoView({
+          behavior: effectiveReducedMotion ? 'auto' : 'smooth',
+          block: 'center',
+        });
+      }
+    },
+    [effectiveReducedMotion, specPost, sidePanelOpen],
+  );
+
+  const handleInsertRoleMention = useCallback((roleId: string) => {
+    setPendingMention({ token: `@${roleId}`, nonce: Date.now() });
+  }, []);
+
   const topAnchoredMembers = pullAnchors.get(0) ?? [];
 
   const triggerPullFeedback = useCallback(
@@ -230,13 +317,14 @@ export function GroupChatPane({
     [scheduleCleanup],
   );
 
-  // Detect `lastPulledSeq` advances automatically from member state diffs
+  // Detect `lastPulledSeq` advances automatically from member state diffs & reset per-run UI state
   useEffect(() => {
     const runId = run.runId;
     if (prevPullRunIdRef.current !== runId) {
       prevPullRunIdRef.current = runId;
       setSupersedeTarget(null);
       setSpecExpanded(false);
+      setSidePanelOpen(Boolean(preset?.mode === 'swarm'));
       setSweptSeqs(new Set());
       setRecentlyPulledRoleIds(new Set());
       prevPulledByRoleRef.current = new Map(
@@ -270,7 +358,7 @@ export function GroupChatPane({
     if (advancedRoles.length > 0) {
       triggerPullFeedback(advancedRoles, Array.from(newlySwept));
     }
-  }, [run.runId, members, posts, triggerPullFeedback]);
+  }, [run.runId, preset?.mode, members, posts, triggerPullFeedback]);
 
   // Honor explicit `lastPulledEvent` SSE deltas
   useEffect(() => {
@@ -365,358 +453,632 @@ export function GroupChatPane({
       reducedMotion={effectiveReducedMotion ? 'always' : 'user'}
     >
       <div
-        className="flex h-full min-h-0 flex-1 flex-col overflow-hidden"
+        className="relative flex h-full min-h-0 flex-1 flex-row overflow-hidden"
         style={{
           backgroundColor: 'var(--md-sys-color-surface)',
           color: 'var(--md-sys-color-on-surface)',
         }}
       >
-        {/* Minimal M3 Top App Bar (56px) */}
-        <header
-          className="flex h-14 shrink-0 items-center justify-between gap-4 px-4"
-          style={{
-            backgroundColor: 'var(--md-sys-color-surface)',
-            borderBottom: '1px solid var(--md-sys-color-outline-variant)',
-          }}
-        >
-          {/* Left: Clean Session Title */}
-          <h1
-            className="min-w-0 truncate text-[16px] font-medium tracking-tight"
-            style={{ color: 'var(--md-sys-color-on-surface)' }}
-            title={run.title}
-          >
-            {run.title}
-          </h1>
-
-          {/* Right: Participating Agents' Avatars (28×28 frame, inset 18px bot, animated only when working) + HUD Toggle + Overflow Menu */}
-          <div className="flex shrink-0 items-center gap-2">
-            <div className="flex items-center gap-1" aria-label="参与成员">
-              {members.map((member) => {
-                const activity = getMemberBotActivity(member, runDetail);
-                const name = getSpeakerName(member.roleId, roles);
-                const statusLabel = getMemberStatusLabel(member, activity);
-                const avatarUrl = getRoleAvatarUrl(member.roleId, roles);
-                const isStandby = member.materialization === 'standby';
-
-                return (
-                  <button
-                    key={member.roleId}
-                    type="button"
-                    onClick={() => {
-                      if (!isStandby) {
-                        void onPullBoard(member.roleId);
-                      }
-                    }}
-                    className="m3-interactive flex h-7 w-7 items-center justify-center rounded-full"
-                    style={{
-                      opacity: isStandby ? 0.55 : 1,
-                    }}
-                    title={`${name} · ${statusLabel}`}
-                    aria-label={`${name} · ${statusLabel}`}
-                  >
-                    <ChatAvatar
-                      client={member.effectiveClient}
-                      avatarUrl={avatarUrl}
-                      name={name}
-                      frameSize={28}
-                      botSize={18}
-                      activity={activity}
-                      isLight={isLight}
-                      reducedMotion={effectiveReducedMotion}
-                      borderColor={
-                        activity === 'waiting'
-                          ? 'var(--m3-status-waiting)'
-                          : activity === 'working'
-                            ? 'var(--md-sys-color-primary)'
-                            : 'var(--md-sys-color-outline-variant)'
-                      }
-                    />
-                  </button>
-                );
-              })}
-            </div>
-
-            <div
-              className="mx-1 h-5 w-px"
-              style={{
-                backgroundColor: 'var(--md-sys-color-outline-variant)',
-              }}
-              aria-hidden="true"
-            />
-
-            {/* Compact HUD Mode Toggle Button */}
-            <button
-              type="button"
-              data-testid="enter-hud-mode"
-              onClick={onEnterHudMode}
-              className="m3-interactive inline-flex h-8 items-center gap-1.5 rounded-[16px] px-3 text-[12.5px] font-medium"
-              style={{
-                backgroundColor: 'var(--md-sys-color-secondary-container)',
-                color: 'var(--md-sys-color-on-secondary-container)',
-              }}
-              title="切换至悬浮 HUD 模式"
-            >
-              <PictureInPicture2 size={14} />
-              <span>HUD</span>
-            </button>
-
-            {/* Quiet Overflow Menu (`⋯`) tucking demo triggers out of sight until clicked */}
-            {onRunDemoAction ? (
-              <div ref={menuRef} className="relative">
-                <button
-                  type="button"
-                  data-testid="chat-overflow-menu"
-                  onClick={() => setMenuOpen((v) => !v)}
-                  aria-expanded={menuOpen}
-                  aria-haspopup="menu"
-                  aria-label="更多操作"
-                  className="m3-interactive flex h-8 w-8 items-center justify-center rounded-[16px]"
-                  style={{
-                    backgroundColor: menuOpen
-                      ? 'var(--m3-state-hover-bg)'
-                      : 'transparent',
-                    color: 'var(--md-sys-color-on-surface-variant)',
-                  }}
-                >
-                  <MoreHorizontal size={18} />
-                </button>
-
-                <AnimatePresence>
-                  {menuOpen && (
-                    <motion.div
-                      role="menu"
-                      initial={
-                        effectiveReducedMotion
-                          ? false
-                          : { opacity: 0, scale: 0.96, y: -4 }
-                      }
-                      animate={{ opacity: 1, scale: 1, y: 0 }}
-                      exit={
-                        effectiveReducedMotion
-                          ? undefined
-                          : { opacity: 0, scale: 0.96, y: -4 }
-                      }
-                      transition={{
-                        duration: effectiveReducedMotion ? 0 : 0.15,
-                      }}
-                      className="absolute right-0 top-10 z-30 w-44 origin-top-right overflow-hidden rounded-[12px] py-1.5"
-                      style={{
-                        backgroundColor:
-                          'var(--md-sys-color-surface-container-high)',
-                        border: '1px solid var(--md-sys-color-outline-variant)',
-                        boxShadow: 'var(--md-sys-elevation-level2)',
-                      }}
-                    >
-                      {DEMO_MENU_ITEMS.map((item) => (
-                        <button
-                          key={item.action}
-                          type="button"
-                          role="menuitem"
-                          disabled={busyDemoAction !== null && busyDemoAction !== undefined}
-                          onClick={() => {
-                            setMenuOpen(false);
-                            void onRunDemoAction(item.action);
-                          }}
-                          className="m3-interactive flex w-full items-center justify-between px-3.5 py-2 text-left text-[13px] disabled:opacity-50"
-                          style={{ color: 'var(--md-sys-color-on-surface)' }}
-                        >
-                          <span>{item.label}</span>
-                        </button>
-                      ))}
-                      <div
-                        className="my-1 h-px"
-                        style={{
-                          backgroundColor:
-                            'var(--md-sys-color-outline-variant)',
-                        }}
-                      />
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={busyDemoAction !== null && busyDemoAction !== undefined}
-                        onClick={() => {
-                          setMenuOpen(false);
-                          void onRunDemoAction('reset');
-                        }}
-                        className="m3-interactive flex w-full items-center gap-2 px-3.5 py-2 text-left text-[13px] disabled:opacity-50"
-                        style={{
-                          color: 'var(--md-sys-color-on-surface-variant)',
-                        }}
-                      >
-                        <RotateCcw size={13} />
-                        <span>重置演示</span>
-                      </button>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-            ) : null}
-          </div>
-        </header>
-
-        {/* Optional Collapsible 1-Line Pinned Requirement Summary */}
-        {specPost && (
-          <div
-            className="shrink-0"
+        {/* Center Conversation Column */}
+        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {/* Minimal M3 Top App Bar (56px) */}
+          <header
+            className="flex h-14 shrink-0 items-center justify-between gap-3 px-4"
             style={{
-              backgroundColor: 'var(--md-sys-color-surface-container-low)',
+              backgroundColor: 'var(--md-sys-color-surface)',
               borderBottom: '1px solid var(--md-sys-color-outline-variant)',
             }}
           >
-            <div className="w-full max-w-[920px] pl-4 pr-10">
+            {/* Left: Clean Session Title + Clickable Workflow/Swarm Chip */}
+            <div className="flex min-w-0 items-center gap-2.5">
+              <h1
+                className="min-w-0 truncate text-[16px] font-medium tracking-tight"
+                style={{ color: 'var(--md-sys-color-on-surface)' }}
+                title={run.title}
+              >
+                {run.title}
+              </h1>
+              {preset && (
+                <button
+                  type="button"
+                  data-testid="chat-workflow-toggle"
+                  aria-expanded={sidePanelOpen}
+                  onClick={() => setSidePanelOpen((v) => !v)}
+                  className="m3-interactive inline-flex h-7 shrink-0 items-center gap-1.5 border px-2.5 text-[11.5px] font-medium"
+                  style={{
+                    borderRadius: '14px',
+                    backgroundColor: sidePanelOpen
+                      ? 'var(--md-sys-color-secondary-container)'
+                      : 'var(--md-sys-color-surface-container)',
+                    borderColor: sidePanelOpen
+                      ? 'var(--md-sys-color-primary)'
+                      : 'var(--md-sys-color-outline-variant)',
+                    color: sidePanelOpen
+                      ? 'var(--md-sys-color-on-secondary-container)'
+                      : 'var(--md-sys-color-on-surface-variant)',
+                  }}
+                  title="打开或收起右侧协作侧边栏"
+                >
+                  {isSwarm ? <Sparkles size={12} /> : <GitBranch size={12} />}
+                  <span className="max-w-[140px] truncate">{preset.name}</span>
+                  {(() => {
+                    if (run.status === 'completed') {
+                      return <span className="opacity-75">· 已交付</span>;
+                    }
+                    if (run.status === 'paused') {
+                      return <span className="opacity-75">· 已停止</span>;
+                    }
+                    if (workingCount > 0) {
+                      return (
+                        <span className="wb-tnum opacity-85">
+                          · {workingCount} 位执行中
+                        </span>
+                      );
+                    }
+                    if (isSwarm) {
+                      const coord =
+                        preset.coordinatorRoleId ?? members[0]?.roleId;
+                      return coord ? (
+                        <span className="opacity-75">
+                          · 主导 {getSpeakerName(coord, roles)}
+                        </span>
+                      ) : null;
+                    }
+                    const activeStage = stages.find(
+                      (s) => s.status === 'active',
+                    );
+                    if (activeStage) {
+                      return (
+                        <span className="wb-tnum opacity-75">
+                          · {activeStage.index + 1}/{stages.length}
+                        </span>
+                      );
+                    }
+                    return null;
+                  })()}
+                </button>
+              )}
+            </div>
+
+            {/* Right: Participating Avatars + Side Panel Toggle + HUD + Demo Menu */}
+            <div className="flex shrink-0 items-center gap-2">
+              <div
+                className={`${
+                  sidePanelOpen ? 'hidden xl:flex' : 'flex'
+                } items-center gap-1`}
+                aria-label="参与成员"
+              >
+                {headerMembers.map((member) => {
+                  const activity = getMemberBotActivity(member, runDetail);
+                  const name = getSpeakerName(member.roleId, roles);
+                  const statusLabel = getMemberStatusLabel(member, activity);
+                  const avatarUrl = getRoleAvatarUrl(member.roleId, roles);
+                  const isStandby = member.materialization === 'standby';
+
+                  return (
+                    <button
+                      key={member.roleId}
+                      type="button"
+                      onClick={() => {
+                        if (member.statusReason && onRetryMember) {
+                          void onRetryMember(member.roleId);
+                        } else if (
+                          !isStandby &&
+                          runDetail.run.originSurface === 'demo'
+                        ) {
+                          void onPullBoard(member.roleId);
+                        } else {
+                          setSidePanelOpen(true);
+                        }
+                      }}
+                      className="m3-interactive flex h-7 w-7 items-center justify-center rounded-full"
+                      style={{
+                        opacity: isStandby ? 0.55 : 1,
+                      }}
+                      title={`${name} · ${statusLabel}`}
+                      aria-label={`${name} · ${statusLabel}`}
+                    >
+                      <ChatAvatar
+                        client={member.effectiveClient}
+                        avatarUrl={avatarUrl}
+                        name={name}
+                        frameSize={28}
+                        botSize={18}
+                        activity={activity}
+                        isLight={isLight}
+                        reducedMotion={effectiveReducedMotion}
+                        borderColor={
+                          activity === 'waiting'
+                            ? 'var(--m3-status-waiting)'
+                            : activity === 'working'
+                              ? 'var(--md-sys-color-primary)'
+                              : 'var(--md-sys-color-outline-variant)'
+                        }
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+
+              {run.status === 'paused' && onResumeRun && (
+                <button
+                  type="button"
+                  data-testid="chat-resume-run"
+                  disabled={togglingRunState}
+                  onClick={async () => {
+                    setTogglingRunState(true);
+                    try {
+                      await onResumeRun();
+                    } finally {
+                      setTogglingRunState(false);
+                    }
+                  }}
+                  className="m3-interactive inline-flex h-8 items-center gap-1.5 rounded-[16px] px-3 text-[12.5px] font-medium disabled:opacity-60"
+                  style={{
+                    backgroundColor: 'var(--md-sys-color-primary-container)',
+                    color: 'var(--md-sys-color-on-primary-container)',
+                  }}
+                  title="恢复本会话运行状态"
+                >
+                  <Play size={12} fill="currentColor" />
+                  <span>继续</span>
+                </button>
+              )}
+
+              {/* Toggle Right Swarm Side Panel */}
               <button
                 type="button"
-                onClick={() => setSpecExpanded((v) => !v)}
-                className="flex h-10 w-full items-center justify-between gap-3 text-left"
+                data-testid="toggle-swarm-sidebar"
+                aria-expanded={sidePanelOpen}
+                onClick={() => setSidePanelOpen((v) => !v)}
+                className="m3-interactive inline-flex h-8 items-center gap-1.5 rounded-[16px] border px-2.5 text-[12.5px] font-medium"
+                style={{
+                  backgroundColor: sidePanelOpen
+                    ? 'var(--md-sys-color-secondary-container)'
+                    : 'var(--md-sys-color-surface-container)',
+                  borderColor: sidePanelOpen
+                    ? 'var(--md-sys-color-primary)'
+                    : 'var(--md-sys-color-outline-variant)',
+                  color: sidePanelOpen
+                    ? 'var(--md-sys-color-on-secondary-container)'
+                    : 'var(--md-sys-color-on-surface-variant)',
+                }}
+                title={sidePanelOpen ? '收起协作侧边栏' : '展开协作侧边栏'}
               >
-                <div className="flex min-w-0 items-center gap-2">
+                <PanelRight size={14} />
+                <span>{isSwarm ? 'Swarm' : '看板'}</span>
+                {!sidePanelOpen && workingCount > 0 && (
                   <span
-                    className="shrink-0 text-[12px] font-medium"
-                    style={{ color: 'var(--md-sys-color-primary)' }}
-                  >
-                    目标
-                  </span>
-                  <span
-                    className="truncate text-[13px]"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
-                    {specFirstLine}
-                  </span>
-                </div>
-                {specExpanded ? (
-                  <ChevronDown
-                    size={15}
-                    className="shrink-0"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  />
-                ) : (
-                  <ChevronRight
-                    size={15}
-                    className="shrink-0"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      effectiveReducedMotion ? '' : 'wb-animate-breathe'
+                    }`}
+                    style={{ backgroundColor: 'var(--md-sys-color-primary)' }}
                   />
                 )}
               </button>
 
-              <div
-                className="wb-accordion"
-                data-collapsed={specExpanded ? 'false' : 'true'}
+              {/* Compact HUD Mode Toggle Button */}
+              <button
+                type="button"
+                data-testid="enter-hud-mode"
+                onClick={onEnterHudMode}
+                className="m3-interactive inline-flex h-8 items-center gap-1.5 rounded-[16px] px-3 text-[12.5px] font-medium"
+                style={{
+                  backgroundColor: 'var(--md-sys-color-secondary-container)',
+                  color: 'var(--md-sys-color-on-secondary-container)',
+                }}
+                title="切换至悬浮 HUD 模式"
               >
-                <div className="wb-accordion-inner">
-                  <p
-                    className="pb-3 text-[13px] leading-relaxed whitespace-pre-wrap"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
-                    {cleanHumanBriefText(specPost.body)}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+                <PictureInPicture2 size={14} />
+                <span>HUD</span>
+              </button>
 
-        {/* Scrollable Group Chat Stream + Right-Gutter Pull-Horizon Rail */}
-        <div
-          ref={scrollRef}
-          className="flex-1 overflow-y-auto"
-          style={{ backgroundColor: 'var(--md-sys-color-surface)' }}
-        >
-          <div className="w-full max-w-[920px] py-5 pl-4 pr-10">
-            <LayoutGroup id={`pull:${run.runId}`}>
-              <div className="flex flex-col">
-                {/* Top horizon slot for active agents still at #1 / spec */}
-                {topAnchoredMembers.length > 0 && (
-                  <div className="flex items-stretch">
-                    <div className="min-w-0 flex-1 pb-2" />
-                    <ChatPullHorizonCell
-                      runDetail={runDetail}
-                      roles={roles}
-                      anchoredMembers={topAnchoredMembers}
-                      latestSeq={latestSeq}
-                      isFirst={true}
-                      isLast={streamPosts.length === 0}
-                      isLight={isLight}
-                      recentlyPulledRoleIds={recentlyPulledRoleIds}
-                      reducedMotion={effectiveReducedMotion}
-                      onPullBoard={(roleId) => void onPullBoard(roleId)}
-                    />
-                  </div>
-                )}
-
-                {streamPosts.length === 0 ? (
-                  <div
-                    className="my-12 rounded-[20px] px-6 py-10 text-center text-[13.5px]"
+              {/* Quiet Overflow Menu (`⋯`) only visible on explicit demo runs */}
+              {onRunDemoAction && runDetail.run.originSurface === 'demo' ? (
+                <div ref={menuRef} className="relative">
+                  <button
+                    type="button"
+                    data-testid="chat-overflow-menu"
+                    onClick={() => setMenuOpen((v) => !v)}
+                    aria-expanded={menuOpen}
+                    aria-haspopup="menu"
+                    aria-label="更多操作"
+                    className="m3-interactive flex h-8 w-8 items-center justify-center rounded-[16px]"
                     style={{
-                      backgroundColor:
-                        'var(--md-sys-color-surface-container-low)',
+                      backgroundColor: menuOpen
+                        ? 'var(--m3-state-hover-bg)'
+                        : 'transparent',
                       color: 'var(--md-sys-color-on-surface-variant)',
                     }}
                   >
-                    会话已创建，等待成员发布第一条简报，或在下方发送消息。
-                  </div>
-                ) : (
-                  streamPosts.map((post, idx) => {
-                    const anchoredHere = pullAnchors.get(post.seq) ?? [];
-                    const isFirstRow =
-                      topAnchoredMembers.length === 0 && idx === 0;
-                    const isLastRow = idx === streamPosts.length - 1;
+                    <MoreHorizontal size={18} />
+                  </button>
 
-                    return (
-                      <div key={post.seq} className="flex items-stretch">
-                        <div className="min-w-0 flex-1 pb-4">
-                          <BriefMessageRow
-                            post={post}
+                  <AnimatePresence>
+                    {menuOpen && (
+                      <motion.div
+                        role="menu"
+                        initial={
+                          effectiveReducedMotion
+                            ? false
+                            : { opacity: 0, scale: 0.96, y: -4 }
+                        }
+                        animate={{ opacity: 1, scale: 1, y: 0 }}
+                        exit={
+                          effectiveReducedMotion
+                            ? undefined
+                            : { opacity: 0, scale: 0.96, y: -4 }
+                        }
+                        transition={{
+                          duration: effectiveReducedMotion ? 0 : 0.15,
+                        }}
+                        className="absolute right-0 top-10 z-30 w-44 origin-top-right overflow-hidden rounded-[12px] py-1.5"
+                        style={{
+                          backgroundColor:
+                            'var(--md-sys-color-surface-container-high)',
+                          border:
+                            '1px solid var(--md-sys-color-outline-variant)',
+                          boxShadow: 'var(--md-sys-elevation-level2)',
+                        }}
+                      >
+                        {DEMO_MENU_ITEMS.map((item) => (
+                          <button
+                            key={item.action}
+                            type="button"
+                            role="menuitem"
+                            disabled={
+                              busyDemoAction !== null &&
+                              busyDemoAction !== undefined
+                            }
+                            onClick={() => {
+                              setMenuOpen(false);
+                              void onRunDemoAction(item.action);
+                            }}
+                            className="m3-interactive flex w-full items-center justify-between px-3.5 py-2 text-left text-[13px] disabled:opacity-50"
+                            style={{ color: 'var(--md-sys-color-on-surface)' }}
+                          >
+                            <span>{item.label}</span>
+                          </button>
+                        ))}
+                        <div
+                          className="my-1 h-px"
+                          style={{
+                            backgroundColor:
+                              'var(--md-sys-color-outline-variant)',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={
+                            busyDemoAction !== null &&
+                            busyDemoAction !== undefined
+                          }
+                          onClick={() => {
+                            setMenuOpen(false);
+                            void onRunDemoAction('reset');
+                          }}
+                          className="m3-interactive flex w-full items-center gap-2 px-3.5 py-2 text-left text-[13px] disabled:opacity-50"
+                          style={{
+                            color: 'var(--md-sys-color-on-surface-variant)',
+                          }}
+                        >
+                          <RotateCcw size={13} />
+                          <span>重置演示</span>
+                        </button>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              ) : null}
+            </div>
+          </header>
+
+          {/* Compact 1-Line Requirement Summary ONLY when Right Side Panel is closed */}
+          {specPost && !sidePanelOpen && (
+            <div
+              className="shrink-0"
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container-low)',
+                borderBottom: '1px solid var(--md-sys-color-outline-variant)',
+              }}
+            >
+              <div className="w-full max-w-[920px] pl-4 pr-10">
+                <button
+                  type="button"
+                  onClick={() => setSpecExpanded((v) => !v)}
+                  className="flex h-10 w-full items-center justify-between gap-3 text-left"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="shrink-0 text-[12px] font-medium"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                    >
+                      目标
+                    </span>
+                    <span
+                      className="truncate text-[13px]"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {specFirstLine}
+                    </span>
+                  </div>
+                  {specExpanded ? (
+                    <ChevronDown
+                      size={15}
+                      className="shrink-0"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    />
+                  ) : (
+                    <ChevronRight
+                      size={15}
+                      className="shrink-0"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    />
+                  )}
+                </button>
+
+                <div
+                  className="wb-accordion"
+                  data-collapsed={specExpanded ? 'false' : 'true'}
+                >
+                  <div className="wb-accordion-inner">
+                    <p
+                      className="pb-3 text-[13px] leading-relaxed whitespace-pre-wrap"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {cleanHumanBriefText(specPost.body)}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Paused Run Banner */}
+          {run.status === 'paused' && (
+            <div
+              data-testid="chat-paused-banner"
+              className="flex shrink-0 items-center justify-between gap-3 px-4 py-2 text-[12.5px]"
+              style={{
+                backgroundColor: 'var(--m3-status-waiting-container)',
+                color: 'var(--m3-status-waiting)',
+                borderBottom: '1px solid var(--md-sys-color-outline-variant)',
+              }}
+            >
+              <span>会话已停止：所有后台自动唤醒与待派发任务已中止。</span>
+              {onResumeRun && (
+                <button
+                  type="button"
+                  disabled={togglingRunState}
+                  onClick={async () => {
+                    setTogglingRunState(true);
+                    try {
+                      await onResumeRun();
+                    } finally {
+                      setTogglingRunState(false);
+                    }
+                  }}
+                  className="m3-interactive inline-flex h-7 shrink-0 items-center gap-1 px-2.5 text-[11.5px] font-medium"
+                  style={{
+                    borderRadius: '14px',
+                    backgroundColor: 'var(--md-sys-color-surface)',
+                    color: 'var(--md-sys-color-on-surface)',
+                  }}
+                >
+                  <Play size={11} fill="currentColor" />
+                  <span>继续运行</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Member Error / Stall Visibility & One-Click Retry */}
+          {(() => {
+            const erroredMembers = members.filter((m) =>
+              Boolean(m.statusReason?.trim()),
+            );
+            if (erroredMembers.length === 0) return null;
+            return (
+              <div
+                className="shrink-0 space-y-1.5 px-4 py-2.5"
+                style={{
+                  backgroundColor: 'var(--md-sys-color-error-container)',
+                  color: 'var(--md-sys-color-on-error-container)',
+                  borderBottom: '1px solid var(--md-sys-color-outline-variant)',
+                }}
+                data-testid="chat-member-error-banner"
+              >
+                {erroredMembers.map((member) => {
+                  const isRetrying = retryingRoleId === member.roleId;
+                  return (
+                    <div
+                      key={member.roleId}
+                      className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <AlertTriangle size={14} className="shrink-0" />
+                        <span className="font-medium">
+                          {getSpeakerName(member.roleId, roles)}
+                        </span>
+                        <span className="truncate opacity-90">
+                          {member.statusReason}
+                        </span>
+                      </div>
+                      {onRetryMember && (
+                        <button
+                          type="button"
+                          disabled={isRetrying}
+                          onClick={async () => {
+                            setRetryingRoleId(member.roleId);
+                            try {
+                              await onRetryMember(member.roleId);
+                            } finally {
+                              setRetryingRoleId(null);
+                            }
+                          }}
+                          className="m3-interactive inline-flex h-7 shrink-0 items-center gap-1 px-2.5 text-[11.5px] font-medium disabled:opacity-60"
+                          style={{
+                            borderRadius: '14px',
+                            backgroundColor: 'var(--md-sys-color-surface)',
+                            color: 'var(--md-sys-color-on-surface)',
+                          }}
+                        >
+                          <RefreshCw
+                            size={12}
+                            className={isRetrying ? 'wb-animate-spin' : ''}
+                          />
+                          <span>{isRetrying ? '正在唤醒…' : '重试唤醒'}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
+
+          {/* Scrollable Group Chat Stream + Right-Gutter Pull-Horizon Rail */}
+          <div
+            ref={scrollRef}
+            className="flex-1 overflow-y-auto"
+            style={{ backgroundColor: 'var(--md-sys-color-surface)' }}
+          >
+            <div className="mx-auto w-full max-w-[920px] py-5 pl-4 pr-10">
+              <LayoutGroup id={`pull:${run.runId}`}>
+                <div className="flex flex-col">
+                  {/* Top horizon slot for active agents still at #1 / spec */}
+                  {topAnchoredMembers.length > 0 && (
+                    <div className="flex items-stretch">
+                      <div className="min-w-0 flex-1 pb-2" />
+                      <ChatPullHorizonCell
+                        runDetail={runDetail}
+                        roles={roles}
+                        anchoredMembers={topAnchoredMembers}
+                        latestSeq={latestSeq}
+                        isFirst={true}
+                        isLast={streamPosts.length === 0}
+                        isLight={isLight}
+                        recentlyPulledRoleIds={recentlyPulledRoleIds}
+                        reducedMotion={effectiveReducedMotion}
+                      />
+                    </div>
+                  )}
+
+                  {streamPosts.length === 0 ? (
+                    <div
+                      className="my-12 rounded-[20px] px-6 py-10 text-center text-[13.5px]"
+                      style={{
+                        backgroundColor:
+                          'var(--md-sys-color-surface-container-low)',
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      会话已创建，等待成员发布第一条简报，或在下方发送消息。
+                    </div>
+                  ) : (
+                    streamPosts.map((post, idx) => {
+                      const anchoredHere = pullAnchors.get(post.seq) ?? [];
+                      const isFirstRow =
+                        topAnchoredMembers.length === 0 && idx === 0;
+                      const isLastRow = idx === streamPosts.length - 1;
+
+                      return (
+                        <div
+                          key={post.seq}
+                          data-post-seq={post.seq}
+                          className="flex items-stretch"
+                        >
+                          <div className="min-w-0 flex-1 pb-4">
+                            <BriefMessageRow
+                              post={post}
+                              runDetail={runDetail}
+                              roles={roles}
+                              userAvatarUrl={userAvatarUrl}
+                              isLatestByAuthor={
+                                latestSeqByAuthor.get(post.authorRole) ===
+                                post.seq
+                              }
+                              undoDeadlineMs={retractedUndoMap?.[post.seq]}
+                              isSwept={sweptSeqs.has(post.seq)}
+                              sweepTick={sweepTick}
+                              isLight={isLight}
+                              reducedMotion={effectiveReducedMotion}
+                              onEditPost={onEditPost}
+                              onRetractPost={onRetractPost}
+                              onUndoRetract={onUndoRetract}
+                              onRequestSupersede={setSupersedeTarget}
+                              onAnswerDecision={onAnswerDecision}
+                            />
+                          </div>
+
+                          <ChatPullHorizonCell
                             runDetail={runDetail}
                             roles={roles}
-                            userAvatarUrl={userAvatarUrl}
-                            isLatestByAuthor={
-                              latestSeqByAuthor.get(post.authorRole) ===
-                              post.seq
-                            }
-                            undoDeadlineMs={retractedUndoMap?.[post.seq]}
-                            isSwept={sweptSeqs.has(post.seq)}
-                            sweepTick={sweepTick}
+                            anchoredMembers={anchoredHere}
+                            latestSeq={latestSeq}
+                            isFirst={isFirstRow}
+                            isLast={isLastRow}
                             isLight={isLight}
+                            recentlyPulledRoleIds={recentlyPulledRoleIds}
                             reducedMotion={effectiveReducedMotion}
-                            onEditPost={onEditPost}
-                            onRetractPost={onRetractPost}
-                            onUndoRetract={onUndoRetract}
-                            onRequestSupersede={setSupersedeTarget}
-                            onAnswerDecision={onAnswerDecision}
                           />
                         </div>
+                      );
+                    })
+                  )}
+                </div>
+              </LayoutGroup>
+            </div>
+          </div>
 
-                        <ChatPullHorizonCell
-                          runDetail={runDetail}
-                          roles={roles}
-                          anchoredMembers={anchoredHere}
-                          latestSeq={latestSeq}
-                          isFirst={isFirstRow}
-                          isLast={isLastRow}
-                          isLight={isLight}
-                          recentlyPulledRoleIds={recentlyPulledRoleIds}
-                          reducedMotion={effectiveReducedMotion}
-                          onPullBoard={(roleId) => void onPullBoard(roleId)}
-                        />
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </LayoutGroup>
+          {/* Clean M3 Bottom Composer (Stop button when working & input empty; Send button when typing) */}
+          <div className="mx-auto w-full max-w-[920px]">
+            <ChatComposer
+              members={members}
+              roles={roles}
+              supersedeTarget={supersedeTarget}
+              onClearSupersede={() => setSupersedeTarget(null)}
+              pendingMention={pendingMention}
+              isWorking={isWorking}
+              onStopRun={onStopRun}
+              isLight={isLight}
+              reducedMotion={effectiveReducedMotion}
+              onSubmitPost={onPostMessage}
+            />
           </div>
         </div>
 
-        {/* Clean M3 Bottom Composer */}
-        <ChatComposer
-          members={members}
-          roles={roles}
-          supersedeTarget={supersedeTarget}
-          onClearSupersede={() => setSupersedeTarget(null)}
-          isLight={isLight}
-          reducedMotion={effectiveReducedMotion}
-          onSubmitPost={onPostMessage}
-        />
+        {/* Right AGY-Style Swarm Side Panel */}
+        {sidePanelOpen && (
+          <SwarmSidePanel
+            runDetail={runDetail}
+            roles={roles}
+            providers={providers}
+            userAvatarUrl={userAvatarUrl}
+            flightEvents={flightEvents}
+            theme={theme}
+            reducedMotion={effectiveReducedMotion}
+            onClose={() => setSidePanelOpen(false)}
+            onSelectSeq={scrollToSeq}
+            onMentionRole={handleInsertRoleMention}
+            onRetryMember={
+              onRetryMember
+                ? (roleId) => {
+                    void onRetryMember(roleId);
+                  }
+                : undefined
+            }
+          />
+        )}
       </div>
     </MotionConfig>
   );

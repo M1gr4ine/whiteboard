@@ -2,7 +2,7 @@
 
 mod sidecar;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,8 +31,12 @@ const HUD_VERT_EXPANDED_HEIGHT: f64 = 416.0;
 
 const HUD_TOP_BOTTOM_MARGIN_LOGICAL: f64 = 10.0;
 const HUD_LEFT_RIGHT_MARGIN_LOGICAL: f64 = 8.0;
+#[cfg(not(windows))]
 const PROGRAMMATIC_MOVE_GUARD_MS: u64 = 220;
+#[cfg(not(windows))]
 const DRAG_SETTLE_DEBOUNCE_MS: u64 = 180;
+#[cfg(windows)]
+const DRAG_POLL_INTERVAL_MS: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum HudEdge {
@@ -79,7 +83,9 @@ struct HudModeInner {
 struct HudModeState {
     inner: Mutex<HudModeInner>,
     last_programmatic_move_ms: AtomicU64,
+    #[cfg(not(windows))]
     move_gen: AtomicU64,
+    is_dragging: AtomicBool,
 }
 
 impl HudModeState {
@@ -87,8 +93,14 @@ impl HudModeState {
         Self {
             inner: Mutex::new(HudModeInner::default()),
             last_programmatic_move_ms: AtomicU64::new(0),
+            #[cfg(not(windows))]
             move_gen: AtomicU64::new(0),
+            is_dragging: AtomicBool::new(false),
         }
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.is_dragging.load(Ordering::SeqCst)
     }
 
     fn stamp_programmatic_move(&self) {
@@ -96,6 +108,7 @@ impl HudModeState {
             .store(now_epoch_ms(), Ordering::SeqCst);
     }
 
+    #[cfg(not(windows))]
     fn is_within_programmatic_guard(&self, window_ms: u64) -> bool {
         let last = self.last_programmatic_move_ms.load(Ordering::SeqCst);
         now_epoch_ms().saturating_sub(last) < window_ms
@@ -292,6 +305,87 @@ fn pick_nearest_edge(
     best_edge
 }
 
+fn snap_hud_to_nearest_edge_on_main(app: &AppHandle, should_snap: bool) {
+    let hud_state = app.state::<HudModeState>();
+    let Some(hud_window) = app.get_webview_window(HUD_WINDOW_LABEL) else {
+        hud_state.is_dragging.store(false, Ordering::SeqCst);
+        return;
+    };
+
+    let mut edge_change_script: Option<String> = None;
+
+    if should_snap && hud_window.is_visible().unwrap_or(false) {
+        if let (Ok(pos), Ok(size)) = (hud_window.outer_position(), hud_window.outer_size()) {
+            let monitor = hud_window
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| hud_window.primary_monitor().ok().flatten());
+
+            if let Some(mon) = monitor {
+                let scale = mon.scale_factor();
+                let work = mon.work_area();
+                let work_x = work.position.x;
+                let work_y = work.position.y;
+                let work_w = work.size.width as i32;
+                let work_h = work.size.height as i32;
+                let phys_w = size.width as i32;
+                let phys_h = size.height as i32;
+                let drag_cx = pos.x + phys_w / 2;
+                let drag_cy = pos.y + phys_h / 2;
+
+                let mut state = hud_state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if state.in_hud {
+                    let prev_edge = state.edge;
+                    let nearest_edge = pick_nearest_edge(
+                        pos.x, pos.y, phys_w, phys_h, work_x, work_y, work_w, work_h, prev_edge,
+                    );
+
+                    let (snap_x, snap_y) = compute_edge_snapped_pos(
+                        nearest_edge,
+                        drag_cx,
+                        drag_cy,
+                        work_x,
+                        work_y,
+                        work_w,
+                        work_h,
+                        phys_w,
+                        phys_h,
+                        scale,
+                    );
+
+                    let _ = apply_hud_bounds(&hud_window, &hud_state, snap_x, snap_y, phys_w, phys_h);
+
+                    state.edge = nearest_edge;
+                    state.last_placed_pos = Some((snap_x, snap_y));
+                    state.last_placed_size = Some((phys_w, phys_h));
+
+                    if nearest_edge != prev_edge {
+                        if nearest_edge.is_vertical() != prev_edge.is_vertical() {
+                            state.pending_drag_center = Some((drag_cx, drag_cy));
+                        } else {
+                            state.pending_drag_center = None;
+                        }
+                        let edge_str = nearest_edge.as_str();
+                        edge_change_script = Some(format!(
+                            "window.dispatchEvent(new CustomEvent('whiteboard-hud-edge-changed', {{ detail: {{ edge: '{edge_str}', preserveAxis: true }} }}));"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Release the drag gate BEFORE notifying JS so the post-drag size/edge sync runs cleanly.
+    hud_state.is_dragging.store(false, Ordering::SeqCst);
+
+    if let Some(script) = edge_change_script {
+        let _ = hud_window.eval(&script);
+    }
+    let _ = hud_window.eval("window.dispatchEvent(new CustomEvent('whiteboard-hud-drag-ended'));");
+}
+
+#[cfg(not(windows))]
 fn handle_hud_drag_settled(app: &AppHandle, expected_gen: u64) {
     let hud_state = app.state::<HudModeState>();
     if hud_state.move_gen.load(Ordering::SeqCst) != expected_gen {
@@ -300,92 +394,178 @@ fn handle_hud_drag_settled(app: &AppHandle, expected_gen: u64) {
     if hud_state.is_within_programmatic_guard(DRAG_SETTLE_DEBOUNCE_MS) {
         return;
     }
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        snap_hud_to_nearest_edge_on_main(&app_clone, true);
+    });
+}
 
-    let Some(hud_window) = app.get_webview_window(HUD_WINDOW_LABEL) else {
-        return;
+#[cfg(windows)]
+fn start_windows_non_modal_drag(app: AppHandle, window: WebviewWindow) -> Result<bool, String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON,
     };
-    if !hud_window.is_visible().unwrap_or(false) {
-        return;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    let hud_state = app.state::<HudModeState>();
+    if hud_state
+        .is_dragging
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(false);
     }
 
-    let (Ok(pos), Ok(size)) = (hud_window.outer_position(), hud_window.outer_size()) else {
-        return;
-    };
-    let Some(mon) = hud_window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| hud_window.primary_monitor().ok().flatten())
-    else {
-        return;
-    };
-
-    let scale = mon.scale_factor();
-    let work = mon.work_area();
-    let work_x = work.position.x;
-    let work_y = work.position.y;
-    let work_w = work.size.width as i32;
-    let work_h = work.size.height as i32;
-    let phys_w = size.width as i32;
-    let phys_h = size.height as i32;
-    let drag_cx = pos.x + phys_w / 2;
-    let drag_cy = pos.y + phys_h / 2;
-
-    let mut state = hud_state.inner.lock().unwrap_or_else(|e| e.into_inner());
-    if !state.in_hud {
-        return;
+    // Confirm left mouse button is still pressed before spawning the tracker.
+    let left_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+    if !left_down {
+        hud_state.is_dragging.store(false, Ordering::SeqCst);
+        let _ = window.eval("window.dispatchEvent(new CustomEvent('whiteboard-hud-drag-ended'));");
+        return Ok(false);
     }
 
-    let prev_edge = state.edge;
-    let nearest_edge = pick_nearest_edge(
-        pos.x, pos.y, phys_w, phys_h, work_x, work_y, work_w, work_h, prev_edge,
-    );
-
-    let (snap_x, snap_y) = compute_edge_snapped_pos(
-        nearest_edge,
-        drag_cx,
-        drag_cy,
-        work_x,
-        work_y,
-        work_w,
-        work_h,
-        phys_w,
-        phys_h,
-        scale,
-    );
-
-    let _ = apply_hud_bounds(&hud_window, &hud_state, snap_x, snap_y, phys_w, phys_h);
-
-    state.edge = nearest_edge;
-    state.last_placed_pos = Some((snap_x, snap_y));
-    state.last_placed_size = Some((phys_w, phys_h));
-
-    if nearest_edge != prev_edge {
-        if nearest_edge.is_vertical() != prev_edge.is_vertical() {
-            state.pending_drag_center = Some((drag_cx, drag_cy));
-        } else {
-            state.pending_drag_center = None;
+    let hwnd_raw = match window.hwnd() {
+        Ok(hwnd) => hwnd.0 as isize,
+        Err(err) => {
+            hud_state.is_dragging.store(false, Ordering::SeqCst);
+            let _ = window.eval("window.dispatchEvent(new CustomEvent('whiteboard-hud-drag-ended'));");
+            return Err(format!("hwnd(hud) failed: {err}"));
         }
-        let edge_str = nearest_edge.as_str();
-        drop(state);
-        let script = format!(
-            "window.dispatchEvent(new CustomEvent('whiteboard-hud-edge-changed', {{ detail: {{ edge: '{edge_str}', preserveAxis: true }} }}));"
-        );
-        let _ = hud_window.eval(&script);
+    };
+
+    let mut start_cursor = POINT { x: 0, y: 0 };
+    let mut start_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok_cursor = unsafe { GetCursorPos(&mut start_cursor) };
+    let ok_rect = unsafe { GetWindowRect(hwnd_raw as _, &mut start_rect) };
+    if ok_cursor == 0 || ok_rect == 0 {
+        hud_state.is_dragging.store(false, Ordering::SeqCst);
+        let _ = window.eval("window.dispatchEvent(new CustomEvent('whiteboard-hud-drag-ended'));");
+        return Err("failed to read initial cursor/window rect for HUD drag".to_string());
     }
+
+    let start_win_x = start_rect.left;
+    let start_win_y = start_rect.top;
+    let frame_pending = Arc::new(AtomicBool::new(false));
+    let app_for_thread = app.clone();
+
+    thread::spawn(move || {
+        let mut last_x = start_win_x;
+        let mut last_y = start_win_y;
+        let mut cancelled = false;
+
+        loop {
+            let hud_state = app_for_thread.state::<HudModeState>();
+            let active = hud_state
+                .inner
+                .lock()
+                .map(|g| g.in_hud)
+                .unwrap_or(false);
+            if !active || !hud_state.is_dragging() {
+                cancelled = true;
+                break;
+            }
+
+            let lbutton_down =
+                unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+            if !lbutton_down {
+                break;
+            }
+            let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 };
+            if esc_down {
+                cancelled = true;
+                break;
+            }
+
+            let mut cur = POINT { x: 0, y: 0 };
+            if unsafe { GetCursorPos(&mut cur) } != 0 {
+                let next_x = start_win_x + (cur.x - start_cursor.x);
+                let next_y = start_win_y + (cur.y - start_cursor.y);
+                if (next_x != last_x || next_y != last_y)
+                    && frame_pending
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    last_x = next_x;
+                    last_y = next_y;
+                    let pending_flag = frame_pending.clone();
+                    let app_move = app_for_thread.clone();
+                    let res = app_for_thread.run_on_main_thread(move || {
+                        let hs = app_move.state::<HudModeState>();
+                        if hs.is_dragging() {
+                            hs.stamp_programmatic_move();
+                            unsafe {
+                                SetWindowPos(
+                                    hwnd_raw as _,
+                                    null_mut(),
+                                    next_x,
+                                    next_y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                            hs.stamp_programmatic_move();
+                        }
+                        pending_flag.store(false, Ordering::SeqCst);
+                    });
+                    if res.is_err() {
+                        frame_pending.store(false, Ordering::SeqCst);
+                        cancelled = true;
+                        break;
+                    }
+                }
+            }
+
+            thread::sleep(Duration::from_millis(DRAG_POLL_INTERVAL_MS));
+        }
+
+        let app_finish = app_for_thread.clone();
+        let dispatch_res = app_for_thread.run_on_main_thread(move || {
+            snap_hud_to_nearest_edge_on_main(&app_finish, !cancelled);
+        });
+        if dispatch_res.is_err() {
+            let hs = app_for_thread.state::<HudModeState>();
+            hs.is_dragging.store(false, Ordering::SeqCst);
+        }
+    });
+
+    Ok(true)
 }
 
 #[tauri::command]
 fn start_hud_drag(
+    app: AppHandle,
     window: WebviewWindow,
     hud_state: State<'_, HudModeState>,
-) -> Result<(), String> {
-    // Clear programmatic-move guard immediately so user drags right after a hover
-    // resize always trigger post-drag edge detection & orientation snap cleanly.
+) -> Result<bool, String> {
     hud_state.last_programmatic_move_ms.store(0, Ordering::SeqCst);
-    window
-        .start_dragging()
-        .map_err(|err| format!("start_dragging failed: {err}"))
+
+    #[cfg(windows)]
+    {
+        return start_windows_non_modal_drag(app, window);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        hud_state.is_dragging.store(true, Ordering::SeqCst);
+        window
+            .start_dragging()
+            .map(|_| true)
+            .map_err(|err| {
+                hud_state.is_dragging.store(false, Ordering::SeqCst);
+                format!("start_dragging failed: {err}")
+            })
+    }
 }
 
 #[tauri::command]
@@ -402,9 +582,12 @@ async fn set_hud_mode(
     anchor_reset: Option<bool>,
     preserve_axis: Option<bool>,
 ) -> Result<(), String> {
-    let mut state = hud_state.inner.lock().unwrap_or_else(|e| e.into_inner());
-
     if hud {
+        // Strict mutual exclusion: never mutate HUD bounds/size while a user drag is active.
+        if hud_state.is_dragging() {
+            return Ok(());
+        }
+        let mut state = hud_state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let port = sidecar
             .port()
             .ok_or_else(|| "本地服务尚未就绪，暂时无法切换 HUD 模式。".to_string())?;
@@ -540,6 +723,8 @@ async fn set_hud_mode(
         state.in_hud = true;
         state.edge = target_edge;
     } else {
+        hud_state.is_dragging.store(false, Ordering::SeqCst);
+        let mut state = hud_state.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hud_window) = app.get_webview_window(HUD_WINDOW_LABEL) {
             let _ = hud_window.hide();
             let _ = hud_window.set_skip_taskbar(true);
@@ -683,6 +868,7 @@ fn main() {
         .expect("error while building Whiteboard desktop application");
 
     app.run(move |app_handle, event| match event {
+        #[cfg(not(windows))]
         RunEvent::WindowEvent {
             label,
             event: WindowEvent::Moved(_),

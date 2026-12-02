@@ -25,6 +25,7 @@ import type {
   StandaloneSessionInfo,
   UpdateRoleProfileRequest,
   WorkflowPreset,
+  WorkflowStage,
 } from '@whiteboard/protocol';
 import { whiteboardApi } from './client';
 
@@ -184,7 +185,11 @@ export function useWhiteboard() {
     const targetId =
       preferredRunId !== undefined
         ? preferredRunId
-        : selectedRunIdRef.current ?? data.activeRunDetail?.run.runId ?? data.runs[0]?.runId ?? null;
+        : selectedRunIdRef.current ??
+          data.activeRunDetail?.run.runId ??
+          data.runs.find((r) => r.status !== 'archived')?.runId ??
+          data.runs[0]?.runId ??
+          null;
 
     if (
       data.activeRunDetail &&
@@ -195,10 +200,22 @@ export function useWhiteboard() {
       setSelectedRunIdState(data.activeRunDetail.run.runId);
     } else if (targetId) {
       const exists = data.runs.some((r) => r.runId === targetId);
-      if (!exists && data.runs[0]) {
-        selectedRunIdRef.current = data.runs[0].runId;
-        setSelectedRunIdState(data.runs[0].runId);
-        setActiveRunDetail(data.activeRunDetail);
+      if (!exists) {
+        const nextRun =
+          data.runs.find((r) => r.status !== 'archived') ?? data.runs[0] ?? null;
+        if (nextRun) {
+          selectedRunIdRef.current = nextRun.runId;
+          setSelectedRunIdState(nextRun.runId);
+          setActiveRunDetail(
+            data.activeRunDetail?.run.runId === nextRun.runId
+              ? data.activeRunDetail
+              : null,
+          );
+        } else {
+          selectedRunIdRef.current = null;
+          setSelectedRunIdState(null);
+          setActiveRunDetail(null);
+        }
       }
     } else {
       setActiveRunDetail(null);
@@ -308,6 +325,24 @@ export function useWhiteboard() {
           clearTransientMotionState();
           break;
         }
+        case 'ProvidersUpdated': {
+          if (Array.isArray(event.providers)) {
+            setProviders(event.providers);
+          }
+          return;
+        }
+        case 'WorkflowsUpdated': {
+          if (Array.isArray(event.workflows)) {
+            setWorkflows(event.workflows);
+          }
+          break;
+        }
+        case 'WorkspacesUpdated': {
+          if (Array.isArray(event.workspaces)) {
+            setOfferedProjects(event.workspaces);
+          }
+          break;
+        }
         default:
           break;
       }
@@ -415,6 +450,13 @@ export function useWhiteboard() {
   const selectRun = useCallback(async (runId: string) => {
     selectedRunIdRef.current = runId;
     setSelectedRunIdState(runId);
+    const matching = runs.find((r) => r.runId === runId);
+    if (matching?.unread) {
+      setRuns((prev) =>
+        prev.map((r) => (r.runId === runId ? { ...r, unread: false } : r)),
+      );
+      void whiteboardApi.updateRun(runId, { unread: false }).catch(() => {});
+    }
     try {
       const detail = await whiteboardApi.getRunDetail(runId);
       if (selectedRunIdRef.current === runId) {
@@ -423,7 +465,7 @@ export function useWhiteboard() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : '加载需求详情失败', 'rose');
     }
-  }, [showToast]);
+  }, [runs, showToast]);
 
   const startRun = useCallback(
     async (input: BoardStartRunRequest): Promise<BoardStartRunResponse> => {
@@ -714,6 +756,257 @@ export function useWhiteboard() {
     [clearTransientMotionState, ingestDeltaEvent, refreshAll, showToast],
   );
 
+  const refreshModels = useCallback(async () => {
+    try {
+      const res = await whiteboardApi.listModels(true);
+      setProviders(res.providers);
+      showToast('已刷新本机宿主模型与用量', 'emerald');
+      return res;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '刷新模型失败', 'rose');
+      return null;
+    }
+  }, [showToast]);
+
+  const refreshUsage = useCallback(async () => {
+    try {
+      const res = await whiteboardApi.refreshUsage();
+      if (res.providers) {
+        setProviders(res.providers);
+      }
+      showToast('已刷新各平台实时用量', 'emerald');
+      return res;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '刷新用量失败', 'rose');
+      return null;
+    }
+  }, [showToast]);
+
+  const createWorkflow = useCallback(
+    async (input: {
+      presetId?: string;
+      name: string;
+      description?: string;
+      mode?: 'pipeline' | 'swarm';
+      coordinatorRoleId?: string;
+      includeAllEnabledRoles?: boolean;
+      maxAutonomousTurns: number;
+      stages: WorkflowStage[];
+    }) => {
+      try {
+        const res = await whiteboardApi.createWorkflow(input);
+        if (res.ok) {
+          setWorkflows(res.workflows);
+          showToast(`已创建协作流程「${res.workflow.name}」`, 'emerald');
+          await refreshAll();
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '创建流程失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const updateWorkflow = useCallback(
+    async (
+      presetId: string,
+      patch: {
+        name?: string;
+        description?: string;
+        mode?: 'pipeline' | 'swarm';
+        coordinatorRoleId?: string;
+        includeAllEnabledRoles?: boolean;
+        maxAutonomousTurns?: number;
+        stages?: WorkflowStage[];
+      },
+    ) => {
+      try {
+        const res = await whiteboardApi.updateWorkflow(presetId, patch);
+        if (res.ok) {
+          setWorkflows(res.workflows);
+          showToast(`已保存流程「${res.workflow.name}」`, 'emerald');
+          await refreshAll();
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '保存流程失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const deleteWorkflow = useCallback(
+    async (presetId: string) => {
+      try {
+        const res = await whiteboardApi.deleteWorkflow(presetId);
+        if (res.ok) {
+          setWorkflows(res.workflows);
+          showToast('已删除自定义流程', 'info');
+          await refreshAll();
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '删除流程失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const resetWorkflow = useCallback(
+    async (presetId: string) => {
+      try {
+        const res = await whiteboardApi.resetWorkflow(presetId);
+        if (res.ok) {
+          setWorkflows(res.workflows);
+          showToast(`已恢复「${res.workflow.name}」默认配置`, 'emerald');
+          await refreshAll();
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '恢复默认失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const updateRun = useCallback(
+    async (
+      runId: string,
+      patch: {
+        title?: string;
+        pinned?: boolean;
+        unread?: boolean;
+        archived?: boolean;
+        status?: 'paused' | 'running';
+      },
+    ) => {
+      try {
+        const res = await whiteboardApi.updateRun(runId, patch);
+        if (res.ok) {
+          if (patch.status === 'paused') showToast('已停止会话', 'amber');
+          else if (patch.status === 'running') showToast('已恢复会话运行', 'emerald');
+          else if (patch.title !== undefined) showToast('已重命名会话', 'emerald');
+          else if (patch.pinned !== undefined)
+            showToast(patch.pinned ? '已置顶会话' : '已取消置顶', 'info');
+          else if (patch.archived !== undefined)
+            showToast(patch.archived ? '已归档会话' : '已取消归档', 'info');
+          else if (patch.unread !== undefined)
+            showToast(patch.unread ? '已标为未读' : '已标为已读', 'info');
+          await refreshAll(selectedRunIdRef.current);
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新会话失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const deleteRun = useCallback(
+    async (runId: string) => {
+      try {
+        const res = await whiteboardApi.deleteRun(runId);
+        if (res.ok) {
+          const clearedActive = selectedRunIdRef.current === runId;
+          if (clearedActive) {
+            selectedRunIdRef.current = null;
+            setSelectedRunIdState(null);
+            setActiveRunDetail(null);
+          }
+          showToast(
+            res.mirrorCleanupFailedRunIds?.length
+              ? '已删除会话（部分工作区镜像未清理）'
+              : '已删除会话',
+            res.mirrorCleanupFailedRunIds?.length ? 'amber' : 'info',
+          );
+          await refreshAll(clearedActive ? undefined : selectedRunIdRef.current);
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '删除会话失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const retryMember = useCallback(
+    async (runId: string, roleId: string) => {
+      try {
+        const res = await whiteboardApi.retryMember(runId, roleId);
+        if (res.ok) {
+          showToast(`已提交 @${roleId} 重试`, 'emerald');
+          await refreshAll(runId);
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '唤醒失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const updateWorkspace = useCallback(
+    async (
+      projectId: string,
+      patch: { name?: string; pinned?: boolean; archived?: boolean },
+    ) => {
+      try {
+        const res = await whiteboardApi.updateWorkspace(projectId, patch);
+        if (res.ok) {
+          setOfferedProjects(res.workspaces);
+          if (patch.name !== undefined) showToast('已重命名工作区', 'emerald');
+          else if (patch.pinned !== undefined)
+            showToast(patch.pinned ? '已置顶工作区' : '已取消置顶', 'info');
+          else if (patch.archived !== undefined)
+            showToast(patch.archived ? '已归档工作区' : '已取消归档', 'info');
+          await refreshAll(selectedRunIdRef.current);
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新工作区失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
+  const deleteWorkspace = useCallback(
+    async (projectId: string) => {
+      try {
+        const res = await whiteboardApi.deleteWorkspace(projectId);
+        if (res.ok) {
+          setOfferedProjects(res.workspaces);
+          const clearedActive = activeRunDetailRef.current?.run.projectId === projectId;
+          if (clearedActive) {
+            selectedRunIdRef.current = null;
+            setSelectedRunIdState(null);
+            setActiveRunDetail(null);
+          }
+          showToast(
+            res.mirrorCleanupFailedRunIds?.length
+              ? '已从白板移除工作区（部分镜像未清理）'
+              : '已从白板移除工作区',
+            res.mirrorCleanupFailedRunIds?.length ? 'amber' : 'info',
+          );
+          await refreshAll(clearedActive ? undefined : selectedRunIdRef.current);
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '移除工作区失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
   const currentRetractedUndoMap = useMemo(() => {
     if (!selectedRunId) return {};
     return retractedByRun[selectedRunId] ?? {};
@@ -764,6 +1057,17 @@ export function useWhiteboard() {
     updateRole,
     createRole,
     deleteRole,
+    createWorkflow,
+    updateWorkflow,
+    deleteWorkflow,
+    resetWorkflow,
+    updateRun,
+    deleteRun,
+    retryMember,
+    updateWorkspace,
+    deleteWorkspace,
+    refreshModels,
+    refreshUsage,
     runDemoAction,
     showToast,
     dismissToast,

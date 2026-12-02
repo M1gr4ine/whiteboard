@@ -1,19 +1,29 @@
 import { useMemo, useState } from 'react';
 import {
+  Archive,
   ChevronDown,
   ChevronRight,
   Folder,
+  MoreHorizontal,
   PictureInPicture2,
+  Pin,
   Plus,
   Settings,
 } from 'lucide-react';
 import type { OfferedProject, RunSummaryCard } from '@whiteboard/protocol';
 import { formatRelativeTime } from '../api/format';
 import whiteboardIconUrl from '../assets/whiteboard-icon.png';
+import {
+  ConfirmDeleteModal,
+  RenameModal,
+  SidebarContextMenu,
+  type ContextMenuTarget,
+  type SidebarContextMenuState,
+} from './SidebarContextMenu';
 
 export type MainAreaRoute =
   | { kind: 'chat'; runId: string | null }
-  | { kind: 'settings' };
+  | { kind: 'settings'; tab?: 'roles' | 'workflows' | 'usage' | 'appearance' | 'debug' };
 
 export interface SidebarProps {
   route: MainAreaRoute;
@@ -24,6 +34,33 @@ export interface SidebarProps {
   onOpenNewSession: (projectId?: string) => void;
   onEnterHudMode: () => void;
   onOpenSettings: () => void;
+  onUpdateRun: (
+    runId: string,
+    patch: {
+      title?: string;
+      pinned?: boolean;
+      unread?: boolean;
+      archived?: boolean;
+      status?: 'paused' | 'running';
+    },
+  ) => Promise<unknown>;
+  onDeleteRun: (runId: string) => Promise<unknown>;
+  onUpdateWorkspace: (
+    projectId: string,
+    patch: { name?: string; pinned?: boolean; archived?: boolean },
+  ) => Promise<unknown>;
+  onDeleteWorkspace: (projectId: string) => Promise<unknown>;
+  onCopyText: (label: string, value: string) => void;
+}
+
+interface WorkspaceGroup {
+  projectId: string;
+  name: string;
+  workspaceCwd: string;
+  pinned: boolean;
+  archived: boolean;
+  runs: RunSummaryCard[];
+  archivedRuns: RunSummaryCard[];
 }
 
 export function Sidebar({
@@ -35,45 +72,104 @@ export function Sidebar({
   onOpenNewSession,
   onEnterHudMode,
   onOpenSettings,
+  onUpdateRun,
+  onDeleteRun,
+  onUpdateWorkspace,
+  onDeleteWorkspace,
+  onCopyText,
 }: SidebarProps) {
   const [collapsedProjects, setCollapsedProjects] = useState<
     Record<string, boolean>
   >({});
+  const [archivedDrawerOpen, setArchivedDrawerOpen] = useState(false);
+  const [contextMenu, setContextMenu] =
+    useState<SidebarContextMenuState | null>(null);
+  const [renameTarget, setRenameTarget] = useState<ContextMenuTarget | null>(
+    null,
+  );
+  const [deleteTarget, setDeleteTarget] = useState<ContextMenuTarget | null>(
+    null,
+  );
 
-  const projectGroups = useMemo(() => {
-    const map = new Map<
-      string,
-      { projectId: string; name: string; runs: RunSummaryCard[] }
-    >();
+  const { activeGroups, archivedWorkspaces, archivedStandaloneRuns } =
+    useMemo(() => {
+      const map = new Map<string, WorkspaceGroup>();
 
-    for (const proj of offeredProjects) {
-      map.set(proj.projectId, {
-        projectId: proj.projectId,
-        name: proj.name,
-        runs: [],
-      });
-    }
-
-    for (const run of runs) {
-      let group = map.get(run.projectId);
-      if (!group) {
-        group = {
-          projectId: run.projectId,
-          name: run.projectId,
+      for (const proj of offeredProjects) {
+        map.set(proj.projectId, {
+          projectId: proj.projectId,
+          name: proj.name,
+          workspaceCwd: proj.workspaceCwd,
+          pinned: Boolean(proj.pinned),
+          archived: Boolean(proj.archived),
           runs: [],
-        };
-        map.set(run.projectId, group);
+          archivedRuns: [],
+        });
       }
-      group.runs.push(run);
-    }
 
-    // Sort sessions inside each project by most recently updated
-    for (const group of map.values()) {
-      group.runs.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-    }
+      for (const run of runs) {
+        let group = map.get(run.projectId);
+        if (!group) {
+          group = {
+            projectId: run.projectId,
+            name: run.projectId,
+            workspaceCwd: run.workspaceCwd,
+            pinned: false,
+            archived: false,
+            runs: [],
+            archivedRuns: [],
+          };
+          map.set(run.projectId, group);
+        }
+        if (run.status === 'archived') {
+          group.archivedRuns.push(run);
+        } else {
+          group.runs.push(run);
+        }
+      }
 
-    return Array.from(map.values());
-  }, [offeredProjects, runs]);
+      const sortRuns = (list: RunSummaryCard[]) =>
+        list.sort((a, b) => {
+          const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+          if (pinDiff !== 0) return pinDiff;
+          return b.updatedAtMs - a.updatedAtMs;
+        });
+
+      const active: WorkspaceGroup[] = [];
+      const archivedWs: WorkspaceGroup[] = [];
+      const archivedRunsFlat: Array<{ run: RunSummaryCard; projectName: string }> =
+        [];
+
+      for (const group of map.values()) {
+        sortRuns(group.runs);
+        sortRuns(group.archivedRuns);
+        if (group.archived) {
+          archivedWs.push(group);
+        } else {
+          active.push(group);
+          for (const run of group.archivedRuns) {
+            archivedRunsFlat.push({ run, projectName: group.name });
+          }
+        }
+      }
+
+      active.sort((a, b) => {
+        const pinDiff = Number(b.pinned) - Number(a.pinned);
+        if (pinDiff !== 0) return pinDiff;
+        return 0;
+      });
+
+      archivedRunsFlat.sort((a, b) => b.run.updatedAtMs - a.run.updatedAtMs);
+
+      return {
+        activeGroups: active,
+        archivedWorkspaces: archivedWs,
+        archivedStandaloneRuns: archivedRunsFlat,
+      };
+    }, [offeredProjects, runs]);
+
+  const totalArchivedCount =
+    archivedWorkspaces.length + archivedStandaloneRuns.length;
 
   const toggleProject = (projectId: string) => {
     setCollapsedProjects((prev) => ({
@@ -82,8 +178,159 @@ export function Sidebar({
     }));
   };
 
+  const openRunMenu = (
+    x: number,
+    y: number,
+    run: RunSummaryCard,
+    projectName: string,
+  ) => {
+    setContextMenu({
+      x,
+      y,
+      target: {
+        kind: 'run',
+        runId: run.runId,
+        title: run.title,
+        projectId: run.projectId,
+        projectName,
+        pinned: Boolean(run.pinned),
+        unread: Boolean(run.unread),
+        archived: run.status === 'archived',
+        status: run.status,
+      },
+    });
+  };
+
+  const openWorkspaceMenu = (x: number, y: number, group: WorkspaceGroup) => {
+    setContextMenu({
+      x,
+      y,
+      target: {
+        kind: 'workspace',
+        projectId: group.projectId,
+        name: group.name,
+        workspaceCwd: group.workspaceCwd,
+        pinned: group.pinned,
+        archived: group.archived,
+        runCount: group.runs.length + group.archivedRuns.length,
+      },
+    });
+  };
+
   const activeRunId = route.kind === 'chat' ? route.runId : null;
   const isSettingsActive = route.kind === 'settings';
+
+  const renderSessionRow = (
+    run: RunSummaryCard,
+    projectName: string,
+    isArchivedRow = false,
+  ) => {
+    const isActive = activeRunId === run.runId;
+    const isPinned = Boolean(run.pinned);
+    const isUnread = Boolean(run.unread) && !isActive;
+    const dotColor =
+      run.status === 'waiting_decision'
+        ? 'var(--m3-status-waiting)'
+        : run.status === 'completed'
+          ? 'var(--m3-status-done)'
+          : run.status === 'running'
+            ? 'var(--m3-status-active)'
+            : 'var(--md-sys-color-outline)';
+
+    return (
+      <div
+        key={run.runId}
+        className="group relative flex items-center"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openRunMenu(e.clientX, e.clientY, run, projectName);
+        }}
+      >
+        <button
+          type="button"
+          data-testid={`sidebar-session-${run.runId}`}
+          onClick={() => onSelectRun(run.runId)}
+          className="m3-interactive flex w-full items-center justify-between gap-2 px-3 py-2 pr-8 text-left"
+          style={{
+            borderRadius: '20px',
+            backgroundColor: isActive
+              ? 'var(--md-sys-color-secondary-container)'
+              : 'transparent',
+            color: isActive
+              ? 'var(--md-sys-color-on-secondary-container)'
+              : 'var(--md-sys-color-on-surface)',
+            opacity: isArchivedRow && !isActive ? 0.78 : 1,
+          }}
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <span
+              className="h-[7px] w-[7px] shrink-0 rounded-full"
+              style={{
+                backgroundColor: isUnread
+                  ? 'var(--md-sys-color-primary)'
+                  : dotColor,
+              }}
+              aria-hidden="true"
+            />
+            {isPinned && (
+              <Pin
+                size={11}
+                className="shrink-0 opacity-75"
+                style={{ color: 'var(--md-sys-color-primary)' }}
+                aria-label="已置顶"
+              />
+            )}
+            <span
+              className={`truncate text-[13px] ${
+                isActive || isUnread ? 'font-semibold' : 'font-normal'
+              }`}
+            >
+              {run.title}
+            </span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1.5">
+            {isUnread && (
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: 'var(--md-sys-color-primary)' }}
+                title="未读"
+              />
+            )}
+            <span
+              className="wb-tnum text-[11px] group-hover:opacity-0"
+              style={{
+                color: isActive
+                  ? 'var(--md-sys-color-on-secondary-container)'
+                  : 'var(--md-sys-color-on-surface-variant)',
+                opacity: 0.78,
+              }}
+            >
+              {formatRelativeTime(run.updatedAtMs)}
+            </span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          aria-label={`更多操作：${run.title}`}
+          data-testid={`sidebar-session-more-${run.runId}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            const rect = e.currentTarget.getBoundingClientRect();
+            openRunMenu(rect.right - 8, rect.bottom + 4, run, projectName);
+          }}
+          className="m3-interactive absolute right-1.5 flex h-6 w-6 items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+          style={{
+            color: isActive
+              ? 'var(--md-sys-color-on-secondary-container)'
+              : 'var(--md-sys-color-on-surface-variant)',
+          }}
+        >
+          <MoreHorizontal size={14} />
+        </button>
+      </div>
+    );
+  };
 
   return (
     <aside
@@ -136,17 +383,25 @@ export function Sidebar({
         className="flex-1 overflow-y-auto px-3 py-1 space-y-3"
         aria-label="项目列表"
       >
-        {projectGroups.map((group) => {
+        {activeGroups.map((group) => {
           const isCollapsed = Boolean(collapsedProjects[group.projectId]);
           return (
             <div key={group.projectId}>
               {/* Project Folder Header */}
-              <div className="group flex items-center justify-between px-2 py-1">
+              <div
+                className="group flex items-center justify-between px-2 py-1"
+                data-testid={`sidebar-workspace-${group.projectId}`}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  openWorkspaceMenu(e.clientX, e.clientY, group);
+                }}
+              >
                 <button
                   type="button"
                   onClick={() => toggleProject(group.projectId)}
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium"
                   style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  title={group.workspaceCwd}
                 >
                   {isCollapsed ? (
                     <ChevronRight size={13} className="shrink-0 opacity-75" />
@@ -154,19 +409,43 @@ export function Sidebar({
                     <ChevronDown size={13} className="shrink-0 opacity-75" />
                   )}
                   <Folder size={13} className="shrink-0 opacity-80" />
+                  {group.pinned && (
+                    <Pin
+                      size={11}
+                      className="shrink-0"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                    />
+                  )}
                   <span className="truncate">{group.name}</span>
                 </button>
 
-                <button
-                  type="button"
-                  title={`在 ${group.name} 新建会话`}
-                  onClick={() => onOpenNewSession(group.projectId)}
-                  className="m3-interactive flex h-6 w-6 shrink-0 items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  aria-label={`在 ${group.name} 新建`}
-                >
-                  <Plus size={13} />
-                </button>
+                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                  <button
+                    type="button"
+                    title={`在 ${group.name} 新建会话`}
+                    onClick={() => onOpenNewSession(group.projectId)}
+                    className="m3-interactive flex h-6 w-6 items-center justify-center rounded-full"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    aria-label={`在 ${group.name} 新建`}
+                  >
+                    <Plus size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    title={`工作区菜单：${group.name}`}
+                    data-testid={`sidebar-workspace-more-${group.projectId}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      openWorkspaceMenu(rect.right - 8, rect.bottom + 4, group);
+                    }}
+                    className="m3-interactive flex h-6 w-6 items-center justify-center rounded-full"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    aria-label={`工作区操作：${group.name}`}
+                  >
+                    <MoreHorizontal size={13} />
+                  </button>
+                </div>
               </div>
 
               {/* Nested Sessions */}
@@ -183,68 +462,85 @@ export function Sidebar({
                       暂无会话
                     </div>
                   ) : (
-                    group.runs.map((run) => {
-                      const isActive = activeRunId === run.runId;
-                      const dotColor =
-                        run.status === 'waiting_decision'
-                          ? 'var(--m3-status-waiting)'
-                          : run.status === 'completed'
-                            ? 'var(--m3-status-done)'
-                            : run.status === 'running'
-                              ? 'var(--m3-status-active)'
-                              : 'var(--md-sys-color-outline)';
-
-                      return (
-                        <button
-                          key={run.runId}
-                          type="button"
-                          data-testid={`sidebar-session-${run.runId}`}
-                          onClick={() => onSelectRun(run.runId)}
-                          className="m3-interactive flex w-full items-center justify-between gap-2 px-3 py-2 text-left"
-                          style={{
-                            borderRadius: '20px',
-                            backgroundColor: isActive
-                              ? 'var(--md-sys-color-secondary-container)'
-                              : 'transparent',
-                            color: isActive
-                              ? 'var(--md-sys-color-on-secondary-container)'
-                              : 'var(--md-sys-color-on-surface)',
-                          }}
-                        >
-                          <span className="flex min-w-0 items-center gap-2.5">
-                            <span
-                              className="h-[7px] w-[7px] shrink-0 rounded-full"
-                              style={{ backgroundColor: dotColor }}
-                              aria-hidden="true"
-                            />
-                            <span
-                              className={`truncate text-[13px] ${
-                                isActive ? 'font-semibold' : 'font-normal'
-                              }`}
-                            >
-                              {run.title}
-                            </span>
-                          </span>
-                          <span
-                            className="wb-tnum shrink-0 text-[11px]"
-                            style={{
-                              color: isActive
-                                ? 'var(--md-sys-color-on-secondary-container)'
-                                : 'var(--md-sys-color-on-surface-variant)',
-                              opacity: 0.78,
-                            }}
-                          >
-                            {formatRelativeTime(run.updatedAtMs)}
-                          </span>
-                        </button>
-                      );
-                    })
+                    group.runs.map((run) => renderSessionRow(run, group.name))
                   )}
                 </div>
               )}
             </div>
           );
         })}
+
+        {/* Collapsible Archived Drawer */}
+        {totalArchivedCount > 0 && (
+          <div
+            className="border-t pt-2.5"
+            style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+            data-testid="sidebar-archived-section"
+          >
+            <button
+              type="button"
+              onClick={() => setArchivedDrawerOpen((v) => !v)}
+              className="m3-interactive flex w-full items-center justify-between gap-2 rounded-[12px] px-2 py-1.5 text-left text-[12px] font-medium"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+            >
+              <span className="flex items-center gap-1.5">
+                {archivedDrawerOpen ? (
+                  <ChevronDown size={13} />
+                ) : (
+                  <ChevronRight size={13} />
+                )}
+                <Archive size={13} className="opacity-80" />
+                <span>已归档</span>
+              </span>
+              <span className="wb-tnum text-[11px] opacity-75">
+                {totalArchivedCount}
+              </span>
+            </button>
+
+            {archivedDrawerOpen && (
+              <div className="mt-1 space-y-1">
+                {archivedWorkspaces.map((ws) => (
+                  <div
+                    key={`arch-ws-${ws.projectId}`}
+                    className="group flex items-center justify-between rounded-[14px] px-2.5 py-1.5"
+                    style={{
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                      opacity: 0.85,
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openWorkspaceMenu(e.clientX, e.clientY, ws);
+                    }}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5 text-[12px]">
+                      <Folder size={12} className="shrink-0 opacity-75" />
+                      <span className="truncate">{ws.name}</span>
+                      <span className="wb-tnum shrink-0 text-[10.5px] opacity-70">
+                        ({ws.runs.length + ws.archivedRuns.length})
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        openWorkspaceMenu(rect.right - 8, rect.bottom + 4, ws);
+                      }}
+                      className="m3-interactive flex h-6 w-6 shrink-0 items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                      aria-label={`已归档工作区操作：${ws.name}`}
+                    >
+                      <MoreHorizontal size={13} />
+                    </button>
+                  </div>
+                ))}
+
+                {archivedStandaloneRuns.map(({ run, projectName }) =>
+                  renderSessionRow(run, projectName, true),
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </nav>
 
       {/* Bottom Bar: ONLY HUD & 设置 */}
@@ -293,6 +589,88 @@ export function Sidebar({
           <span>设置</span>
         </button>
       </div>
+
+      {/* M3 Context Menu (Rename / Pin / Mark Unread / Copy > / Archive / Delete) */}
+      <SidebarContextMenu
+        menu={contextMenu}
+        onClose={() => setContextMenu(null)}
+        onRename={(target) => setRenameTarget(target)}
+        onTogglePin={(target) => {
+          if (target.kind === 'run') {
+            void onUpdateRun(target.runId, { pinned: !target.pinned });
+          } else {
+            void onUpdateWorkspace(target.projectId, { pinned: !target.pinned });
+          }
+        }}
+        onToggleUnread={(runId, nextUnread) => {
+          void onUpdateRun(runId, { unread: nextUnread });
+        }}
+        onToggleRunPause={(runId, nextStatus) => {
+          void onUpdateRun(runId, { status: nextStatus });
+        }}
+        onCopy={onCopyText}
+        onToggleArchive={(target) => {
+          if (target.kind === 'run') {
+            void onUpdateRun(target.runId, { archived: !target.archived });
+          } else {
+            void onUpdateWorkspace(target.projectId, {
+              archived: !target.archived,
+            });
+          }
+        }}
+        onDelete={(target) => setDeleteTarget(target)}
+        onNewSessionInWorkspace={(projectId) => onOpenNewSession(projectId)}
+      />
+
+      {/* Rename Modal */}
+      <RenameModal
+        open={renameTarget !== null}
+        title={renameTarget?.kind === 'workspace' ? '重命名工作区' : '重命名会话'}
+        initialValue={
+          renameTarget?.kind === 'workspace'
+            ? renameTarget.name
+            : (renameTarget?.title ?? '')
+        }
+        placeholder={
+          renameTarget?.kind === 'workspace' ? '输入工作区显示名称' : '输入会话标题'
+        }
+        onCancel={() => setRenameTarget(null)}
+        onConfirm={async (nextName) => {
+          if (!renameTarget) return;
+          if (renameTarget.kind === 'run') {
+            await onUpdateRun(renameTarget.runId, { title: nextName });
+          } else {
+            await onUpdateWorkspace(renameTarget.projectId, { name: nextName });
+          }
+          setRenameTarget(null);
+        }}
+      />
+
+      {/* Confirm Delete Modal */}
+      <ConfirmDeleteModal
+        open={deleteTarget !== null}
+        title={
+          deleteTarget?.kind === 'workspace'
+            ? `删除工作区「${deleteTarget.name}」？`
+            : `删除会话「${deleteTarget?.title ?? ''}」？`
+        }
+        description={
+          deleteTarget?.kind === 'workspace'
+            ? `将从白板移除该工作区及其 ${deleteTarget.runCount} 个关联会话记录（不会删除你硬盘上的任何项目源码文件）。`
+            : '将永久删除该会话及其全部消息与协作记录，操作不可撤销。'
+        }
+        confirmLabel={deleteTarget?.kind === 'workspace' ? '移除工作区' : '删除会话'}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          if (deleteTarget.kind === 'run') {
+            await onDeleteRun(deleteTarget.runId);
+          } else {
+            await onDeleteWorkspace(deleteTarget.projectId);
+          }
+          setDeleteTarget(null);
+        }}
+      />
     </aside>
   );
 }

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -18,11 +18,11 @@ import {
   ROLE_ID_REGEX,
   type ClientKind,
   type CreateRoleProfileRequest,
-  type DemoAction,
   type ProviderCapability,
   type RoleProfile,
   type StandaloneSessionInfo,
   type UpdateRoleProfileRequest,
+  type WorkflowPreset,
 } from '@whiteboard/protocol';
 import {
   AgentBotAvatar,
@@ -31,21 +31,28 @@ import {
   simpleRingSpec,
 } from '../hud-bots';
 import {
+  formatCurrencyBalance,
   formatRelativeTime,
+  formatResetCountdown,
   getClientMeta,
   getRoleDisplayName,
   quotaColor,
 } from '../api/format';
 import {
   resizeAvatarFileToDataUrl,
-  type HudEdge,
   type HudPrefs,
   type HudScale,
 } from '../api/hudPrefs';
+import {
+  WorkflowSettingsPanel,
+  type WorkflowPresetDraftInput,
+} from './WorkflowSettingsPanel';
 
-export type SettingsTab = 'roles' | 'usage' | 'appearance' | 'debug';
+export type SettingsTab = 'roles' | 'workflows' | 'usage' | 'appearance' | 'debug';
 
 export interface SettingsViewProps {
+  initialTab?: SettingsTab;
+  workflows: WorkflowPreset[];
   roles: RoleProfile[];
   providers: ProviderCapability[];
   standaloneSessions: StandaloneSessionInfo[];
@@ -54,7 +61,6 @@ export interface SettingsViewProps {
   reducedMotion: boolean;
   hudPrefs: HudPrefs;
   userAvatarUrl: string | null;
-  busyDemoAction: DemoAction | null;
   onThemeChange: (theme: 'dark' | 'light') => void;
   onReducedMotionChange: (reduced: boolean) => void;
   onHudPrefsChange: (next: HudPrefs) => void;
@@ -65,22 +71,23 @@ export interface SettingsViewProps {
   ) => Promise<unknown>;
   onCreateRole: (input: CreateRoleProfileRequest) => Promise<unknown>;
   onDeleteRole: (roleId: string) => Promise<unknown>;
-  onRunDemoAction: (action: DemoAction) => Promise<unknown>;
+  onCreateWorkflow: (input: WorkflowPresetDraftInput) => Promise<unknown>;
+  onUpdateWorkflow: (
+    presetId: string,
+    patch: Omit<WorkflowPresetDraftInput, 'presetId'>,
+  ) => Promise<unknown>;
+  onDeleteWorkflow: (presetId: string) => Promise<unknown>;
+  onResetWorkflow: (presetId: string) => Promise<unknown>;
+  onRefreshModels: () => Promise<unknown>;
+  onRefreshUsage?: () => Promise<unknown>;
 }
 
 const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'roles', label: '角色与模型' },
+  { id: 'workflows', label: '协作流程' },
   { id: 'usage', label: '用量与会话' },
   { id: 'appearance', label: '外观' },
-  { id: 'debug', label: '调试' },
-];
-
-const DEMO_TRIGGERS: Array<{ action: DemoAction; label: string }> = [
-  { action: 'pull', label: '模拟取阅' },
-  { action: 'join', label: '并行汇合' },
-  { action: 'decision', label: '弹出决策' },
-  { action: 'flight', label: '交接消息' },
-  { action: 'timeliness', label: '撤回与覆盖' },
+  { id: 'debug', label: '宿主与调试' },
 ];
 
 const HUD_SCALE_OPTIONS: Array<{ id: HudScale; label: string }> = [
@@ -89,16 +96,11 @@ const HUD_SCALE_OPTIONS: Array<{ id: HudScale; label: string }> = [
   { id: 'lg', label: '大' },
 ];
 
-const HUD_EDGE_OPTIONS: Array<{ id: HudEdge; label: string }> = [
-  { id: 'top', label: '顶部' },
-  { id: 'bottom', label: '底部' },
-  { id: 'left', label: '左侧' },
-  { id: 'right', label: '右侧' },
-];
-
 const RING_SPEC = simpleRingSpec(48, 3.5);
 
 export function SettingsView({
+  initialTab,
+  workflows,
   roles,
   providers,
   standaloneSessions,
@@ -107,7 +109,6 @@ export function SettingsView({
   reducedMotion,
   hudPrefs,
   userAvatarUrl,
-  busyDemoAction,
   onThemeChange,
   onReducedMotionChange,
   onHudPrefsChange,
@@ -115,11 +116,24 @@ export function SettingsView({
   onUpdateRole,
   onCreateRole,
   onDeleteRole,
-  onRunDemoAction,
+  onCreateWorkflow,
+  onUpdateWorkflow,
+  onDeleteWorkflow,
+  onResetWorkflow,
+  onRefreshModels,
+  onRefreshUsage,
 }: SettingsViewProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('roles');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'roles');
   const [busyRoleId, setBusyRoleId] = useState<string | null>(null);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [copiedMcp, setCopiedMcp] = useState(false);
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
 
   // User avatar upload
   const userFileRef = useRef<HTMLInputElement | null>(null);
@@ -136,6 +150,9 @@ export function SettingsView({
   const [newResp, setNewResp] = useState('');
   const [newClient, setNewClient] = useState<ClientKind>('claude');
   const [newModel, setNewModel] = useState<string>('__default__');
+  const [newSandboxMode, setNewSandboxMode] = useState<
+    'workspace-write' | 'read-only'
+  >('workspace-write');
   const [newAvatarUrl, setNewAvatarUrl] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   const [creatingRole, setCreatingRole] = useState(false);
@@ -150,7 +167,7 @@ export function SettingsView({
         whiteboard: {
           command: 'node',
           args: [
-            'f:\\Applications\\whiteboard\\packages\\server\\dist\\cli-mcp.js',
+            'E:\\whiteboard\\release\\Whiteboard\\resources\\server\\whiteboard-mcp.mjs',
           ],
         },
       },
@@ -158,6 +175,15 @@ export function SettingsView({
     null,
     2,
   );
+
+  const handleRefreshModels = async () => {
+    setRefreshingModels(true);
+    try {
+      await onRefreshModels();
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
 
   const handlePatchRole = async (
     roleId: string,
@@ -241,6 +267,7 @@ export function SettingsView({
         responsibilities: resp,
         client: newClient,
         model: newModel === '__default__' ? null : newModel,
+        sandboxMode: newSandboxMode,
         avatarUrl: newAvatarUrl,
         enabled: true,
       });
@@ -248,6 +275,7 @@ export function SettingsView({
         setNewRoleId('');
         setNewTitle('');
         setNewResp('');
+        setNewSandboxMode('workspace-write');
         setNewAvatarUrl(null);
         setShowCreateForm(false);
       }
@@ -630,6 +658,27 @@ export function SettingsView({
                           </option>
                         ))}
                       </select>
+
+                      <select
+                        aria-label="新角色沙箱权限"
+                        value={newSandboxMode}
+                        onChange={(e) =>
+                          setNewSandboxMode(
+                            e.target.value as 'workspace-write' | 'read-only',
+                          )
+                        }
+                        className="h-9 border px-2 text-[12px]"
+                        style={{
+                          borderRadius: '10px',
+                          backgroundColor:
+                            'var(--md-sys-color-surface-container)',
+                          borderColor: 'var(--md-sys-color-outline-variant)',
+                          color: 'var(--md-sys-color-on-surface)',
+                        }}
+                      >
+                        <option value="workspace-write">工作区读写</option>
+                        <option value="read-only">只读沙箱</option>
+                      </select>
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -846,10 +895,9 @@ export function SettingsView({
                                 );
                                 void handlePatchRole(role.roleId, {
                                   client: nextClient,
-                                  model:
-                                    nextClient === 'codex'
-                                      ? null
-                                      : nextProv?.defaultModel ?? null,
+                                  model: nextProv?.requiresHoldConfirmForCustomModel
+                                    ? null
+                                    : (nextProv?.defaultModel ?? null),
                                 });
                               }}
                               className="h-9 border px-2.5 text-[12.5px]"
@@ -898,6 +946,39 @@ export function SettingsView({
                                   {m.quota ? ` (${m.quota.left}%)` : ''}
                                 </option>
                               ))}
+                            </select>
+
+                            <select
+                              aria-label={`${role.roleId} 沙箱权限`}
+                              disabled={isBusy}
+                              value={
+                                role.sandboxMode ??
+                                (role.roleId === 'reviewer' ||
+                                role.roleId === 'fact-checker'
+                                  ? 'read-only'
+                                  : 'workspace-write')
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value as
+                                  | 'workspace-write'
+                                  | 'read-only';
+                                void handlePatchRole(role.roleId, {
+                                  sandboxMode: val,
+                                });
+                              }}
+                              className="h-9 border px-2 text-[12px]"
+                              style={{
+                                borderRadius: '10px',
+                                backgroundColor:
+                                  'var(--md-sys-color-surface-container)',
+                                borderColor:
+                                  'var(--md-sys-color-outline-variant)',
+                                color: 'var(--md-sys-color-on-surface)',
+                              }}
+                              title="沙箱权限：只读适合审查岗位，工作区读写适合研发岗位"
+                            >
+                              <option value="workspace-write">工作区读写</option>
+                              <option value="read-only">只读沙箱</option>
                             </select>
 
                             <M3Switch
@@ -1004,18 +1085,88 @@ export function SettingsView({
             </>
           )}
 
-          {/* TAB 2: 用量与会话 */}
+          {/* TAB 2: 协作流程 */}
+          {activeTab === 'workflows' && (
+            <WorkflowSettingsPanel
+              workflows={workflows}
+              roles={roles}
+              providers={providers}
+              theme={theme}
+              onCreateWorkflow={onCreateWorkflow}
+              onUpdateWorkflow={onUpdateWorkflow}
+              onDeleteWorkflow={onDeleteWorkflow}
+              onResetWorkflow={onResetWorkflow}
+            />
+          )}
+
+          {/* TAB 3: 用量与会话 */}
           {activeTab === 'usage' && (
             <>
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div
+                    className="text-[13.5px] font-medium"
+                    style={{ color: 'var(--md-sys-color-on-surface)' }}
+                  >
+                    各平台实时用量与余额
+                  </div>
+                  <div
+                    className="mt-0.5 text-[12px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    直接读取本机已登录的 Codex、Antigravity、Claude Code 与 DeepSeek 真实窗口配额与 API 余额
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={refreshingUsage}
+                  data-testid="refresh-usage-btn"
+                  onClick={async () => {
+                    setRefreshingUsage(true);
+                    try {
+                      if (onRefreshUsage) {
+                        await onRefreshUsage();
+                      } else {
+                        await onRefreshModels();
+                      }
+                    } finally {
+                      setRefreshingUsage(false);
+                    }
+                  }}
+                  className="m3-interactive inline-flex h-8 shrink-0 items-center gap-1.5 px-3 text-[12px] font-medium disabled:opacity-50"
+                  style={{
+                    borderRadius: '16px',
+                    backgroundColor: 'var(--md-sys-color-secondary-container)',
+                    color: 'var(--md-sys-color-on-secondary-container)',
+                  }}
+                >
+                  {refreshingUsage ? (
+                    <Loader2 size={13} className="wb-animate-spin" />
+                  ) : (
+                    <RotateCcw size={13} />
+                  )}
+                  <span>{refreshingUsage ? '刷新中…' : '刷新用量'}</span>
+                </button>
+              </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {providers.map((p) => {
                   const meta = getClientMeta(p.client);
-                  const left = p.quota?.left ?? 100;
-                  const used = Math.max(0, Math.min(100, 100 - left));
+                  const usage = p.usage;
+                  const windows = usage?.windows ?? [];
+                  const billing = usage?.billing ?? [];
+                  const hasQuota = p.quota !== undefined;
+                  const left = hasQuota
+                    ? Math.max(0, Math.min(100, Math.round(p.quota!.left)))
+                    : null;
+                  const used =
+                    left !== null ? Math.max(0, Math.min(100, 100 - left)) : 0;
+                  const primaryBilling = billing[0];
+
                   return (
                     <div
                       key={p.client}
-                      className="flex items-center justify-between gap-4 border p-4"
+                      className="space-y-3 border p-4"
                       style={{
                         borderRadius: '20px',
                         backgroundColor:
@@ -1023,79 +1174,260 @@ export function SettingsView({
                         borderColor: 'var(--md-sys-color-outline-variant)',
                       }}
                     >
-                      <div className="flex min-w-0 items-center gap-3.5">
-                        <div className="relative flex h-12 w-12 shrink-0 items-center justify-center">
-                          <UsageRing
-                            style="rings"
-                            items={[
-                              {
-                                percent: p.quota ? used : 0,
-                                color: meta.color,
-                              },
-                            ]}
-                            spec={RING_SPEC}
-                            track={ringTrack}
-                            reducedMotion={reducedMotion}
-                          />
-                          <div className="pointer-events-none absolute flex h-8 w-8 items-center justify-center overflow-hidden rounded-full">
-                            <AgentBotAvatar
-                              client={p.client}
-                              size={22}
-                              activity="idle"
-                              light={isLight}
-                              reducedMotion
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex min-w-0 items-center gap-3">
+                          <div className="relative flex h-12 w-12 shrink-0 items-center justify-center">
+                            <UsageRing
+                              style="rings"
+                              items={[
+                                {
+                                  percent: hasQuota ? used : 0,
+                                  color: meta.color,
+                                },
+                              ]}
+                              spec={RING_SPEC}
+                              track={ringTrack}
+                              reducedMotion={reducedMotion}
                             />
+                            <div className="pointer-events-none absolute flex h-8 w-8 items-center justify-center overflow-hidden rounded-full">
+                              <AgentBotAvatar
+                                client={p.client}
+                                size={22}
+                                activity="idle"
+                                light={isLight}
+                                reducedMotion
+                              />
+                            </div>
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="truncate text-[14px] font-medium"
+                                style={{
+                                  color: 'var(--md-sys-color-on-surface)',
+                                }}
+                              >
+                                {p.displayName}
+                              </span>
+                              {usage?.planLabel && (
+                                <span
+                                  className="shrink-0 px-1.5 py-0.5 text-[10px] font-medium"
+                                  style={{
+                                    borderRadius: '6px',
+                                    backgroundColor:
+                                      'var(--md-sys-color-surface-container-high)',
+                                    color:
+                                      'var(--md-sys-color-on-surface-variant)',
+                                  }}
+                                >
+                                  {usage.planLabel}
+                                </span>
+                              )}
+                              {usage?.stale && (
+                                <span
+                                  className="shrink-0 px-1.5 py-0.5 text-[10px]"
+                                  style={{
+                                    borderRadius: '6px',
+                                    backgroundColor:
+                                      'var(--m3-status-waiting-container)',
+                                    color: 'var(--m3-status-waiting)',
+                                  }}
+                                >
+                                  缓存
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              className="wb-mono mt-0.5 truncate text-[11.5px]"
+                              style={{
+                                color:
+                                  'var(--md-sys-color-on-surface-variant)',
+                              }}
+                            >
+                              {usage?.accountLabel || p.defaultModel || '默认通道'}
+                            </div>
+                            {usage?.observedAtMs ? (
+                              <div
+                                className="mt-0.5 text-[10.5px]"
+                                style={{
+                                  color:
+                                    'var(--md-sys-color-on-surface-variant)',
+                                  opacity: 0.8,
+                                }}
+                              >
+                                更新于 {formatRelativeTime(usage.observedAtMs)}
+                              </div>
+                            ) : null}
                           </div>
                         </div>
 
-                        <div className="min-w-0">
+                        <div className="shrink-0 text-right">
                           <div
-                            className="text-[14px] font-medium"
-                            style={{ color: 'var(--md-sys-color-on-surface)' }}
+                            className="wb-mono text-[15px] font-semibold"
+                            style={{
+                              color:
+                                left !== null
+                                  ? quotaColor(left)
+                                  : primaryBilling
+                                    ? primaryBilling.available
+                                      ? 'var(--m3-status-done)'
+                                      : 'var(--md-sys-color-error)'
+                                    : 'var(--md-sys-color-on-surface-variant)',
+                            }}
                           >
-                            {p.displayName}
+                            {left !== null
+                              ? `${left}%`
+                              : primaryBilling
+                                ? formatCurrencyBalance(
+                                    primaryBilling.amount,
+                                    primaryBilling.currency,
+                                  )
+                                : '—'}
                           </div>
                           <div
-                            className="wb-mono mt-0.5 truncate text-[11.5px]"
+                            className="max-w-[116px] truncate text-[11px]"
                             style={{
                               color: 'var(--md-sys-color-on-surface-variant)',
                             }}
+                            title={
+                              left !== null
+                                ? p.quota?.windowLabel || '剩余'
+                                : undefined
+                            }
                           >
-                            {p.defaultModel}
+                            {left !== null
+                              ? p.quota?.windowLabel || '剩余'
+                              : primaryBilling
+                                ? '余额'
+                                : p.available
+                                  ? '无配额'
+                                  : '未连接'}
                           </div>
-                          {p.quota && (
-                            <div
-                              className="mt-0.5 text-[11px]"
-                              style={{
-                                color: 'var(--md-sys-color-on-surface-variant)',
-                              }}
-                            >
-                              {p.quota.resetsAt} 后重置
-                            </div>
-                          )}
                         </div>
                       </div>
 
-                      <div className="shrink-0 text-right">
+                      {/* Real multi-window breakdown */}
+                      {windows.length > 0 && (
                         <div
-                          className="wb-mono text-[15px] font-semibold"
+                          className="space-y-2 border-t pt-2.5"
                           style={{
-                            color: p.quota
-                              ? quotaColor(left)
-                              : 'var(--md-sys-color-on-surface-variant)',
+                            borderColor: 'var(--md-sys-color-outline-variant)',
                           }}
                         >
-                          {p.quota ? `${left}%` : '可用'}
+                          {windows.map((win) => {
+                            const wLeft = Math.max(
+                              0,
+                              Math.min(100, Math.round(win.leftPercent)),
+                            );
+                            const resetStr = formatResetCountdown(win.resetsAt);
+                            return (
+                              <div
+                                key={win.id}
+                                style={{ opacity: win.disabled ? 0.55 : 1 }}
+                              >
+                                <div className="mb-1 flex items-center justify-between gap-2 text-[11px]">
+                                  <span
+                                    className="truncate"
+                                    style={{
+                                      color:
+                                        'var(--md-sys-color-on-surface-variant)',
+                                    }}
+                                  >
+                                    {win.shortLabel || win.label}
+                                  </span>
+                                  <span className="wb-mono shrink-0 flex items-center gap-1.5">
+                                    {resetStr && (
+                                      <span
+                                        style={{
+                                          color:
+                                            'var(--md-sys-color-on-surface-variant)',
+                                        }}
+                                      >
+                                        {resetStr}
+                                      </span>
+                                    )}
+                                    <span
+                                      className="font-semibold"
+                                      style={{
+                                        color: win.disabled
+                                          ? 'var(--md-sys-color-on-surface-variant)'
+                                          : quotaColor(wLeft),
+                                      }}
+                                    >
+                                      {win.disabled ? '暂停' : `${wLeft}%`}
+                                    </span>
+                                  </span>
+                                </div>
+                                <div
+                                  className="h-1.5 w-full overflow-hidden rounded-full"
+                                  style={{
+                                    backgroundColor:
+                                      'var(--md-sys-color-surface-container-highest)',
+                                  }}
+                                >
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${win.disabled ? 0 : wLeft}%`,
+                                      backgroundColor: quotaColor(wLeft),
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
+                      )}
+
+                      {/* API Billing rows */}
+                      {billing.length > 0 && (
                         <div
-                          className="text-[11px]"
+                          className="space-y-1.5 border-t pt-2.5"
+                          style={{
+                            borderColor: 'var(--md-sys-color-outline-variant)',
+                          }}
+                        >
+                          {billing.map((row) => (
+                            <div
+                              key={row.id}
+                              className="flex items-center justify-between gap-2 text-[12px]"
+                            >
+                              <span
+                                className="truncate"
+                                style={{
+                                  color:
+                                    'var(--md-sys-color-on-surface-variant)',
+                                }}
+                              >
+                                {row.label}
+                              </span>
+                              <span
+                                className="wb-mono shrink-0 font-semibold"
+                                style={{
+                                  color: row.available
+                                    ? 'var(--m3-status-done)'
+                                    : 'var(--md-sys-color-error)',
+                                }}
+                              >
+                                {formatCurrencyBalance(row.amount, row.currency)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Honest status notice */}
+                      {usage?.notice && (
+                        <div
+                          className="text-[11px] leading-snug"
                           style={{
                             color: 'var(--md-sys-color-on-surface-variant)',
                           }}
                         >
-                          {p.quota ? '剩余' : '本地'}
+                          {usage.notice}
                         </div>
-                      </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1199,7 +1531,7 @@ export function SettingsView({
             </>
           )}
 
-          {/* TAB 3: 外观 (+ HUD 悬浮窗大小与边缘吸附) */}
+          {/* TAB 3: 外观 (+ HUD 悬浮窗大小) */}
           {activeTab === 'appearance' && (
             <>
               <section
@@ -1305,9 +1637,9 @@ export function SettingsView({
                 </div>
               </section>
 
-              {/* HUD 悬浮窗大小与边缘吸附 */}
+              {/* HUD 悬浮窗大小（贴边方向与位置直接在屏幕上拖动调节） */}
               <section
-                className="space-y-5 border p-5"
+                className="space-y-4 border p-5"
                 style={{
                   borderRadius: '20px',
                   backgroundColor: 'var(--md-sys-color-surface-container-low)',
@@ -1315,21 +1647,13 @@ export function SettingsView({
                 }}
                 data-testid="hud-prefs-section"
               >
-                <div
-                  className="text-[14px] font-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface)' }}
-                >
-                  HUD 悬浮窗
-                </div>
-
-                {/* 悬浮窗大小 */}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div
-                      className="text-[13.5px] font-medium"
+                      className="text-[14px] font-medium"
                       style={{ color: 'var(--md-sys-color-on-surface)' }}
                     >
-                      悬浮窗大小
+                      HUD 悬浮窗大小
                     </div>
                     <div
                       className="mt-0.5 text-[12px]"
@@ -1337,7 +1661,7 @@ export function SettingsView({
                         color: 'var(--md-sys-color-on-surface-variant)',
                       }}
                     >
-                      调整悬浮条与图标环的整体比例
+                      调整悬浮条与图标环的整体比例；屏幕贴边与横竖排方向可直接在屏幕上拖动调整
                     </div>
                   </div>
 
@@ -1375,63 +1699,11 @@ export function SettingsView({
                     })}
                   </div>
                 </div>
-
-                {/* 屏幕边缘吸附 */}
-                <div
-                  className="border-t pt-4"
-                  style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
-                >
-                  <div
-                    className="text-[13.5px] font-medium"
-                    style={{ color: 'var(--md-sys-color-on-surface)' }}
-                  >
-                    屏幕边缘吸附
-                  </div>
-                  <div
-                    className="mt-0.5 mb-2.5 text-[12px]"
-                    style={{
-                      color: 'var(--md-sys-color-on-surface-variant)',
-                    }}
-                  >
-                    拖动悬浮窗靠近左右边缘自动切换为竖列，靠近顶部或底部自动切换为横排；双击悬浮窗可展开主窗口
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                    {HUD_EDGE_OPTIONS.map((opt) => {
-                      const active = hudPrefs.edge === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          data-testid={`hud-edge-${opt.id}`}
-                          onClick={() =>
-                            onHudPrefsChange({ ...hudPrefs, edge: opt.id })
-                          }
-                          className="m3-interactive flex h-10 items-center justify-center gap-1.5 border text-[13px] font-medium"
-                          style={{
-                            borderRadius: '14px',
-                            backgroundColor: active
-                              ? 'var(--md-sys-color-secondary-container)'
-                              : 'var(--md-sys-color-surface-container)',
-                            borderColor: active
-                              ? 'var(--md-sys-color-primary)'
-                              : 'transparent',
-                            color: active
-                              ? 'var(--md-sys-color-on-secondary-container)'
-                              : 'var(--md-sys-color-on-surface)',
-                          }}
-                        >
-                          {active && <Check size={14} />}
-                          <span>{opt.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
               </section>
             </>
           )}
 
-          {/* TAB 4: 调试 */}
+          {/* TAB 4: 宿主与调试 */}
           {activeTab === 'debug' && (
             <>
               <section
@@ -1442,53 +1714,85 @@ export function SettingsView({
                   borderColor: 'var(--md-sys-color-outline-variant)',
                 }}
               >
-                <div
-                  className="text-[13.5px] font-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface)' }}
-                >
-                  演示事件触发
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {DEMO_TRIGGERS.map((item) => {
-                    const isBusy = busyDemoAction === item.action;
-                    return (
-                      <button
-                        key={item.action}
-                        type="button"
-                        data-testid={`debug-demo-${item.action}`}
-                        disabled={busyDemoAction !== null}
-                        onClick={() => void onRunDemoAction(item.action)}
-                        className="m3-interactive inline-flex h-9 items-center gap-1.5 px-3.5 text-[12.5px] font-medium disabled:opacity-50"
-                        style={{
-                          borderRadius: '18px',
-                          backgroundColor:
-                            'var(--md-sys-color-surface-container-high)',
-                          color: 'var(--md-sys-color-on-surface)',
-                        }}
-                      >
-                        {isBusy && (
-                          <Loader2 size={13} className="wb-animate-spin" />
-                        )}
-                        <span>{item.label}</span>
-                      </button>
-                    );
-                  })}
-
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div
+                      className="text-[13.5px] font-medium"
+                      style={{ color: 'var(--md-sys-color-on-surface)' }}
+                    >
+                      本机宿主原生驱动（零全局 MCP）
+                    </div>
+                    <div
+                      className="mt-0.5 text-[12px]"
+                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    >
+                      白板直接驱动本机 Codex / Antigravity 等原生协议进程，无需在客户端全局安装任何插件。
+                    </div>
+                  </div>
                   <button
                     type="button"
-                    data-testid="debug-demo-reset"
-                    disabled={busyDemoAction !== null}
-                    onClick={() => void onRunDemoAction('reset')}
-                    className="m3-interactive inline-flex h-9 items-center gap-1.5 border px-3.5 text-[12.5px] font-medium disabled:opacity-50"
+                    disabled={refreshingModels}
+                    onClick={() => void handleRefreshModels()}
+                    className="m3-interactive inline-flex h-8 shrink-0 items-center gap-1.5 px-3 text-[12px] font-medium disabled:opacity-50"
                     style={{
-                      borderRadius: '18px',
-                      borderColor: 'var(--md-sys-color-outline-variant)',
-                      color: 'var(--md-sys-color-on-surface-variant)',
+                      borderRadius: '16px',
+                      backgroundColor:
+                        'var(--md-sys-color-secondary-container)',
+                      color: 'var(--md-sys-color-on-secondary-container)',
                     }}
                   >
-                    <RotateCcw size={13} />
-                    <span>重置演示</span>
+                    {refreshingModels ? (
+                      <Loader2 size={13} className="wb-animate-spin" />
+                    ) : (
+                      <RotateCcw size={13} />
+                    )}
+                    <span>{refreshingModels ? '探测中…' : '刷新本机模型'}</span>
                   </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {providers.slice(0, 4).map((prov) => (
+                    <div
+                      key={prov.client}
+                      className="flex items-center justify-between gap-2 border px-3.5 py-2.5"
+                      style={{
+                        borderRadius: '14px',
+                        backgroundColor: 'var(--md-sys-color-surface-container)',
+                        borderColor: 'var(--md-sys-color-outline-variant)',
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <div
+                          className="text-[13px] font-medium"
+                          style={{ color: 'var(--md-sys-color-on-surface)' }}
+                        >
+                          {prov.displayName}
+                        </div>
+                        <div
+                          className="wb-mono truncate text-[11px]"
+                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                        >
+                          {prov.available
+                            ? `${prov.models.length} 个模型 · 默认 ${prov.defaultModel || 'client'}`
+                            : prov.availabilityReason || '未就绪'}
+                        </div>
+                      </div>
+                      <span
+                        className="shrink-0 px-2 py-0.5 text-[11px] font-medium"
+                        style={{
+                          borderRadius: '10px',
+                          backgroundColor: prov.available
+                            ? 'var(--m3-status-done-container)'
+                            : 'var(--md-sys-color-surface-container-high)',
+                          color: prov.available
+                            ? 'var(--m3-status-done)'
+                            : 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {prov.available ? '已就绪' : '未连接'}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </section>
 
@@ -1505,7 +1809,7 @@ export function SettingsView({
                     className="text-[13.5px] font-medium"
                     style={{ color: 'var(--md-sys-color-on-surface)' }}
                   >
-                    MCP 配置与数据路径
+                    数据路径与可选单会话 MCP
                   </span>
                   <button
                     type="button"
@@ -1519,7 +1823,7 @@ export function SettingsView({
                     }}
                   >
                     {copiedMcp ? <Check size={13} /> : <Copy size={13} />}
-                    <span>{copiedMcp ? '已复制' : '复制配置'}</span>
+                    <span>{copiedMcp ? '已复制' : '复制可选配置'}</span>
                   </button>
                 </div>
 

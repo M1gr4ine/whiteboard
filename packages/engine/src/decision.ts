@@ -6,6 +6,11 @@ import { BoardEngineError, type BoardEngine } from './engine.js';
 import { formatDoorbellText } from './doorbell.js';
 import { hashCallParams, type OutboxRecord, type StoredBoardPost } from './store.js';
 import { analyzeSupersedeChains, enrichPostForView } from './timeliness.js';
+import { resolveSwarmCoordinatorRoleId } from './workflow.js';
+
+function allowsFreeformOnlyAnswer(spec: BoardDecisionSpec): boolean {
+  return !spec.category || spec.category === 'ambiguity' || spec.category === 'user_gate';
+}
 
 function validateAnswer(spec: BoardDecisionSpec, req: AnswerCardRequest): void {
   const ids = req.selectedOptionIds;
@@ -13,7 +18,7 @@ function validateAnswer(spec: BoardDecisionSpec, req: AnswerCardRequest): void {
   const allowed = new Set(spec.options.map(option => option.id));
   if (!Array.isArray(ids) || ids.some(id => !allowed.has(id)) || new Set(ids).size !== ids.length ||
       (!spec.multiSelect && ids.length > 1) || (text && spec.freeformAllowed === false) ||
-      (!ids.length && (!text || (spec.category && spec.category !== 'ambiguity')))) {
+      (!ids.length && (!text || !allowsFreeformOnlyAnswer(spec)))) {
     throw new BoardEngineError('INVALID_ARGUMENT', 'Invalid decision option selection or freeform answer');
   }
 }
@@ -61,19 +66,22 @@ export function answerDecision(engine: BoardEngine, req: AnswerCardRequest): Ans
     }
     const members = store.listMembers(runId);
     const labels = spec.options.filter(o=>req.selectedOptionIds.includes(o.id)).map(o=>o.label);
+    const decisionText = labels.length > 0
+      ? [labels.join('、'), resolution.freeformText].filter(Boolean).join(' ')
+      : (resolution.freeformText ?? '');
     const mentions = members.some(m=>m.roleId===card.authorRole) ? ['@'+card.authorRole] : [];
     const reply: StoredBoardPost = {
       runId,seq:replySeq,globalRevision,stageEpoch:run.stageEpoch,rootSeq:replySeq,replyToSeq:seq,
       supersedesSeq:null,supersededBySeq:null,authorRole:'user',authorKey:'user',kind:'note',statusTag:null,
       decision:null,attachments:[],status:'active',priorStatus:null,retractedAtMs:null,expiresAtMs:null,
       expireAfterStageId:null,expireAfterStageEpoch:null,callId:req.callId ?? null,createdAtMs:now,updatedAtMs:now,
-      mentions,body:[mentions.join(' '),`已拍板 #${seq}：${labels.join('、')}`,resolution.freeformText].filter(Boolean).join(' '),
+      mentions,body:[mentions.join(' '),`已拍板 #${seq}：${decisionText}`].filter(Boolean).join(' '),
     };
     store.insertPost(reply);
     const posts = store.listPosts(runId);
     const analysis = analyzeSupersedeChains(posts);
     const remaining = posts.some(p=>p.kind==='decision' && p.stageEpoch===run.stageEpoch && analysis.isLiveLeaf(p) && p.decision && !p.decision.resolution);
-    const patch: Partial<BoardRun> = {nextSeq:replySeq+1,autonomousWakesSinceUser:0,updatedAtMs:now};
+    const patch: Partial<BoardRun> = {nextSeq:replySeq+1,autonomousWakesSinceUser:0,unread:false,updatedAtMs:now};
     const targets = new Set<string>();
     const pause = (spec.category==='turn_budget' || spec.category==='hold_confirm') &&
       req.selectedOptionIds.some(id=>id==='pause-run' || id==='pause-reconfigure');
@@ -95,23 +103,31 @@ export function answerDecision(engine: BoardEngine, req: AnswerCardRequest): Ans
       }
       const gate = deferred.map(row=>analysis.bySeq.get(Number(row.seq))?.decision).find(d=>d?.category==='user_gate');
       if (gate) {
-        const stages=store.getWorkflowPreset(run.presetId)!.stages;
+        const preset=store.getRunPreset(runId)!;
+        const stages=preset.stages;
         const index=stages.findIndex(stage=>stage.id===run.currentStageId);
         if(index<0) throw new BoardEngineError('STALE_STAGE','Workflow stage no longer exists');
         const choices=gate.resolution!.selectedOptionIds;
-        const next=choices.includes('request-rework') ? stages[index] : stages[index+1];
+        const rework=choices.includes('request-rework') || (choices.length===0 && Boolean(gate.resolution!.freeformText));
+        const next=rework ? stages[index] : (preset.mode==='swarm' ? undefined : stages[index+1]);
         patch.currentStageId=next?.id ?? null;
         patch.stageEpoch=run.stageEpoch+1;
         patch.stageStartedSeq=replySeq;
         patch.status=next?'running':'completed';
         targets.clear();
-        for(const role of next?.roleIds ?? []) targets.add(role);
+        if (next) {
+          const nextRoles = preset.mode==='swarm'
+            ? [resolveSwarmCoordinatorRoleId(preset, members)].filter((r): r is string => Boolean(r))
+            : next.roleIds;
+          for(const role of nextRoles) targets.add(role);
+        }
       }
       store.db.prepare('DELETE FROM board_deferred_decisions WHERE run_id=? AND stage_epoch=?').run(runId,run.stageEpoch);
     }
     const updated=store.updateRun(runId,patch);
     const replyPost=enrichPostForView(reply,members,analysis);
     const stamp=(event:BoardDeltaEvent)=>events.push(store.appendChange(runId,event,now));
+    stamp({type:'RunUpdated',globalRevision,timestampMs:now,runId,run:updated});
     stamp({type:'DecisionResolved',globalRevision,timestampMs:now,runId,seq,decisionId:spec.decisionId,resolution,replyPost});
     stamp({type:'PostCreated',globalRevision,timestampMs:now,runId,post:replyPost});
     if(updated.stageEpoch!==run.stageEpoch) stamp({type:'StageAdvanced',globalRevision,timestampMs:now,runId,fromStageId:run.currentStageId,

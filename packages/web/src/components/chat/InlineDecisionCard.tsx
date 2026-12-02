@@ -46,6 +46,21 @@ export function InlineDecisionCard({
   const resolution = decision.resolution;
   const isResolved = Boolean(resolution);
   const chosenSet = new Set(resolution?.selectedOptionIds ?? []);
+  const allowsFreeformOnly =
+    !decision.category ||
+    decision.category === 'ambiguity' ||
+    decision.category === 'user_gate';
+  const showConfirmButton = Boolean(
+    decision.multiSelect || (decision.freeformAllowed && allowsFreeformOnly),
+  );
+  const canSubmitFooter =
+    selectedIds.length > 0 ||
+    Boolean(decision.freeformAllowed && allowsFreeformOnly && freeform.trim());
+  const freeformPlaceholder = !allowsFreeformOnly
+    ? '补充说明（可选，填写后点击上方选项提交）'
+    : decision.category === 'user_gate'
+      ? '直接输入修改意见或继续指令…'
+      : '补充说明或直接输入回复…';
 
   const chosenLabels = decision.options
     .filter((o) => chosenSet.has(o.id))
@@ -316,13 +331,14 @@ export function InlineDecisionCard({
               onKeyDown={(e) => {
                 if (
                   e.key === 'Enter' &&
-                  (freeform.trim() || selectedIds.length > 0)
+                  !e.nativeEvent.isComposing &&
+                  canSubmitFooter
                 ) {
                   e.preventDefault();
                   void submitAnswer(selectedIds, '__freeform__');
                 }
               }}
-              placeholder="补充说明…"
+              placeholder={freeformPlaceholder}
               className="wb-plain-input flex-1 rounded-[12px] px-3 py-2 text-[13px] outline-none focus:outline-none focus-visible:outline-none"
               style={{
                 backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
@@ -339,21 +355,20 @@ export function InlineDecisionCard({
             />
           ) : null}
 
-          <button
-            type="button"
-            disabled={
-              Boolean(submittingKey) ||
-              (selectedIds.length === 0 && !freeform.trim())
-            }
-            onClick={() => void submitAnswer(selectedIds, '__confirm__')}
-            className="m3-interactive shrink-0 rounded-[18px] px-4 py-2 text-[13px] font-medium disabled:opacity-40"
-            style={{
-              backgroundColor: 'var(--md-sys-color-primary)',
-              color: 'var(--md-sys-color-on-primary)',
-            }}
-          >
-            {submittingKey ? '提交中…' : '确认'}
-          </button>
+          {showConfirmButton ? (
+            <button
+              type="button"
+              disabled={Boolean(submittingKey) || !canSubmitFooter}
+              onClick={() => void submitAnswer(selectedIds, '__confirm__')}
+              className="m3-interactive shrink-0 rounded-[18px] px-4 py-2 text-[13px] font-medium disabled:opacity-40"
+              style={{
+                backgroundColor: 'var(--md-sys-color-primary)',
+                color: 'var(--md-sys-color-on-primary)',
+              }}
+            >
+              {submittingKey ? '提交中…' : '确认'}
+            </button>
+          ) : null}
         </div>
       ) : null}
 

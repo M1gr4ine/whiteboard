@@ -332,12 +332,16 @@ export function isRelevantPostForRole(
   post: StoredBoardPost,
   roleId: string,
   analysis: SupersedeChainAnalysis,
+  swarmCoordinatorRoleId?: string | null,
 ): boolean {
   if (!analysis.isLiveLeaf(post)) {
     return false;
   }
   if (post.authorRole === roleId) {
     return false;
+  }
+  if (swarmCoordinatorRoleId && roleId === swarmCoordinatorRoleId) {
+    return true;
   }
   if (post.authorRole === 'user' || post.authorRole === 'system') {
     return true;
@@ -357,6 +361,7 @@ export function collectUnreadRelevantPosts(
   members: BoardRunMember[],
   member: Pick<BoardRunMember, 'roleId' | 'lastPulledSeq' | 'pointPulledSeqs'>,
   analysis: SupersedeChainAnalysis,
+  swarmCoordinatorRoleId?: string | null,
 ): BoardPost[] {
   const threshold = member.lastPulledSeq;
   const pointSet = new Set(member.pointPulledSeqs);
@@ -369,7 +374,7 @@ export function collectUnreadRelevantPosts(
     if (pointSet.has(post.seq)) {
       continue;
     }
-    if (!isRelevantPostForRole(post, member.roleId, analysis)) {
+    if (!isRelevantPostForRole(post, member.roleId, analysis, swarmCoordinatorRoleId)) {
       continue;
     }
     const supersedesPulledSeq = analysis.findPulledAncestorSeq(

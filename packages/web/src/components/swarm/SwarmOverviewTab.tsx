@@ -1,0 +1,921 @@
+import { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  AtSign,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  CircleDashed,
+  ExternalLink,
+  RefreshCw,
+} from 'lucide-react';
+import {
+  formatTokensShort,
+  type BoardPost,
+  type ProviderCapability,
+  type RoleProfile,
+  type RunDetail,
+} from '@whiteboard/protocol';
+import { AgentBotAvatar } from '../../hud-bots';
+import {
+  getEffectiveModelLabel,
+  getRoleDisplayName,
+} from '../../api/format';
+import {
+  cleanHumanBriefText,
+  getMemberBotActivity,
+  getMemberStatusLabel,
+  getRoleAvatarUrl,
+} from '../chat/chatUtils';
+import {
+  deriveThreadGroups,
+  getGroupStatusLabel,
+  getMemberDotStatus,
+  SquareBotAvatar,
+  summarizePostBody,
+  type DerivedThreadGroup,
+  type FlightDeltaEvent,
+} from './swarmTypes';
+
+export interface SwarmOverviewTabProps {
+  runDetail: RunDetail;
+  roles: RoleProfile[];
+  providers: ProviderCapability[];
+  flightEvents: FlightDeltaEvent[];
+  theme: 'dark' | 'light';
+  reducedMotion: boolean;
+  onOpenThreadInBoard: (group: DerivedThreadGroup) => void;
+  onOpenAllBoard: () => void;
+  onSelectSeq?: (seq: number) => void;
+  onMentionRole?: (roleId: string) => void;
+  onRetryMember?: (roleId: string) => void;
+}
+
+export function SwarmOverviewTab({
+  runDetail,
+  roles,
+  providers,
+  flightEvents,
+  theme,
+  reducedMotion,
+  onOpenThreadInBoard,
+  onOpenAllBoard,
+  onSelectSeq,
+  onMentionRole,
+  onRetryMember,
+}: SwarmOverviewTabProps) {
+  const isLight = theme === 'light';
+  const { run, preset, members, posts } = runDetail;
+  const isSwarm = preset?.mode === 'swarm';
+
+  const [goalExpanded, setGoalExpanded] = useState(false);
+  const [tasksExpanded, setTasksExpanded] = useState(false);
+  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+
+  const coordinatorRoleId =
+    preset?.coordinatorRoleId ?? members[0]?.roleId ?? 'tech-lead';
+
+  const memberMap = useMemo(
+    () => new Map(members.map((m) => [m.roleId, m])),
+    [members],
+  );
+  const roleMap = useMemo(
+    () => new Map(roles.map((r) => [r.roleId, r])),
+    [roles],
+  );
+
+  const specPost = useMemo(
+    () => posts.find((p) => p.kind === 'spec' || p.seq === 1) ?? null,
+    [posts],
+  );
+  const specText = useMemo(
+    () => (specPost ? cleanHumanBriefText(specPost.body) : ''),
+    [specPost],
+  );
+
+  const latestPostByRole = useMemo(() => {
+    const map = new Map<string, BoardPost>();
+    for (const p of posts) {
+      if (
+        p.seq > 1 &&
+        !p.isDeadChain &&
+        p.supersededBySeq === null &&
+        (p.status === 'active' || p.status === 'edited')
+      ) {
+        map.set(p.authorRole, p);
+      }
+    }
+    return map;
+  }, [posts]);
+
+  const threads = useMemo(
+    () => deriveThreadGroups(runDetail, roles),
+    [runDetail, roles],
+  );
+
+  const doneThreadCount = useMemo(
+    () => threads.filter((t) => t.status === 'done').length,
+    [threads],
+  );
+
+  const workingCount = useMemo(
+    () =>
+      members.filter((m) => getMemberBotActivity(m, runDetail) === 'working')
+        .length,
+    [members, runDetail],
+  );
+
+  const coordinatorMember =
+    memberMap.get(coordinatorRoleId) ?? members[0] ?? null;
+
+  // Sort team tiles: woken/active members first, standby members after
+  const teamMembers = useMemo(() => {
+    const rest = members.filter((m) => m.roleId !== coordinatorMember?.roleId);
+    return [...rest].sort((a, b) => {
+      const aActive =
+        a.materialization !== 'standby' || latestPostByRole.has(a.roleId)
+          ? 0
+          : 1;
+      const bActive =
+        b.materialization !== 'standby' || latestPostByRole.has(b.roleId)
+          ? 0
+          : 1;
+      return aActive - bActive;
+    });
+  }, [members, coordinatorMember, latestPostByRole]);
+
+  // Mini 2x2 bots for the "All" tile
+  const allTileMembers = useMemo(() => {
+    const ordered = [
+      ...(coordinatorMember ? [coordinatorMember] : []),
+      ...teamMembers,
+    ];
+    return ordered.slice(0, 4);
+  }, [coordinatorMember, teamMembers]);
+
+  // Recent live flight / handoff items for expandable task summary
+  const recentFlows = useMemo(() => {
+    const live = flightEvents
+      .filter((f) => f.runId === run.runId)
+      .slice(-3)
+      .map((f) => ({
+        key: `fl-${f.flightId}`,
+        from: f.fromRoleId,
+        to: f.toRoleId,
+        seq: f.fromPostSeq,
+        live: true,
+      }));
+    if (live.length > 0) return live;
+
+    const items: Array<{
+      key: string;
+      from: string;
+      to: string;
+      seq: number;
+      live: boolean;
+    }> = [];
+    for (let i = posts.length - 1; i >= 0 && items.length < 3; i--) {
+      const p = posts[i];
+      if (p.seq <= 1 || p.isDeadChain || p.status === 'retracted') continue;
+      for (const m of p.mentions) {
+        if (!m.startsWith('@')) continue;
+        const to = m.slice(1).toLowerCase();
+        if (to !== p.authorRole && memberMap.has(to)) {
+          items.push({
+            key: `hp-${p.seq}-${to}`,
+            from: p.authorRole,
+            to,
+            seq: p.seq,
+            live: false,
+          });
+          if (items.length >= 3) break;
+        }
+      }
+    }
+    return items;
+  }, [flightEvents, run.runId, posts, memberMap]);
+
+  const selectedMember = selectedRoleId
+    ? memberMap.get(selectedRoleId) ?? null
+    : null;
+  const selectedProfile = selectedRoleId
+    ? roleMap.get(selectedRoleId) ?? null
+    : null;
+  const selectedLatestPost = selectedRoleId
+    ? latestPostByRole.get(selectedRoleId) ?? null
+    : null;
+
+  const goalHeadline = run.swarmPlan?.goal || run.title;
+  const showGoalSubtitle =
+    Boolean(specText) && specText.trim() !== goalHeadline.trim();
+  const isGoalExpandable = specText.length > 90 || specText.includes('\n');
+
+  const allDone =
+    (threads.length > 0 && doneThreadCount === threads.length) ||
+    run.status === 'completed';
+
+  return (
+    <div
+      data-testid="swarm-overview-tab"
+      className="flex-1 overflow-y-auto px-4 pb-6 pt-3.5 space-y-3"
+    >
+      {/* 1. GOAL Card */}
+      <div
+        className="rounded-[12px] border px-4 py-3.5"
+        style={{
+          backgroundColor: 'var(--md-sys-color-surface-container)',
+          borderColor: 'var(--md-sys-color-outline-variant)',
+        }}
+      >
+        <div
+          className="text-[10.5px] font-semibold uppercase tracking-[0.08em]"
+          style={{
+            color: 'var(--md-sys-color-on-surface-variant)',
+            opacity: 0.78,
+          }}
+        >
+          目标
+        </div>
+        <div
+          className="mt-1 text-[14px] font-semibold leading-snug"
+          style={{ color: 'var(--md-sys-color-on-surface)' }}
+        >
+          {goalHeadline}
+        </div>
+        {showGoalSubtitle && (
+          <div className="mt-1">
+            <p
+              onClick={
+                isGoalExpandable ? () => setGoalExpanded((v) => !v) : undefined
+              }
+              className={`text-[12.5px] leading-relaxed whitespace-pre-wrap ${
+                !goalExpanded ? 'line-clamp-2' : ''
+              } ${isGoalExpandable ? 'cursor-pointer' : ''}`}
+              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+            >
+              {specText}
+            </p>
+            {isGoalExpandable && (
+              <button
+                type="button"
+                onClick={() => setGoalExpanded((v) => !v)}
+                className="mt-1 text-[11.5px] font-medium"
+                style={{ color: 'var(--md-sys-color-primary)' }}
+              >
+                {goalExpanded ? '收起详情' : '展开完整目标'}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 2. Tasks Progress Summary Accordion */}
+      <div
+        className="rounded-[12px] border"
+        style={{
+          backgroundColor: 'var(--md-sys-color-surface-container)',
+          borderColor: 'var(--md-sys-color-outline-variant)',
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => setTasksExpanded((v) => !v)}
+          className="m3-interactive flex w-full items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-2.5 text-left"
+        >
+          <span className="flex min-w-0 items-center gap-2 text-[12.5px]">
+            {allDone ? (
+              <CheckCircle2
+                size={15}
+                className="shrink-0"
+                style={{ color: 'var(--m3-status-done)' }}
+              />
+            ) : workingCount > 0 ? (
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  reducedMotion ? '' : 'wb-animate-breathe'
+                }`}
+                style={{ backgroundColor: 'var(--md-sys-color-primary)' }}
+              />
+            ) : (
+              <CircleDashed
+                size={15}
+                className="shrink-0"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              />
+            )}
+
+            {threads.length > 0 ? (
+              <span style={{ color: 'var(--md-sys-color-on-surface)' }}>
+                已完成{' '}
+                <strong className="wb-tnum font-semibold">
+                  {doneThreadCount} / {threads.length}
+                </strong>{' '}
+                {isSwarm ? '个工作组' : '个阶段'}
+                {workingCount > 0 && (
+                  <span
+                    className="ml-1.5 text-[11.5px]"
+                    style={{ color: 'var(--md-sys-color-primary)' }}
+                  >
+                    · {workingCount} 位执行中
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                {workingCount > 0
+                  ? `${workingCount} 位成员正在拆解并推进任务…`
+                  : '等待主导人派发工作组'}
+              </span>
+            )}
+          </span>
+
+          <ChevronDown
+            size={15}
+            className="shrink-0"
+            style={{
+              color: 'var(--md-sys-color-on-surface-variant)',
+              transform: tasksExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
+              transition: reducedMotion ? 'none' : 'transform 180ms ease',
+            }}
+          />
+        </button>
+
+        <div
+          className="wb-accordion"
+          data-collapsed={tasksExpanded ? 'false' : 'true'}
+        >
+          <div className="wb-accordion-inner">
+            <div
+              className="space-y-2 border-t px-3.5 py-2.5 text-[12px]"
+              style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+            >
+              {threads.map((t) => (
+                <div
+                  key={t.id}
+                  className="flex items-center justify-between gap-2"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    {t.status === 'done' ? (
+                      <CheckCircle2
+                        size={13}
+                        className="shrink-0"
+                        style={{ color: 'var(--m3-status-done)' }}
+                      />
+                    ) : t.status === 'blocked' ? (
+                      <AlertTriangle
+                        size={13}
+                        className="shrink-0"
+                        style={{ color: 'var(--md-sys-color-error)' }}
+                      />
+                    ) : (
+                      <CircleDashed
+                        size={13}
+                        className="shrink-0"
+                        style={{
+                          color:
+                            t.status === 'in_progress'
+                              ? 'var(--md-sys-color-primary)'
+                              : 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      />
+                    )}
+                    <span className="truncate">{t.title}</span>
+                  </span>
+                  <span
+                    className="shrink-0 text-[11px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {t.ownerRoleIds
+                      .map((r) => getRoleDisplayName(r, roles))
+                      .join('、')}
+                  </span>
+                </div>
+              ))}
+
+              {recentFlows.length > 0 && (
+                <div
+                  className="space-y-1 border-t pt-2"
+                  style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+                >
+                  <div
+                    className="text-[11px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    最近消息流转
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {recentFlows.map((fl) => (
+                      <button
+                        key={fl.key}
+                        type="button"
+                        onClick={() => onSelectSeq?.(fl.seq)}
+                        className="m3-interactive inline-flex items-center gap-1 rounded-[8px] border px-2 py-0.5 text-[11px]"
+                        style={{
+                          backgroundColor:
+                            'var(--md-sys-color-surface-container-low)',
+                          borderColor: fl.live
+                            ? 'var(--md-sys-color-primary)'
+                            : 'var(--md-sys-color-outline-variant)',
+                          color: 'var(--md-sys-color-on-surface)',
+                        }}
+                      >
+                        <span>{getRoleDisplayName(fl.from, roles)}</span>
+                        <ArrowRight
+                          size={10}
+                          style={{ color: 'var(--md-sys-color-primary)' }}
+                        />
+                        <span>{getRoleDisplayName(fl.to, roles)}</span>
+                        <span
+                          className="wb-mono text-[10px]"
+                          style={{
+                            color: 'var(--md-sys-color-on-surface-variant)',
+                          }}
+                        >
+                          #{fl.seq}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Threads / Workgroups Section */}
+      {threads.length > 0 && (
+        <div className="pt-2 space-y-2.5">
+          <div
+            className="text-[12px] font-medium"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            {isSwarm ? '工作组' : '协作阶段'}
+          </div>
+
+          <div className="space-y-2">
+            {threads.map((group) => {
+              const dotColor =
+                group.status === 'done'
+                  ? 'var(--m3-status-done)'
+                  : group.status === 'blocked'
+                    ? 'var(--md-sys-color-error)'
+                    : group.status === 'in_progress'
+                      ? 'var(--md-sys-color-primary)'
+                      : 'var(--md-sys-color-outline)';
+
+              const ratio =
+                group.totalCount > 0
+                  ? Math.min(1, Math.max(0, group.doneCount / group.totalCount))
+                  : 0;
+
+              return (
+                <button
+                  key={group.id}
+                  type="button"
+                  data-testid={`swarm-group-${group.id}`}
+                  onClick={() => onOpenThreadInBoard(group)}
+                  className="m3-interactive block w-full rounded-[12px] border px-3.5 py-3 text-left"
+                  style={{
+                    backgroundColor: 'var(--md-sys-color-surface-container)',
+                    borderColor:
+                      group.status === 'in_progress'
+                        ? 'color-mix(in srgb, var(--md-sys-color-primary) 50%, var(--md-sys-color-outline-variant))'
+                        : 'var(--md-sys-color-outline-variant)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={`h-[7px] w-[7px] shrink-0 rounded-full ${
+                          group.status === 'in_progress' && !reducedMotion
+                            ? 'wb-animate-breathe'
+                            : ''
+                        }`}
+                        style={{ backgroundColor: dotColor }}
+                      />
+                      <span
+                        className="truncate text-[13px] font-semibold"
+                        style={{ color: 'var(--md-sys-color-on-surface)' }}
+                      >
+                        {group.title}
+                      </span>
+                      <span
+                        className="shrink-0 text-[11.5px]"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {getGroupStatusLabel(group.status)}
+                      </span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span
+                        className="h-1 w-7 overflow-hidden rounded-full"
+                        style={{
+                          backgroundColor:
+                            'var(--md-sys-color-surface-container-highest)',
+                        }}
+                        aria-hidden="true"
+                      >
+                        <span
+                          className="block h-full w-full origin-left rounded-full"
+                          style={{
+                            backgroundColor:
+                              group.status === 'done'
+                                ? 'var(--m3-status-done)'
+                                : 'var(--md-sys-color-primary)',
+                            transform: `scaleX(${ratio})`,
+                            transition: reducedMotion
+                              ? 'none'
+                              : 'transform 220ms ease-out',
+                          }}
+                        />
+                      </span>
+                      <span
+                        className="wb-tnum text-[11.5px]"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {group.doneCount}/{group.totalCount}
+                      </span>
+                      <ChevronRight
+                        size={13}
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                          opacity: 0.75,
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {group.summary && (
+                    <p
+                      className="mt-1.5 line-clamp-2 pl-[15px] text-[12px] leading-snug"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {group.summary}
+                    </p>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 4. The Team Section */}
+      <div className="pt-2 space-y-2.5">
+        <div
+          className="text-[12px] font-medium"
+          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+        >
+          团队
+        </div>
+
+        {/* Coordinator Hero Card */}
+        {coordinatorMember && (
+          <button
+            type="button"
+            onClick={() =>
+              setSelectedRoleId((cur) =>
+                cur === coordinatorMember.roleId
+                  ? null
+                  : coordinatorMember.roleId,
+              )
+            }
+            className="m3-interactive flex w-full items-center gap-3 rounded-[14px] border p-3 text-left"
+            style={{
+              backgroundColor: 'var(--md-sys-color-surface-container)',
+              borderColor:
+                selectedRoleId === coordinatorMember.roleId
+                  ? 'var(--md-sys-color-primary)'
+                  : 'var(--md-sys-color-outline-variant)',
+            }}
+          >
+            <SquareBotAvatar
+              client={coordinatorMember.effectiveClient}
+              avatarUrl={getRoleAvatarUrl(coordinatorMember.roleId, roles)}
+              name={getRoleDisplayName(coordinatorMember.roleId, roles)}
+              size={46}
+              botSize={28}
+              radius={12}
+              activity={getMemberBotActivity(coordinatorMember, runDetail)}
+              isLight={isLight}
+              reducedMotion={reducedMotion}
+              statusDot={getMemberDotStatus(coordinatorMember, runDetail)}
+              selected={selectedRoleId === coordinatorMember.roleId}
+            />
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    className="truncate text-[13.5px] font-semibold"
+                    style={{ color: 'var(--md-sys-color-on-surface)' }}
+                  >
+                    {getRoleDisplayName(coordinatorMember.roleId, roles)}
+                  </span>
+                  <span
+                    className="shrink-0 text-[11.5px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {isSwarm ? '主导人' : `@${coordinatorMember.roleId}`}
+                  </span>
+                </div>
+
+                <span
+                  className="shrink-0 text-[11px]"
+                  style={{
+                    color:
+                      getMemberBotActivity(coordinatorMember, runDetail) ===
+                      'working'
+                        ? 'var(--md-sys-color-primary)'
+                        : 'var(--md-sys-color-on-surface-variant)',
+                  }}
+                >
+                  {getMemberStatusLabel(
+                    coordinatorMember,
+                    getMemberBotActivity(coordinatorMember, runDetail),
+                  )}
+                </span>
+              </div>
+
+              <div
+                className="mt-0.5 truncate text-[12px]"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                {coordinatorMember.currentActivity ||
+                  (latestPostByRole.get(coordinatorMember.roleId)
+                    ? summarizePostBody(
+                        latestPostByRole.get(coordinatorMember.roleId)!,
+                        64,
+                      )
+                    : roleMap.get(coordinatorMember.roleId)?.responsibilities ||
+                      '统筹任务拆解与团队协作交付')}
+              </div>
+            </div>
+          </button>
+        )}
+
+        {/* Horizontal Rounded-Square Member Tiles (All + Team) */}
+        <div className="flex flex-wrap items-start gap-2.5 pt-0.5">
+          {/* "All" 2x2 Tile */}
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedRoleId(null);
+              onOpenAllBoard();
+            }}
+            className="group flex w-[54px] flex-col items-center gap-1 text-center"
+            title="查看全部成员的看板消息"
+          >
+            <div
+              className="m3-interactive grid h-[46px] w-[46px] grid-cols-2 place-items-center gap-0.5 rounded-[12px] p-1.5"
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container)',
+                border:
+                  selectedRoleId === null
+                    ? '1.5px solid var(--md-sys-color-on-surface-variant)'
+                    : '1px solid var(--md-sys-color-outline-variant)',
+              }}
+            >
+              {allTileMembers.map((m) => (
+                <AgentBotAvatar
+                  key={m.roleId}
+                  client={m.effectiveClient}
+                  size={15}
+                  activity="idle"
+                  light={isLight}
+                  reducedMotion
+                />
+              ))}
+            </div>
+            <span
+              className="w-full truncate text-[11px] font-medium"
+              style={{
+                color:
+                  selectedRoleId === null
+                    ? 'var(--md-sys-color-on-surface)'
+                    : 'var(--md-sys-color-on-surface-variant)',
+              }}
+            >
+              全部
+            </span>
+          </button>
+
+          {/* Individual Team Member Tiles */}
+          {teamMembers.map((m) => {
+            const act = getMemberBotActivity(m, runDetail);
+            const name = getRoleDisplayName(m.roleId, roles);
+            const isSelected = selectedRoleId === m.roleId;
+            const isStandby =
+              m.materialization === 'standby' && !latestPostByRole.has(m.roleId);
+
+            return (
+              <button
+                key={m.roleId}
+                type="button"
+                data-testid={`swarm-roster-${m.roleId}`}
+                onClick={() =>
+                  setSelectedRoleId((cur) =>
+                    cur === m.roleId ? null : m.roleId,
+                  )
+                }
+                className="group flex w-[54px] flex-col items-center gap-1 text-center"
+                title={`${name} (@${m.roleId}) · ${getMemberStatusLabel(m, act)}`}
+              >
+                <SquareBotAvatar
+                  client={m.effectiveClient}
+                  avatarUrl={getRoleAvatarUrl(m.roleId, roles)}
+                  name={name}
+                  size={46}
+                  botSize={27}
+                  radius={12}
+                  activity={act}
+                  isLight={isLight}
+                  reducedMotion={reducedMotion}
+                  statusDot={getMemberDotStatus(m, runDetail)}
+                  selected={isSelected}
+                  dimmed={isStandby && !isSelected}
+                />
+                <span
+                  className="w-full truncate text-[11px]"
+                  style={{
+                    color: isSelected
+                      ? 'var(--md-sys-color-primary)'
+                      : 'var(--md-sys-color-on-surface-variant)',
+                    fontWeight: isSelected ? 600 : 400,
+                  }}
+                >
+                  {name}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Selected Member Quick Inspector Card */}
+        <div
+          className="wb-accordion"
+          data-collapsed={selectedMember ? 'false' : 'true'}
+        >
+          <div className="wb-accordion-inner">
+            {selectedMember && (
+              <div
+                data-testid="swarm-member-inspector"
+                className="mt-1 space-y-2 rounded-[12px] border p-3"
+                style={{
+                  backgroundColor: 'var(--md-sys-color-surface-container)',
+                  borderColor: 'var(--md-sys-color-outline-variant)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[12.5px] font-semibold">
+                        {getRoleDisplayName(selectedMember.roleId, roles)}
+                      </span>
+                      <span
+                        className="wb-mono text-[11px]"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        @{selectedMember.roleId}
+                      </span>
+                      {selectedProfile?.sandboxMode === 'read-only' && (
+                        <span
+                          className="rounded-[5px] px-1.5 py-0.5 text-[10px]"
+                          style={{
+                            backgroundColor:
+                              'var(--md-sys-color-surface-container-high)',
+                            color: 'var(--md-sys-color-on-surface-variant)',
+                          }}
+                        >
+                          只读
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="wb-mono mt-0.5 text-[10.5px]"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {getEffectiveModelLabel(
+                        selectedMember.effectiveClient,
+                        selectedMember.effectiveModel,
+                        providers,
+                      )}
+                      {selectedMember.tokensTotal > 0
+                        ? ` · ${formatTokensShort(selectedMember.tokensTotal)} tok`
+                        : ''}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {selectedMember.statusReason && onRetryMember && (
+                      <button
+                        type="button"
+                        onClick={() => onRetryMember(selectedMember.roleId)}
+                        className="m3-interactive inline-flex h-7 items-center gap-1 rounded-[10px] px-2.5 text-[11px] font-medium"
+                        style={{
+                          backgroundColor:
+                            'var(--md-sys-color-error-container)',
+                          color: 'var(--md-sys-color-on-error-container)',
+                        }}
+                      >
+                        <RefreshCw size={11} />
+                        <span>重试</span>
+                      </button>
+                    )}
+                    {onMentionRole && (
+                      <button
+                        type="button"
+                        onClick={() => onMentionRole(selectedMember.roleId)}
+                        className="m3-interactive inline-flex h-7 items-center gap-1 rounded-[10px] px-2.5 text-[11px] font-medium"
+                        style={{
+                          backgroundColor:
+                            'var(--md-sys-color-primary-container)',
+                          color: 'var(--md-sys-color-on-primary-container)',
+                        }}
+                      >
+                        <AtSign size={11} />
+                        <span>点名调度</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {selectedMember.statusReason ? (
+                  <div
+                    className="text-[11.5px]"
+                    style={{ color: 'var(--md-sys-color-error)' }}
+                  >
+                    异常：{selectedMember.statusReason}
+                  </div>
+                ) : selectedMember.currentActivity ? (
+                  <div
+                    className="text-[11.5px]"
+                    style={{ color: 'var(--md-sys-color-primary)' }}
+                  >
+                    当前工作：{selectedMember.currentActivity}
+                  </div>
+                ) : selectedProfile?.responsibilities ? (
+                  <div
+                    className="text-[11.5px] leading-snug"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {selectedProfile.responsibilities}
+                  </div>
+                ) : null}
+
+                {selectedLatestPost ? (
+                  <button
+                    type="button"
+                    onClick={() => onSelectSeq?.(selectedLatestPost.seq)}
+                    className="m3-interactive flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[11.5px]"
+                    style={{
+                      backgroundColor:
+                        'var(--md-sys-color-surface-container-low)',
+                    }}
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      <span
+                        className="wb-mono mr-1.5 font-semibold"
+                        style={{ color: 'var(--md-sys-color-primary)' }}
+                      >
+                        #{selectedLatestPost.seq}
+                      </span>
+                      {summarizePostBody(selectedLatestPost, 72)}
+                    </span>
+                    <ExternalLink
+                      size={12}
+                      className="shrink-0 opacity-70"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    />
+                  </button>
+                ) : (
+                  <div
+                    className="text-[11px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    待命中（尚未唤醒产出，不消耗额度）
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

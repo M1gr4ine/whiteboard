@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import type { BoardDeltaEvent } from '@whiteboard/protocol';
+import {
+  DEFAULT_PROVIDER_CAPABILITIES,
+  type BoardDeltaEvent,
+  type ProviderCapability,
+} from '@whiteboard/protocol';
 import {
   BoardEngine,
   BoardEngineError,
@@ -15,6 +19,7 @@ function createTestEngine(options?: {
   platform?: NodeJS.Platform;
   now?: () => number;
   dbPath?: string;
+  providerCapabilities?: ProviderCapability[];
 }) {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({
@@ -22,6 +27,7 @@ function createTestEngine(options?: {
     transport,
     platform: options?.platform ?? 'win32',
     now: options?.now,
+    providerCapabilities: options?.providerCapabilities,
     autoSeedIfEmpty: false,
   });
   return { engine, transport };
@@ -610,7 +616,7 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     assert.equal(qaMember.materialization, 'bound');
     assert.ok(qaMember.participantKey);
     const qaSpawnPayload = transport.spawns.find((s) => s.roleId === 'qa');
-    assert.equal(qaSpawnPayload?.model, 'gemini-3-flash-high');
+    assert.equal(qaSpawnPayload?.model, 'gemini-4-carbon');
 
     // Stage rollback via [changes-requested] -> back to parallel-build with stage_epoch = 4!
     const qaRework = engine.post({
@@ -728,7 +734,7 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     const newDeliveries = transport.deliveries.slice(deliveriesBeforeRace);
     assert.equal(newDeliveries.length, 1);
     assert.equal(newDeliveries[0].roleId, 'qa');
-    assert.equal(newDeliveries[0].model, 'gemini-3-flash-high');
+    assert.equal(newDeliveries[0].model, 'gemini-4-carbon');
 
     // ASTRA LOSER REPLAY BUDGET TEST:
     // Suppose autonomous_wakes_since_user re-grows to 5 after winner resolved.
@@ -842,7 +848,8 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     const doorbellPayload = transport.deliveries.at(-1)!;
     assert.equal(doorbellPayload.doorbellText.includes(secretProse), false);
     assert.ok(doorbellPayload.doorbellText.includes(`board_read(runId: '${runId}'`));
-    assert.equal(doorbellPayload.model, null);
+    assert.equal(doorbellPayload.model, 'gpt-6.2-astra');
+    assert.equal(doorbellPayload.sandboxMode, 'workspace-write');
 
     // Post stays 100% editable AFTER Doorbell enqueue until board_read actually runs!
     const editAfterDoorbell = engine.edit({
@@ -880,7 +887,7 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     const dbPath = path.join(tmpDir, 'whiteboard.sqlite');
 
     try {
-      const { engine } = createTestEngine({
+      const { engine, transport } = createTestEngine({
         dbPath,
         platform: 'win32',
         now: () => clock,
@@ -891,18 +898,52 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
       };
       assert.equal(modeRow.journal_mode.toLowerCase(), 'wal');
 
-      // Windows Codex non-default model triggers hold_confirm
-      const holdRun = engine.startRun({
-        title: 'Windows Codex Custom Model Guard',
-        requirement: 'Test honest Windows Codex hold_confirm',
+      // Dual-Codex parallel preset unlocks explicit models (gpt-6.2-astra + gpt-6.2-sol read-only) on Windows
+      const dualRun = engine.startRun({
+        title: 'Dual Codex Parallel Write & Review',
+        requirement: 'Verify concurrent gpt-6.2-astra backend + gpt-6.2-sol read-only reviewer without hold_confirm',
+        presetId: 'codex-parallel-review',
+      });
+      const dualDetail = engine.getRunDetail(dualRun.run.runId)!;
+      assert.equal(dualDetail.run.status, 'running');
+      const backendSpawn = transport.spawns.find(
+        (s) => s.runId === dualRun.run.runId && s.roleId === 'backend',
+      );
+      const reviewerSpawn = transport.spawns.find(
+        (s) => s.runId === dualRun.run.runId && s.roleId === 'reviewer',
+      );
+      assert.equal(backendSpawn?.model, 'gpt-6.2-astra');
+      assert.equal(backendSpawn?.sandboxMode, 'workspace-write');
+      assert.equal(reviewerSpawn?.model, 'gpt-6.2-sol');
+      assert.equal(reviewerSpawn?.sandboxMode, 'read-only');
+
+      // Capability-driven hold_confirm still triggers honestly for providers without start-time model lock
+      const restrictedProviders = DEFAULT_PROVIDER_CAPABILITIES.map((p) =>
+        p.client === 'codex'
+          ? {
+              ...p,
+              atStart: false,
+              perMessage: false,
+              requiresHoldConfirmForCustomModel: true,
+            }
+          : p,
+      );
+      const { engine: restrictedEngine } = createTestEngine({
+        platform: 'win32',
+        providerCapabilities: restrictedProviders,
+      });
+      const holdRun = restrictedEngine.startRun({
+        title: 'Restricted Provider Custom Model Guard',
+        requirement: 'Test honest capability-driven hold_confirm',
         presetId: 'quick-fix',
         rolesOverride: {
           backend: { client: 'codex', model: 'gpt-5.4-codex' },
         },
       });
-      const holdDetail = engine.getRunDetail(holdRun.run.runId)!;
+      const holdDetail = restrictedEngine.getRunDetail(holdRun.run.runId)!;
       assert.equal(holdDetail.run.status, 'waiting_decision');
       assert.equal(holdDetail.activeDecisions[0].spec.category, 'hold_confirm');
+      restrictedEngine.close();
 
       // Atomic snapshot + persistent board_changes watermark verification
       const snap1 = engine.getSnapshotWithRevision();

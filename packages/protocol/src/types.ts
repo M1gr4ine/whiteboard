@@ -61,9 +61,30 @@ export type Materialization =
 
 export type WorkspaceMode = 'shared' | 'worktree';
 
+export type SandboxMode = 'workspace-write' | 'read-only';
+
 export type CodexLaunchMode = 'auto' | 'cli_daemon';
 
 export type StageHandoff = 'auto_on_done' | 'user_gate';
+
+export type WorkflowMode = 'pipeline' | 'swarm';
+
+export type SwarmGroupStatus = 'pending' | 'in_progress' | 'done' | 'blocked';
+
+export interface SwarmWorkGroup {
+  id: string;
+  title: string;
+  ownerRoleIds: string[];
+  status: SwarmGroupStatus;
+  summary?: string;
+}
+
+export interface SwarmPlan {
+  goal: string;
+  groups: SwarmWorkGroup[];
+  updatedAtMs: number;
+  updatedBySeq?: number;
+}
 
 export type SessionRunState = 'idle' | 'working' | 'unverified' | 'offline';
 
@@ -80,6 +101,12 @@ export interface WorkflowPreset {
   name: string;
   description?: string;
   builtin: boolean;
+  /** 'pipeline' (fixed stages) | 'swarm' (coordinator-led dynamic dispatch) */
+  mode?: WorkflowMode;
+  /** Coordinator roleId when mode === 'swarm' */
+  coordinatorRoleId?: string;
+  /** When mode === 'swarm', automatically enroll every currently enabled role profile */
+  includeAllEnabledRoles?: boolean;
   maxAutonomousTurns: number;
   stages: WorkflowStage[];
 }
@@ -94,6 +121,7 @@ export interface RoleProfile {
   model: string | null;
   codexLaunchMode: CodexLaunchMode;
   workspaceMode: WorkspaceMode;
+  sandboxMode?: SandboxMode;
   enabled: boolean;
   sortOrder: number;
   accentColor?: string;
@@ -121,6 +149,38 @@ export interface ClientModelInfo {
   note?: string;
 }
 
+export interface QuotaWindowInfo {
+  id: string;
+  label: string;
+  shortLabel?: string;
+  usedPercent: number;
+  leftPercent: number;
+  resetsAt?: string | null;
+  windowSeconds?: number | null;
+  disabled?: boolean;
+  modelFamilies?: string[];
+}
+
+export interface ProviderBillingInfo {
+  id: string;
+  label: string;
+  amount: number;
+  currency: string;
+  available: boolean;
+  notice?: string | null;
+}
+
+export interface ProviderUsageSnapshot {
+  accountLabel?: string | null;
+  planLabel?: string | null;
+  windows: QuotaWindowInfo[];
+  billing: ProviderBillingInfo[];
+  observedAtMs: number;
+  stale?: boolean;
+  notice?: string | null;
+  source?: string;
+}
+
 export interface ProviderCapability {
   client: ClientKind;
   displayName: string;
@@ -140,6 +200,7 @@ export interface ProviderCapability {
   availabilityReason?: string;
   /** Live provider-level quota summary */
   quota?: ModelQuotaInfo;
+  usage?: ProviderUsageSnapshot;
   models: ClientModelInfo[];
 }
 
@@ -183,6 +244,9 @@ export interface BoardDecisionSpec {
 }
 
 export interface BoardRun {
+  pinned?: boolean;
+  unread?: boolean;
+  preArchiveStatus?: RunStatus | null;
   runId: string;
   projectId: string;
   workspaceCwd: string;
@@ -199,6 +263,8 @@ export interface BoardRun {
   maxAutonomousTurns: number;
   createdAtMs: number;
   updatedAtMs: number;
+  /** Dynamic workgroup plan maintained by the coordinator in Swarm mode */
+  swarmPlan?: SwarmPlan | null;
   /** Optional rolled-up member totals */
   tokensTotal?: number;
   costMicrosUsd?: number;
@@ -321,12 +387,17 @@ export interface RunDetail {
 }
 
 export interface RunSummaryCard {
+  pinned?: boolean;
+  unread?: boolean;
+  preArchiveStatus?: RunStatus | null;
   runId: string;
   projectId: string;
   workspaceCwd: string;
   title: string;
   presetId: string;
   presetName: string;
+  workflowMode?: WorkflowMode;
+  coordinatorRoleId?: string | null;
   status: RunStatus;
   currentStageId: string | null;
   currentStageTitle: string | null;
@@ -399,6 +470,10 @@ export interface BoardSnapshotProjection {
 }
 
 export interface OfferedProject {
+  pinned?: boolean;
+  archived?: boolean;
+  createdAtMs?: number;
+  updatedAtMs?: number;
   projectId: string;
   name: string;
   workspaceCwd: string;
@@ -433,6 +508,11 @@ export interface BoardChangeRecord {
 }
 
 export type BoardDeltaEvent =
+  | (BoardDeltaBase & { type: 'ProvidersUpdated'; providers: ProviderCapability[] })
+  | (BoardDeltaBase & { type: 'WorkflowsUpdated'; workflows: WorkflowPreset[] })
+  | (BoardDeltaBase & { type: 'WorkspacesUpdated'; workspaces: OfferedProject[] })
+  | (BoardDeltaBase & { type: 'RunUpdated'; runId: string; run: BoardRun })
+  | (BoardDeltaBase & { type: 'RunDeleted'; runId: string; workspaceCwd: string })
   | (BoardDeltaBase & {
       type: 'RunCreated';
       run: BoardRun;

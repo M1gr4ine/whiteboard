@@ -163,6 +163,7 @@ export function getMemberStatusLabel(
   member: BoardRunMember,
   activity: AgentBotActivity,
 ): string {
+  if (member.statusReason?.trim()) return `异常：${member.statusReason.trim()}`;
   if (activity === 'waiting') return '等待确认';
   if (activity === 'done') return '已完成';
   if (activity === 'working') {
@@ -180,7 +181,11 @@ export function getMemberBotActivity(
   const hasOpenDecision = runDetail.activeDecisions.some(
     (d) => d.authorRole === member.roleId && !d.spec.resolution,
   );
-  if (hasOpenDecision || member.materialization === 'needs_attention') {
+  if (
+    hasOpenDecision ||
+    member.materialization === 'needs_attention' ||
+    Boolean(member.statusReason?.trim())
+  ) {
     return 'waiting';
   }
 
@@ -193,10 +198,7 @@ export function getMemberBotActivity(
 
   if (doneInActiveStage) return 'done';
 
-  if (
-    member.sessionState === 'working' ||
-    (inActiveStage && member.materialization === 'bound')
-  ) {
+  if (member.sessionState === 'working') {
     return 'working';
   }
 

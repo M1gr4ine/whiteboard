@@ -6,12 +6,14 @@ import {
   type ClientKind,
   type CodexLaunchMode,
   type ProviderCapability,
+  type SandboxMode,
   type SessionRunState,
   type StandaloneSessionInfo,
 } from '@whiteboard/protocol';
 import {
   type BoardStore,
   type OutboxRecord,
+  type StoredBoardMember,
   stripStoredMemberMeta,
 } from './store.js';
 
@@ -24,6 +26,7 @@ export interface DoorbellDeliveryPayload {
   client: ClientKind;
   model: string | null;
   codexLaunchMode: CodexLaunchMode;
+  sandboxMode?: SandboxMode;
   workspaceCwd: string;
   throughSeq: number;
   lastPulledSeq: number;
@@ -54,6 +57,7 @@ export interface SessionLiveState {
   activeSubagentCount: number;
   tokensTotal?: number;
   costMicrosUsd?: number;
+  currentActivity?: string | null;
   lastActiveAtMs?: number;
 }
 
@@ -192,6 +196,13 @@ export class DoorbellManager {
     );
   }
 
+  setProviders(providers: ProviderCapability[]): void {
+    this.providers.clear();
+    for (const p of providers) {
+      this.providers.set(p.client, p);
+    }
+  }
+
   /**
    * Registers or updates live session state from an external observer.
    * Standalone sessions NEVER enter board_runs or receive doorbells.
@@ -218,9 +229,28 @@ export class DoorbellManager {
     for (const member of enrolled) {
       const change = this.store.withWriteTransaction(() => {
         const current = this.store.getMember(member.runId, member.roleId);
-        if (!current || current.participantKey !== state.participantKey || current.sessionState === state.state) return;
+        if (!current || current.participantKey !== state.participantKey) return;
+        const patch: Partial<StoredBoardMember> = {};
+        let dirty = false;
+        if (current.sessionState !== state.state) {
+          patch.sessionState = state.state;
+          dirty = true;
+        }
+        if (state.tokensTotal !== undefined && current.tokensTotal !== state.tokensTotal) {
+          patch.tokensTotal = state.tokensTotal;
+          dirty = true;
+        }
+        if (state.costMicrosUsd !== undefined && current.costMicrosUsd !== state.costMicrosUsd) {
+          patch.costMicrosUsd = state.costMicrosUsd;
+          dirty = true;
+        }
+        if (state.currentActivity !== undefined && current.currentActivity !== state.currentActivity) {
+          patch.currentActivity = state.currentActivity;
+          dirty = true;
+        }
+        if (!dirty) return;
         const updated = this.store.updateMember(member.runId, member.roleId, {
-          sessionState: state.state,
+          ...patch,
           updatedAtMs: nowMs,
         });
         return this.store.appendChange(member.runId, {
@@ -324,7 +354,7 @@ export class DoorbellManager {
       const run = this.store.getRun(runId);
       const member = this.store.getMember(runId,roleId);
       if (!run || !member || run.status === 'completed' || run.status === 'archived' ||
-          member.doorbellSeq >= targetSeq || member.lastPulledSeq >= targetSeq || member.pointPulledSeqs.includes(targetSeq)) {
+          (record.kind !== 'manual_retry' && (member.doorbellSeq >= targetSeq || member.lastPulledSeq >= targetSeq || member.pointPulledSeqs.includes(targetSeq)))) {
         this.store.markOutboxDelivered(eventId,token,now);
         return {outcome:{status:'skipped',reason:'already_handled_or_terminal'} as DoorbellNotifyOutcome};
       }
@@ -339,8 +369,17 @@ export class DoorbellManager {
       if (!spawn && (!member.participantKey || member.sessionState !== 'idle' || !isVerifiedIdle(observed))) {
         return defer({status:'deferred',reason:'requires_verified_idle'});
       }
-      const defaultModel = this.providers.get('codex')?.defaultModel ?? 'gpt-6.2-astra';
-      if (spawn && this.platform === 'win32' && member.effectiveClient === 'codex' && member.effectiveModel && member.effectiveModel !== defaultModel) {
+      const provider = this.providers.get(member.effectiveClient);
+      if (provider && provider.available === false) {
+        return defer({status:'deferred',reason:'provider_unavailable'});
+      }
+      const defaultModel = provider?.defaultModel ?? 'default';
+      if (
+        spawn &&
+        provider?.requiresHoldConfirmForCustomModel &&
+        member.effectiveModel &&
+        member.effectiveModel !== defaultModel
+      ) {
         return defer({status:'hold_confirm',roleId,requestedModel:member.effectiveModel,defaultModel});
       }
       if (countBudget) {
@@ -349,10 +388,15 @@ export class DoorbellManager {
         if (run.autonomousWakesSinceUser >= run.maxAutonomousTurns) return defer({status:'turn_budget_exceeded',roleId});
         if (run.autonomousWakesSinceUser + reservations.n >= run.maxAutonomousTurns) return defer({status:'deferred',reason:'budget_reserved'});
       }
+      const roleProfile = this.store.getRoleProfile(roleId);
+      const sandboxMode: SandboxMode =
+        roleProfile?.sandboxMode ??
+        (roleId === 'reviewer' ? 'read-only' : 'workspace-write');
       const payload: DoorbellDeliveryPayload = {
         eventId,runId,roleId,runTitle:run.title,participantKey:member.participantKey,
         client:member.effectiveClient,model:this.resolveDeliveryModel(member),
-        codexLaunchMode:this.store.getRoleProfile(roleId)?.codexLaunchMode ?? 'auto',
+        codexLaunchMode:roleProfile?.codexLaunchMode ?? 'auto',
+        sandboxMode,
         workspaceCwd:member.workspaceCwd,throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq,
         doorbellText:formatDoorbellText({runId,runTitle:run.title,roleId,throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq}),
         isLazySpawn:spawn,
@@ -376,7 +420,7 @@ export class DoorbellManager {
         const run = this.store.getRun(runId)!;
         if (countBudget) this.store.updateRun(runId,{autonomousWakesSinceUser:run.autonomousWakesSinceUser+1,updatedAtMs:now});
         const member = this.store.updateMember(runId,roleId,{
-          doorbellSeq:Math.max(targetSeq,current.doorbellSeq),updatedAtMs:now,
+          doorbellSeq:Math.max(targetSeq,current.doorbellSeq),updatedAtMs:now,statusReason:null,
           ...(result ? {participantKey:result.participantKey, materialization:'bound' as const,sessionState:result.initialState ?? 'working',spawnRequestId:eventId} : {}),
         });
         const globalRevision = this.store.nextGlobalRevision();
@@ -409,16 +453,10 @@ export class DoorbellManager {
     member: Pick<BoardRunMember, 'effectiveClient' | 'effectiveModel'>,
   ): string | null {
     const provider = this.providers.get(member.effectiveClient);
-    if (
-      member.effectiveClient === 'antigravity' ||
-      member.effectiveClient === 'deepseek'
-    ) {
-      return member.effectiveModel ?? provider?.defaultModel ?? null;
-    }
-    if (member.effectiveClient === 'codex' && this.platform === 'win32') {
+    if (provider && !provider.atStart && !provider.perMessage) {
       return null;
     }
-    return member.effectiveModel;
+    return member.effectiveModel ?? provider?.defaultModel ?? null;
   }
 
 }

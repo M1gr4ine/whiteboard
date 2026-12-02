@@ -1,0 +1,300 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
+import type { ProviderCapability } from '@whiteboard/protocol';
+import { StdioRpc } from './rpc.js';
+import type { AgentDriver, DriverSessionRequest, DriverTurnCompletion, DriverTurnHandle, DriverTurnRequest } from './types.js';
+
+type Model = { model: string; displayName: string; isDefault: boolean };
+type TurnState = {
+  turnId?: string;
+  finalText?: string;
+  lastUnphasedText?: string;
+  tokensTotal?: number;
+  resolve: (value: DriverTurnCompletion) => void;
+  reject: (error: Error) => void;
+};
+type ThreadResponse = { thread: { id: string }; model: string; sandbox: { type: string } };
+
+function recordCompletedItem(state: TurnState, item: { type: string; phase?: string | null; text?: string }) {
+  if (item.type !== 'agentMessage' || typeof item.text !== 'string') return;
+  if (item.phase === 'final_answer') state.finalText = item.text;
+  else if (item.phase == null) state.lastUnphasedText = item.text;
+}
+
+let cachedWindowsAppxCodex: string | null | undefined;
+
+function findCodex(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.WHITEBOARD_CODEX_BIN?.trim();
+  if (explicit && existsSync(explicit)) return explicit;
+
+  const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex'];
+  for (const directory of (env.PATH ?? env.Path ?? '').split(delimiter)) {
+    if (!directory) continue;
+    for (const name of names) {
+      const candidate = join(directory, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      const standalone = join(localAppData, 'Programs', 'Codex', 'resources', 'codex.exe');
+      if (existsSync(standalone)) return standalone;
+    }
+
+    if (cachedWindowsAppxCodex === undefined) {
+      cachedWindowsAppxCodex = null;
+      const probe = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
+        ],
+        { encoding: 'utf8', windowsHide: true, timeout: 5000 },
+      );
+      const installDir = probe.stdout?.trim();
+      if (installDir) {
+        for (const rel of [
+          join('app', 'resources', 'codex.exe'),
+          join('resources', 'codex.exe'),
+          'codex.exe',
+        ]) {
+          const candidate = join(installDir, rel);
+          if (existsSync(candidate)) {
+            cachedWindowsAppxCodex = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (cachedWindowsAppxCodex && existsSync(cachedWindowsAppxCodex)) {
+      return cachedWindowsAppxCodex;
+    }
+  }
+
+  throw new Error('Codex CLI not found on PATH or Windows OpenAI.Codex app package');
+}
+
+export class CodexAppServerDriver implements AgentDriver {
+  readonly client = 'codex' as const;
+  private connection?: Promise<StdioRpc>;
+  private rpc?: StdioRpc;
+  private readonly loaded = new Map<string, string>();
+  private readonly loading = new Map<string, Promise<void>>();
+  private readonly turns = new Map<string, TurnState>();
+
+  constructor(private readonly options: { command?: string; args?: string[]; env?: NodeJS.ProcessEnv } = {}) {}
+
+  private connect(): Promise<StdioRpc> {
+    if (this.connection) return this.connection;
+    const opening = (async () => {
+      const effectiveEnv = this.options.env ?? process.env;
+      const executable = this.options.command ?? findCodex(effectiveEnv);
+      const baseArgs = [...(this.options.args ?? []), 'app-server', '-c', 'features.plugins=false', '-c', 'features.apps=false'];
+      let command = executable;
+      let args = baseArgs;
+      let verbatim = false;
+      if (process.platform === 'win32' && /\.cmd$/i.test(executable)) {
+        if (/[%!&|<>^"\r\n]/.test(executable)) throw new Error('Unsupported characters in Codex command path');
+        command = effectiveEnv.ComSpec ?? process.env.ComSpec ?? 'cmd.exe';
+        args = ['/d', '/s', '/c', `""${executable}" ${baseArgs.join(' ')}"`];
+        verbatim = true;
+      }
+      const child = spawn(command, args, {
+        stdio: 'pipe',
+        env: effectiveEnv,
+        windowsHide: true,
+        ...(verbatim ? { windowsVerbatimArguments: true } : {}),
+      });
+      const rpc = new StdioRpc(child, (method, params) => this.notification(method, params), error => {
+        if (this.connection === opening) {
+          this.connection = undefined;
+          this.rpc = undefined;
+          this.loaded.clear();
+          this.loading.clear();
+          for (const turn of this.turns.values()) turn.reject(error);
+          this.turns.clear();
+        }
+      });
+      this.rpc = rpc;
+      try {
+        await rpc.request('initialize', { clientInfo: { name: 'whiteboard', title: 'Whiteboard', version: '0.1.0' }, capabilities: null });
+        rpc.notify('initialized');
+        return rpc;
+      } catch (error) {
+        await rpc.close();
+        throw error;
+      }
+    })();
+    this.connection = opening;
+    void opening.catch(() => { if (this.connection === opening) this.connection = undefined; });
+    return opening;
+  }
+
+  private notification(method: string, params: any): void {
+    const state = this.turns.get(params?.threadId);
+    if (!state) return;
+    if (state.turnId && params.turnId && state.turnId !== params.turnId) return;
+    if (method === 'turn/started') state.turnId = params.turn.id;
+    if (method === 'item/completed') {
+      recordCompletedItem(state, params.item);
+    } else if (method === 'thread/tokenUsage/updated') {
+      state.tokensTotal = params.tokenUsage.total.totalTokens;
+    } else if (method === 'turn/completed') {
+      if (state.turnId && state.turnId !== params.turn.id) return;
+      this.turns.delete(params.threadId);
+      const turn = params.turn;
+      if (turn.status !== 'completed') {
+        state.reject(new Error(turn.error?.message ?? `Codex turn ${turn.status}`));
+      } else {
+        for (const item of turn.items ?? []) recordCompletedItem(state, item);
+        const text = state.finalText ?? state.lastUnphasedText;
+        if (text === undefined) {
+          state.reject(new Error('Codex completed without an identifiable final answer'));
+          return;
+        }
+        state.resolve({ turnId: turn.id, text, ...(state.tokensTotal === undefined ? {} : { tokensTotal: state.tokensTotal }) });
+      }
+    }
+  }
+
+  private async models(): Promise<Model[]> {
+    const rpc = await this.connect();
+    const models: Model[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: { data: Model[]; nextCursor: string | null } = await rpc.request('model/list', { cursor, limit: 100 });
+      models.push(...page.data);
+      cursor = page.nextCursor;
+    } while (cursor);
+    return models;
+  }
+
+  async listModels(): Promise<string[]> {
+    return (await this.models()).map(model => model.model);
+  }
+
+  async detectCapabilities(): Promise<ProviderCapability> {
+    let models: Model[];
+    try {
+      models = await this.models();
+    } catch (error) {
+      return { client: this.client, displayName: 'Codex', atStart: true, perMessage: true, defaultModel: '', available: false,
+        availabilityReason: error instanceof Error ? error.message : String(error), models: [] };
+    }
+    let availabilityReason: string | undefined;
+    try {
+      await this.checkReadiness(await this.connect());
+    } catch (error) {
+      availabilityReason = error instanceof Error ? error.message : String(error);
+    }
+    return {
+      client: this.client, displayName: 'Codex', atStart: true, perMessage: true,
+      defaultModel: models.find(model => model.isDefault)?.model ?? '', available: availabilityReason === undefined,
+      availabilityReason, requiresHoldConfirmForCustomModel: false,
+      models: models.map(model => ({ id: model.model, label: model.displayName, client: this.client, isDefault: model.isDefault })),
+    };
+  }
+
+  private async checkReadiness(rpc: StdioRpc): Promise<void> {
+    if (process.platform === 'win32') {
+      const readiness = await rpc.request<{ status: string }>('windowsSandbox/readiness', {});
+      if (readiness.status !== 'ready') throw new Error(`Codex Windows sandbox unavailable: ${readiness.status}`);
+    }
+  }
+
+  async readUsage(): Promise<[PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]> {
+    const rpc = await this.connect();
+    return Promise.allSettled([
+      rpc.request('account/rateLimits/read', {}),
+      rpc.request('account/read', {}),
+    ]);
+  }
+
+  private async threadParams(rpc: StdioRpc, request: DriverSessionRequest): Promise<object> {
+    await this.checkReadiness(rpc);
+    const config = await rpc.request<{ config: { mcp_servers?: Record<string, unknown> } }>('config/read', { cwd: request.workspaceCwd });
+    const servers = Object.fromEntries(Object.keys(config.config.mcp_servers ?? {}).map(name => [name, { enabled: false }]));
+    return { cwd: request.workspaceCwd, model: request.model, sandbox: request.sandboxMode, approvalPolicy: 'never', config: { mcp_servers: servers } };
+  }
+
+  async startSession(request: DriverSessionRequest): Promise<string> {
+    const rpc = await this.connect();
+    const params = await this.threadParams(rpc, request);
+    const response = await rpc.request<ThreadResponse>('thread/start', params);
+    this.checkThread(request, response);
+    this.loaded.set(response.thread.id, resolve(request.workspaceCwd));
+    return response.thread.id;
+  }
+
+  private checkThread(request: DriverSessionRequest, response: ThreadResponse): void {
+    const expected = request.sandboxMode === 'read-only' ? 'readOnly' : 'workspaceWrite';
+    if (response.sandbox.type !== expected) throw new Error(`Codex sandbox mismatch: expected ${expected}, received ${response.sandbox.type}`);
+    if (request.model && response.model !== request.model) throw new Error(`Codex model mismatch: expected ${request.model}, received ${response.model}`);
+  }
+
+  private async resume(rpc: StdioRpc, request: DriverTurnRequest): Promise<void> {
+    const cwd = resolve(request.workspaceCwd);
+    if (this.loaded.has(request.sessionId)) {
+      if (this.loaded.get(request.sessionId) !== cwd) throw new Error('Codex session workspace cannot change');
+      return;
+    }
+    let loading = this.loading.get(request.sessionId);
+    if (!loading) {
+      loading = (async () => {
+        const params = await this.threadParams(rpc, request);
+        const response = await rpc.request<ThreadResponse>('thread/resume', { ...params, threadId: request.sessionId });
+        this.checkThread(request, response);
+        this.loaded.set(request.sessionId, cwd);
+      })();
+      this.loading.set(request.sessionId, loading);
+      void loading.finally(() => { if (this.loading.get(request.sessionId) === loading) this.loading.delete(request.sessionId); }).catch(() => {});
+    }
+    await loading;
+    if (this.loaded.get(request.sessionId) !== cwd) throw new Error('Codex session workspace cannot change');
+  }
+
+  async sendTurn(request: DriverTurnRequest): Promise<DriverTurnHandle> {
+    const rpc = await this.connect();
+    await this.resume(rpc, request);
+    if (this.turns.has(request.sessionId)) throw new Error('Codex thread already has an active turn');
+    let state!: TurnState;
+    const completion = new Promise<DriverTurnCompletion>((resolve, reject) => { state = { resolve, reject }; });
+    void completion.catch(() => {});
+    this.turns.set(request.sessionId, state);
+    try {
+      const response = await rpc.request<{ turn: { id: string } }>('turn/start', {
+        threadId: request.sessionId, input: [{ type: 'text', text: request.prompt, text_elements: [] }],
+        cwd: request.workspaceCwd, model: request.model, approvalPolicy: 'never',
+        sandboxPolicy: request.sandboxMode === 'read-only'
+          ? { type: 'readOnly', networkAccess: false }
+          : { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+      });
+      state.turnId = response.turn.id;
+      return { completion };
+    } catch (error) {
+      if (this.turns.get(request.sessionId) === state) this.turns.delete(request.sessionId);
+      throw error;
+    }
+  }
+
+  async cancelTurn(sessionId: string): Promise<void> {
+    const state = this.turns.get(sessionId);
+    if (!this.rpc || !state?.turnId) return;
+    try {
+      await this.rpc.request('turn/interrupt', { threadId: sessionId, turnId: state.turnId });
+    } catch {
+      // Ignore interrupt failure if turn already settled.
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.rpc) await this.rpc.close();
+  }
+}
+
+export default CodexAppServerDriver;

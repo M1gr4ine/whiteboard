@@ -19,6 +19,16 @@ CREATE TABLE IF NOT EXISTS board_meta (
     value TEXT NOT NULL
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS board_workspaces (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    workspace_cwd TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS board_runs (
     run_id TEXT PRIMARY KEY NOT NULL,
     project_id TEXT NOT NULL,
@@ -105,6 +115,7 @@ CREATE TABLE IF NOT EXISTS board_role_profiles (
     model TEXT,
     codex_launch_mode TEXT NOT NULL DEFAULT 'auto',
     workspace_mode TEXT NOT NULL DEFAULT 'shared',
+    sandbox_mode TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 0,
     accent_color TEXT,
@@ -117,6 +128,9 @@ CREATE TABLE IF NOT EXISTS board_workflow_presets (
     name TEXT NOT NULL,
     description TEXT,
     builtin INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'pipeline',
+    coordinator_role_id TEXT,
+    include_all_enabled_roles INTEGER NOT NULL DEFAULT 0,
     max_autonomous_turns INTEGER NOT NULL DEFAULT 20,
     stages_json TEXT NOT NULL
 ) WITHOUT ROWID;
@@ -184,6 +198,18 @@ export function initDatabase(dbPath: string): DatabaseSync {
   try {
     db.exec(SCHEMA_DDL);
 
+    const runCols = new Set((db.prepare('PRAGMA table_info(board_runs)').all() as {name: string}[]).map(c => c.name));
+    if (!runCols.has('pinned')) db.exec('ALTER TABLE board_runs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+    if (!runCols.has('unread')) db.exec('ALTER TABLE board_runs ADD COLUMN unread INTEGER NOT NULL DEFAULT 0');
+    if (!runCols.has('pre_archive_status')) db.exec('ALTER TABLE board_runs ADD COLUMN pre_archive_status TEXT');
+    if (!runCols.has('workflow_snapshot_json')) db.exec('ALTER TABLE board_runs ADD COLUMN workflow_snapshot_json TEXT');
+    if (!runCols.has('swarm_plan_json')) db.exec('ALTER TABLE board_runs ADD COLUMN swarm_plan_json TEXT');
+
+    const presetCols = new Set((db.prepare('PRAGMA table_info(board_workflow_presets)').all() as {name: string}[]).map(c => c.name));
+    if (!presetCols.has('mode')) db.exec(`ALTER TABLE board_workflow_presets ADD COLUMN mode TEXT NOT NULL DEFAULT 'pipeline'`);
+    if (!presetCols.has('coordinator_role_id')) db.exec('ALTER TABLE board_workflow_presets ADD COLUMN coordinator_role_id TEXT');
+    if (!presetCols.has('include_all_enabled_roles')) db.exec('ALTER TABLE board_workflow_presets ADD COLUMN include_all_enabled_roles INTEGER NOT NULL DEFAULT 0');
+
     // Upgrade existing user SQLite files lacking avatar_url / builtin columns
     const roleCols = new Set(
       (
@@ -207,6 +233,16 @@ export function initDatabase(dbPath: string): DatabaseSync {
       }
     }
 
+    if (!roleCols.has('sandbox_mode')) {
+      db.exec(`ALTER TABLE board_role_profiles ADD COLUMN sandbox_mode TEXT`);
+      db.prepare(
+        `UPDATE board_role_profiles SET sandbox_mode = 'read-only' WHERE role_id = 'reviewer'`,
+      ).run();
+      db.prepare(
+        `UPDATE board_role_profiles SET sandbox_mode = 'workspace-write' WHERE sandbox_mode IS NULL`,
+      ).run();
+    }
+
     db.prepare(
       `INSERT OR IGNORE INTO board_meta (key, value) VALUES ('global_revision', '0')`,
     ).run();
@@ -214,9 +250,9 @@ export function initDatabase(dbPath: string): DatabaseSync {
     const insertRole = db.prepare(`
       INSERT OR IGNORE INTO board_role_profiles (
         role_id, title, responsibilities, client, model,
-        codex_launch_mode, workspace_mode, enabled, sort_order, accent_color,
+        codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, accent_color,
         avatar_url, builtin
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     for (const role of DEFAULT_ROLE_PROFILES) {
@@ -228,6 +264,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
         role.model,
         role.codexLaunchMode,
         role.workspaceMode,
+        role.sandboxMode ?? (role.roleId === 'reviewer' || role.roleId === 'fact-checker' ? 'read-only' : 'workspace-write'),
         role.enabled ? 1 : 0,
         role.sortOrder,
         role.accentColor ?? null,
@@ -238,8 +275,9 @@ export function initDatabase(dbPath: string): DatabaseSync {
 
     const insertPreset = db.prepare(`
       INSERT OR IGNORE INTO board_workflow_presets (
-        preset_id, name, description, builtin, max_autonomous_turns, stages_json
-      ) VALUES (?, ?, ?, ?, ?, ?)
+        preset_id, name, description, builtin, mode, coordinator_role_id,
+        include_all_enabled_roles, max_autonomous_turns, stages_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     for (const preset of DEFAULT_WORKFLOW_PRESETS) {
@@ -248,9 +286,24 @@ export function initDatabase(dbPath: string): DatabaseSync {
         preset.name,
         preset.description ?? null,
         preset.builtin ? 1 : 0,
+        preset.mode ?? 'pipeline',
+        preset.coordinatorRoleId ?? null,
+        preset.includeAllEnabledRoles ? 1 : 0,
         preset.maxAutonomousTurns,
         JSON.stringify(preset.stages),
       );
+    }
+
+    const missingSnapshots = db.prepare(`SELECT r.run_id, p.* FROM board_runs r
+      JOIN board_workflow_presets p ON p.preset_id = r.preset_id WHERE r.workflow_snapshot_json IS NULL`).all();
+    const saveSnapshot = db.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?');
+    for (const row of missingSnapshots) {
+      saveSnapshot.run(JSON.stringify({presetId: row.preset_id, name: row.name,
+        ...(row.description === null ? {} : {description: row.description}), builtin: row.builtin !== 0,
+        mode: row.mode === 'swarm' ? 'swarm' : 'pipeline',
+        ...(row.coordinator_role_id ? {coordinatorRoleId: String(row.coordinator_role_id)} : {}),
+        ...(row.include_all_enabled_roles ? {includeAllEnabledRoles: true} : {}),
+        maxAutonomousTurns: row.max_autonomous_turns, stages: JSON.parse(String(row.stages_json))}), String(row.run_id));
     }
 
     db.exec('COMMIT');

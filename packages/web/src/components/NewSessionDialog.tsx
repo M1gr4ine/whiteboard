@@ -1,57 +1,81 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Check, Folder, Loader2, X } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  Loader2,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import type {
   BoardStartRunRequest,
   BoardStartRunResponse,
   OfferedProject,
+  ProviderCapability,
+  RoleProfile,
   WorkflowPreset,
 } from '@whiteboard/protocol';
+import { WorkflowPipelinePreview } from './WorkflowPipelinePreview';
 
 export interface NewSessionDialogProps {
   open: boolean;
   initialProjectId?: string;
   offeredProjects: OfferedProject[];
   workflows: WorkflowPreset[];
+  roles: RoleProfile[];
+  providers: ProviderCapability[];
+  theme: 'dark' | 'light';
   reducedMotion: boolean;
   onClose: () => void;
+  onOpenWorkflowSettings?: () => void;
   onStartRun: (input: BoardStartRunRequest) => Promise<BoardStartRunResponse>;
 }
-
-const QUICK_EXAMPLES = [
-  {
-    label: 'Token 刷新重构',
-    title: 'OAuth 刷新令牌单飞并发锁改造',
-    presetId: 'full-delivery',
-    requirement:
-      '重构刷新令牌机制，多请求并发遇到 401 时合并为单飞刷新并兼容旧版令牌。',
-  },
-  {
-    label: '快捷键检索',
-    title: '全局快捷键与消息检索',
-    presetId: 'parallel-feature',
-    requirement:
-      '新增本地消息检索索引，支持按成员与关键词快速定位到对应简报。',
-  },
-];
 
 export function NewSessionDialog({
   open,
   initialProjectId,
   offeredProjects,
   workflows,
+  roles,
+  providers,
+  theme,
   reducedMotion,
   onClose,
+  onOpenWorkflowSettings,
   onStartRun,
 }: NewSessionDialogProps) {
+  const visibleProjects = useMemo(
+    () =>
+      offeredProjects.filter(
+        (p) => !(p as { archived?: boolean }).archived || p.projectId === initialProjectId,
+      ),
+    [offeredProjects, initialProjectId],
+  );
+
+  const orderedWorkflows = useMemo(
+    () =>
+      [...workflows].sort((a, b) => {
+        const aSwarm = a.mode === 'swarm' ? 1 : 0;
+        const bSwarm = b.mode === 'swarm' ? 1 : 0;
+        return bSwarm - aSwarm;
+      }),
+    [workflows],
+  );
+  const defaultPresetId =
+    orderedWorkflows.find((w) => w.presetId === 'swarm-auto')?.presetId ??
+    orderedWorkflows[0]?.presetId ??
+    'swarm-auto';
+
   const [selectedProject, setSelectedProject] = useState(
-    initialProjectId ?? offeredProjects[0]?.projectId ?? 'whiteboard',
+    initialProjectId ?? visibleProjects[0]?.projectId ?? 'whiteboard',
   );
   const [useCustomPath, setUseCustomPath] = useState(false);
   const [customPath, setCustomPath] = useState('');
-  const [presetId, setPresetId] = useState(
-    workflows[0]?.presetId ?? 'full-delivery',
-  );
+  const [presetId, setPresetId] = useState(defaultPresetId);
+  const [workflowExpanded, setWorkflowExpanded] = useState(false);
   const [title, setTitle] = useState('');
   const [requirement, setRequirement] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -62,14 +86,16 @@ export function NewSessionDialog({
     if (initialProjectId) {
       setSelectedProject(initialProjectId);
       setUseCustomPath(false);
-    } else if (offeredProjects[0]) {
-      setSelectedProject(offeredProjects[0].projectId);
+    } else if (visibleProjects[0]) {
+      setSelectedProject(visibleProjects[0].projectId);
+    } else {
+      setUseCustomPath(true);
     }
-    if (workflows[0] && !workflows.some((w) => w.presetId === presetId)) {
-      setPresetId(workflows[0].presetId);
+    if (orderedWorkflows[0] && !orderedWorkflows.some((w) => w.presetId === presetId)) {
+      setPresetId(defaultPresetId);
     }
     setErrorMsg(null);
-  }, [open, initialProjectId, offeredProjects, workflows, presetId]);
+  }, [open, initialProjectId, visibleProjects, orderedWorkflows, presetId, defaultPresetId]);
 
   useEffect(() => {
     if (!open) return;
@@ -79,6 +105,11 @@ export function NewSessionDialog({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
+
+  const selectedWorkflow = useMemo(
+    () => workflows.find((w) => w.presetId === presetId) ?? workflows[0] ?? null,
+    [workflows, presetId],
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -148,7 +179,7 @@ export function NewSessionDialog({
               duration: reducedMotion ? 0 : 0.22,
               ease: [0.2, 0.9, 0.2, 1],
             }}
-            className="relative flex max-h-[88vh] w-full max-w-[520px] flex-col overflow-hidden"
+            className="relative flex max-h-[88vh] w-full max-w-[560px] flex-col overflow-hidden"
             style={{
               borderRadius: '28px',
               backgroundColor: 'var(--md-sys-color-surface-container-high)',
@@ -183,14 +214,16 @@ export function NewSessionDialog({
                   >
                     项目
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setUseCustomPath((v) => !v)}
-                    className="text-[12px] font-medium"
-                    style={{ color: 'var(--md-sys-color-primary)' }}
-                  >
-                    {useCustomPath ? '选择已有项目' : '自定义路径'}
-                  </button>
+                  {visibleProjects.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setUseCustomPath((v) => !v)}
+                      className="text-[12px] font-medium"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                    >
+                      {useCustomPath ? '选择已有项目' : '自定义路径'}
+                    </button>
+                  )}
                 </div>
 
                 {useCustomPath ? (
@@ -198,7 +231,7 @@ export function NewSessionDialog({
                     type="text"
                     value={customPath}
                     onChange={(e) => setCustomPath(e.target.value)}
-                    placeholder="f:\Applications\project"
+                    placeholder="E:\whiteboard"
                     className="wb-mono w-full border px-3.5 py-2.5 text-[13px] focus:outline-none"
                     style={{
                       borderRadius: '12px',
@@ -209,7 +242,7 @@ export function NewSessionDialog({
                   />
                 ) : (
                   <div className="flex flex-wrap gap-2">
-                    {offeredProjects.map((proj) => {
+                    {visibleProjects.map((proj) => {
                       const active = selectedProject === proj.projectId;
                       return (
                         <button
@@ -239,23 +272,44 @@ export function NewSessionDialog({
                 )}
               </div>
 
-              {/* Workflow preset */}
+              {/* Workflow preset + Expandable pipeline preview */}
               <div>
-                <div
-                  className="mb-2 text-[12.5px] font-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  协作流程
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span
+                    className="text-[12.5px] font-medium"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    协作流程
+                  </span>
+                  {onOpenWorkflowSettings && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenWorkflowSettings();
+                      }}
+                      className="inline-flex items-center gap-1 text-[12px] font-medium"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                    >
+                      <SlidersHorizontal size={12} />
+                      <span>在设置中调整</span>
+                    </button>
+                  )}
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {workflows.map((wf) => {
+
+                <div className="grid grid-cols-2 gap-2">
+                  {orderedWorkflows.map((wf) => {
                     const active = wf.presetId === presetId;
+                    const isSwarmPreset = wf.mode === 'swarm';
+                    const enabledRoleCount = roles.filter((r) => r.enabled).length;
                     return (
                       <button
                         key={wf.presetId}
                         type="button"
                         onClick={() => setPresetId(wf.presetId)}
-                        className="m3-interactive border p-3 text-left"
+                        className={`m3-interactive border p-3 text-left ${
+                          isSwarmPreset ? 'col-span-2' : ''
+                        }`}
                         style={{
                           borderRadius: '14px',
                           backgroundColor: active
@@ -269,19 +323,114 @@ export function NewSessionDialog({
                             : 'var(--md-sys-color-on-surface)',
                         }}
                       >
-                        <div className="text-[12.5px] font-medium">
-                          {wf.name}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-1.5 truncate text-[12.5px] font-medium">
+                            {isSwarmPreset && (
+                              <Sparkles
+                                size={13}
+                                className="shrink-0"
+                                style={{ color: 'var(--md-sys-color-primary)' }}
+                              />
+                            )}
+                            <span className="truncate">{wf.name}</span>
+                          </span>
+                          <span
+                            className="wb-tnum shrink-0 px-1.5 py-0.5 text-[10.5px]"
+                            style={{
+                              borderRadius: '6px',
+                              backgroundColor: isSwarmPreset
+                                ? 'var(--md-sys-color-primary-container)'
+                                : 'transparent',
+                              color: isSwarmPreset
+                                ? 'var(--md-sys-color-on-primary-container)'
+                                : undefined,
+                              opacity: isSwarmPreset ? 1 : 0.72,
+                            }}
+                          >
+                            {isSwarmPreset
+                              ? `智能编排 · ${wf.includeAllEnabledRoles ? enabledRoleCount : wf.stages[0]?.roleIds.length ?? 0} 位专家`
+                              : `${wf.stages.length} 阶段`}
+                          </span>
                         </div>
                         <div
-                          className="mt-0.5 text-[11px]"
+                          className="mt-1 truncate text-[11px]"
                           style={{ opacity: 0.78 }}
                         >
-                          {wf.stages.length} 个阶段
+                          {isSwarmPreset
+                            ? `主导人 @${wf.coordinatorRoleId ?? 'tech-lead'} 按角色擅长动态拆解任务组、按需并行调度并实时展示流转`
+                            : wf.stages.map((s) => s.title.replace(/^\d+\.\s*/, '')).join(' → ')}
                         </div>
                       </button>
                     );
                   })}
                 </div>
+
+                {selectedWorkflow && (
+                  <div
+                    className="mt-2.5 overflow-hidden border"
+                    style={{
+                      borderRadius: '16px',
+                      backgroundColor: 'var(--md-sys-color-surface-container)',
+                      borderColor: 'var(--md-sys-color-outline-variant)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      data-testid="new-session-workflow-toggle"
+                      aria-expanded={workflowExpanded}
+                      onClick={() => setWorkflowExpanded((v) => !v)}
+                      className="m3-interactive flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-[12px] font-medium"
+                      style={{ color: 'var(--md-sys-color-on-surface)' }}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        {workflowExpanded ? (
+                          <ChevronDown size={14} className="shrink-0" />
+                        ) : (
+                          <ChevronRight size={14} className="shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {workflowExpanded
+                            ? `收起「${selectedWorkflow.name}」编排详情`
+                            : selectedWorkflow.mode === 'swarm'
+                              ? `展开查看「${selectedWorkflow.name}」主导人与专家池`
+                              : `展开查看「${selectedWorkflow.name}」各阶段与成员分工`}
+                        </span>
+                      </span>
+                      <span
+                        className="wb-tnum shrink-0 text-[11px]"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {selectedWorkflow.mode === 'swarm'
+                          ? 'Swarm 模式'
+                          : `${selectedWorkflow.stages.length} 阶段`}
+                      </span>
+                    </button>
+
+                    <div
+                      className="wb-accordion"
+                      data-collapsed={workflowExpanded ? 'false' : 'true'}
+                    >
+                      <div className="wb-accordion-inner">
+                        <div
+                          className="border-t px-3.5 py-3"
+                          style={{
+                            borderColor: 'var(--md-sys-color-outline-variant)',
+                          }}
+                        >
+                          <WorkflowPipelinePreview
+                            workflow={selectedWorkflow}
+                            roles={roles}
+                            providers={providers}
+                            theme={theme}
+                            compact
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Title & Description */}
@@ -293,30 +442,6 @@ export function NewSessionDialog({
                   >
                     需求内容
                   </span>
-                  <div className="flex items-center gap-1.5">
-                    {QUICK_EXAMPLES.map((ex) => (
-                      <button
-                        key={ex.label}
-                        type="button"
-                        onClick={() => {
-                          setTitle(ex.title);
-                          setRequirement(ex.requirement);
-                          if (workflows.some((w) => w.presetId === ex.presetId)) {
-                            setPresetId(ex.presetId);
-                          }
-                        }}
-                        className="m3-interactive px-2.5 py-1 text-[11.5px]"
-                        style={{
-                          borderRadius: '12px',
-                          backgroundColor:
-                            'var(--md-sys-color-surface-container)',
-                          color: 'var(--md-sys-color-on-surface-variant)',
-                        }}
-                      >
-                        {ex.label}
-                      </button>
-                    ))}
-                  </div>
                 </div>
 
                 <input

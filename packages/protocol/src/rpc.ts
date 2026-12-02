@@ -27,9 +27,13 @@ import type {
   RunDetail,
   RunStatus,
   RunSummaryCard,
+  SandboxMode,
   StandaloneSessionInfo,
   StatusTag,
+  SwarmWorkGroup,
+  WorkflowMode,
   WorkflowPreset,
+  WorkflowStage,
   WorkspaceMode,
 } from './types.js';
 
@@ -102,6 +106,7 @@ export interface RoleOverrideSpec {
   enabled?: boolean;
   codexLaunchMode?: CodexLaunchMode;
   workspaceMode?: WorkspaceMode;
+  sandboxMode?: SandboxMode;
 }
 
 export interface BoardStartRunRequest {
@@ -199,6 +204,11 @@ export interface BoardPostRequest {
   expectedStageEpoch?: number;
   /** Token returned by UNREAD_BOARD_UPDATES or board_read to prove caller saw prior unread updates */
   pullAckToken?: string;
+  /** Optional dynamic Swarm plan update published by the coordinator */
+  swarmPlan?: {
+    goal: string;
+    groups: SwarmWorkGroup[];
+  };
   attachments?: BoardAttachment[];
   /** Optional role override for HTTP/UI simulation (defaults to caller role or 'user') */
   asRoleId?: string;
@@ -407,6 +417,69 @@ export interface ListModelsResponse {
   fetchedAtMs: number;
 }
 
+export interface CreateWorkflowPresetRequest {
+  presetId?: string;
+  name: string;
+  description?: string;
+  mode?: WorkflowMode;
+  coordinatorRoleId?: string;
+  includeAllEnabledRoles?: boolean;
+  maxAutonomousTurns?: number;
+  stages: WorkflowStage[];
+  callId?: string;
+}
+
+export interface UpdateWorkflowPresetRequest {
+  presetId: string;
+  name?: string;
+  description?: string;
+  mode?: WorkflowMode;
+  coordinatorRoleId?: string;
+  includeAllEnabledRoles?: boolean;
+  maxAutonomousTurns?: number;
+  stages?: WorkflowStage[];
+  callId?: string;
+}
+
+export interface WorkflowPresetMutationResponse {
+  ok: true;
+  workflow: WorkflowPreset;
+  workflows: WorkflowPreset[];
+}
+
+export interface DeleteWorkflowPresetResponse {
+  ok: true;
+  presetId: string;
+  workflows: WorkflowPreset[];
+}
+
+export interface UpdateRunRequest {
+  title?: string;
+  pinned?: boolean;
+  unread?: boolean;
+  archived?: boolean;
+  status?: 'paused' | 'running';
+}
+
+export interface UpdateRunResponse { ok: true; run: BoardRun }
+export interface DeleteRunResponse { ok: true; runId: string; mirrorCleanupFailedRunIds?: string[] }
+export interface RetryRunMemberResponse { ok: true; member: BoardRunMember }
+
+export interface CreateWorkspaceRequest { name?: string; workspaceCwd: string }
+export interface UpdateWorkspaceRequest { name?: string; pinned?: boolean; archived?: boolean }
+export interface WorkspaceMutationResponse {
+  ok: true;
+  workspace: OfferedProject;
+  workspaces: OfferedProject[];
+}
+export interface DeleteWorkspaceResponse {
+  mirrorCleanupFailedRunIds?: string[];
+  ok: true;
+  projectId: string;
+  deletedRunIds: string[];
+  workspaces: OfferedProject[];
+}
+
 export interface UpdateRoleProfileRequest {
   roleId: string;
   title?: string;
@@ -415,6 +488,7 @@ export interface UpdateRoleProfileRequest {
   model?: string | null;
   codexLaunchMode?: CodexLaunchMode;
   workspaceMode?: WorkspaceMode;
+  sandboxMode?: SandboxMode;
   enabled?: boolean;
   avatarUrl?: string | null;
   accentColor?: string;
@@ -434,6 +508,7 @@ export interface CreateRoleProfileRequest {
   model?: string | null;
   codexLaunchMode?: CodexLaunchMode;
   workspaceMode?: WorkspaceMode;
+  sandboxMode?: SandboxMode;
   avatarUrl?: string | null;
   accentColor?: string;
   enabled?: boolean;

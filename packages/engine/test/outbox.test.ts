@@ -141,3 +141,41 @@ test('decision_resume supersedes earlier pending outbox rows so stale turn_budge
   assert.equal(engine.store.getRun(runId)?.autonomousWakesSinceUser, 0, 'decision_resume must stay budget-exempt');
   engine.close();
 });
+
+test('unavailable provider defers outbox dispatch without invoking host transport until provider becomes available', () => {
+  const { engine, transport, runId } = fixture();
+  engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  engine.updateProviderCapabilities([
+    {
+      client: 'codex',
+      displayName: 'Codex',
+      atStart: true,
+      perMessage: true,
+      defaultModel: 'gpt-6.2-astra',
+      available: false,
+      availabilityReason: 'CLI offline',
+      models: [],
+    },
+  ]);
+  const rec = engine.store.enqueueOutbox({
+    eventId: 'unavail-1', runId, roleId: 'backend', targetSeq: 9, kind: 'doorbell', payloadText: '', nowMs: 1000,
+  });
+  const deferred = engine.doorbell.dispatchOutboxRecord(rec);
+  assert.deepEqual(deferred, { status: 'deferred', reason: 'provider_unavailable' });
+  assert.equal(transport.calls.length, 0);
+
+  engine.updateProviderCapabilities([
+    {
+      client: 'codex',
+      displayName: 'Codex',
+      atStart: true,
+      perMessage: true,
+      defaultModel: 'gpt-6.2-astra',
+      available: true,
+      models: [],
+    },
+  ]);
+  engine.doorbell.recover();
+  assert.equal(transport.calls.length, 1);
+  engine.close();
+});

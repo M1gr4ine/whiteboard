@@ -16,7 +16,7 @@ import {
   simpleRingSpec,
   type AgentBotActivity,
 } from '../hud-bots';
-import { getClientMeta } from '../api/format';
+import { formatCurrencyBalance, getClientMeta } from '../api/format';
 import {
   getHudWindowMetrics,
   type HudEdge,
@@ -86,14 +86,17 @@ export function HudModeView({
   const [activeIndex, setActiveIndex] = useState(0);
   const [exiting, setExiting] = useState(false);
   const [enterSeq, setEnterSeq] = useState(0);
+  const [dragEndSeq, setDragEndSeq] = useState(0);
 
   const lastLiveDecisionKeyRef = useRef<string | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const enterTimerRef = useRef<number | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
+  const suppressClickTimerRef = useRef<number | null>(null);
   const prevPrefsKeyRef = useRef<string>(`${hudPrefs.edge}:${hudPrefs.scale}`);
   const preserveAxisOnceRef = useRef<boolean>(false);
   const suppressClickRef = useRef<boolean>(false);
+  const isDraggingRef = useRef<boolean>(false);
   const hudPrefsRef = useRef<HudPrefs>(hudPrefs);
   hudPrefsRef.current = hudPrefs;
 
@@ -104,13 +107,29 @@ export function HudModeView({
   useEffect(() => {
     const onHudEnter = () => {
       hudWindowActiveRef.current = true;
+      isDraggingRef.current = false;
+      suppressClickRef.current = false;
       setExiting(false);
       setHoveredClient(null);
       setEnterSeq((n) => n + 1);
     };
+    const onHudDragEnded = () => {
+      isDraggingRef.current = false;
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressClickTimerRef.current = null;
+        suppressClickRef.current = false;
+      }, 140);
+      preserveAxisOnceRef.current = true;
+      setDragEndSeq((n) => n + 1);
+    };
     window.addEventListener('whiteboard-hud-enter', onHudEnter);
+    window.addEventListener('whiteboard-hud-drag-ended', onHudDragEnded);
     return () => {
       window.removeEventListener('whiteboard-hud-enter', onHudEnter);
+      window.removeEventListener('whiteboard-hud-drag-ended', onHudDragEnded);
     };
   }, []);
 
@@ -156,6 +175,9 @@ export function HudModeView({
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
       if (enterTimerRef.current !== null) window.clearTimeout(enterTimerRef.current);
       if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
     };
   }, []);
 
@@ -203,7 +225,7 @@ export function HudModeView({
 
   // Sync native Tauri transparent "hud" window geometry & edge anchoring (only while HUD is active)
   useEffect(() => {
-    if (!inDesktop || !hudWindowActiveRef.current) return;
+    if (!inDesktop || !hudWindowActiveRef.current || isDraggingRef.current) return;
     if (resizeTimerRef.current !== null) {
       window.clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = null;
@@ -229,9 +251,10 @@ export function HudModeView({
       });
     } else {
       // Wait for 260ms CSS collapse animation before shrinking native window -> zero clipping!
-      const delayMs = reducedMotion ? 0 : 275;
+      const delayMs = reducedMotion || preserveAxis ? 0 : 275;
       resizeTimerRef.current = window.setTimeout(() => {
         resizeTimerRef.current = null;
+        if (isDraggingRef.current) return;
         void syncNativeHudMode({
           hud: true,
           expanded: false,
@@ -251,6 +274,7 @@ export function HudModeView({
     metrics.width,
     metrics.height,
     reducedMotion,
+    dragEndSeq,
   ]);
 
   const cancelHoverTimers = useCallback(() => {
@@ -266,6 +290,7 @@ export function HudModeView({
 
   const handleAgentMouseEnter = useCallback(
     (client: ClientKind) => {
+      if (isDraggingRef.current) return;
       if (leaveTimerRef.current !== null) {
         window.clearTimeout(leaveTimerRef.current);
         leaveTimerRef.current = null;
@@ -282,6 +307,7 @@ export function HudModeView({
       }
       enterTimerRef.current = window.setTimeout(() => {
         enterTimerRef.current = null;
+        if (isDraggingRef.current) return;
         setHoveredClient(client);
       }, 120);
     },
@@ -289,6 +315,7 @@ export function HudModeView({
   );
 
   const handleSurfaceMouseEnter = useCallback(() => {
+    if (isDraggingRef.current) return;
     if (leaveTimerRef.current !== null) {
       window.clearTimeout(leaveTimerRef.current);
       leaveTimerRef.current = null;
@@ -296,6 +323,7 @@ export function HudModeView({
   }, []);
 
   const handleSurfaceMouseLeave = useCallback(() => {
+    if (isDraggingRef.current) return;
     if (enterTimerRef.current !== null) {
       window.clearTimeout(enterTimerRef.current);
       enterTimerRef.current = null;
@@ -306,6 +334,7 @@ export function HudModeView({
     }
     leaveTimerRef.current = window.setTimeout(() => {
       leaveTimerRef.current = null;
+      if (isDraggingRef.current) return;
       setHoveredClient(null);
     }, 180);
   }, [hoveredClient]);
@@ -373,14 +402,27 @@ export function HudModeView({
         const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
         if (dist >= 5) {
           started = true;
+          isDraggingRef.current = true;
           suppressClickRef.current = true;
-          window.setTimeout(() => {
-            suppressClickRef.current = false;
-          }, 260);
+          if (suppressClickTimerRef.current !== null) {
+            window.clearTimeout(suppressClickTimerRef.current);
+            suppressClickTimerRef.current = null;
+          }
+          if (resizeTimerRef.current !== null) {
+            window.clearTimeout(resizeTimerRef.current);
+            resizeTimerRef.current = null;
+          }
           cancelHoverTimers();
           setHoveredClient(null);
           cleanup();
-          startNativeWindowDrag();
+          void startNativeWindowDrag().then((dragStarted) => {
+            if (!dragStarted && isDraggingRef.current) {
+              isDraggingRef.current = false;
+              suppressClickRef.current = false;
+              preserveAxisOnceRef.current = true;
+              setDragEndSeq((n) => n + 1);
+            }
+          });
         }
       };
 
@@ -517,8 +559,22 @@ export function HudModeView({
       <div className="flex items-center gap-2.5">
         {hudProviders.map((prov) => {
           const meta = getClientMeta(prov.client);
-          const left = prov.quota?.left ?? 100;
-          const used = Math.max(0, Math.min(100, 100 - left));
+          const hasQuota = prov.quota !== undefined;
+          const left = hasQuota ? Math.max(0, Math.min(100, Math.round(prov.quota!.left))) : null;
+          const used = left !== null ? Math.max(0, Math.min(100, 100 - left)) : 0;
+          const billing = prov.usage?.billing?.[0];
+          const badgeText =
+            left !== null
+              ? `${left}%`
+              : billing
+                ? formatCurrencyBalance(billing.amount, billing.currency)
+                : '—';
+          const titleSummary =
+            left !== null
+              ? `剩余 ${left}%`
+              : billing
+                ? `余额 ${formatCurrencyBalance(billing.amount, billing.currency)}`
+                : prov.usage?.notice || '暂无实时配额';
           const activity = clientActivities(prov.client);
           const isHovered = hoveredClient === prov.client;
           return (
@@ -540,7 +596,7 @@ export function HudModeView({
                   ? 'var(--md-sys-color-surface-container-high)'
                   : 'transparent',
               }}
-              title={`${prov.displayName} · 剩余 ${left}%（拖动移动，双击展开）`}
+              title={`${prov.displayName} · ${titleSummary}（拖动移动，双击展开）`}
             >
               <div
                 className="relative flex shrink-0 items-center justify-center"
@@ -579,7 +635,7 @@ export function HudModeView({
                   color: 'var(--md-sys-color-on-surface-variant)',
                 }}
               >
-                {left}%
+                {badgeText}
               </span>
             </button>
           );
@@ -654,8 +710,22 @@ export function HudModeView({
       <div className="flex flex-col items-center gap-2">
         {hudProviders.map((prov) => {
           const meta = getClientMeta(prov.client);
-          const left = prov.quota?.left ?? 100;
-          const used = Math.max(0, Math.min(100, 100 - left));
+          const hasQuota = prov.quota !== undefined;
+          const left = hasQuota ? Math.max(0, Math.min(100, Math.round(prov.quota!.left))) : null;
+          const used = left !== null ? Math.max(0, Math.min(100, 100 - left)) : 0;
+          const billing = prov.usage?.billing?.[0];
+          const badgeText =
+            left !== null
+              ? `${left}%`
+              : billing
+                ? formatCurrencyBalance(billing.amount, billing.currency)
+                : '—';
+          const titleSummary =
+            left !== null
+              ? `剩余 ${left}%`
+              : billing
+                ? `余额 ${formatCurrencyBalance(billing.amount, billing.currency)}`
+                : prov.usage?.notice || '暂无实时配额';
           const activity = clientActivities(prov.client);
           const isHovered = hoveredClient === prov.client;
           return (
@@ -677,7 +747,7 @@ export function HudModeView({
                   ? 'var(--md-sys-color-surface-container-high)'
                   : 'transparent',
               }}
-              title={`${prov.displayName} · 剩余 ${left}%（拖动移动，双击展开）`}
+              title={`${prov.displayName} · ${titleSummary}（拖动移动，双击展开）`}
             >
               <div
                 className="relative flex shrink-0 items-center justify-center"
@@ -713,7 +783,7 @@ export function HudModeView({
                 className="wb-mono text-[9.5px] font-medium leading-none"
                 style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
               >
-                {left}%
+                {badgeText}
               </span>
             </button>
           );

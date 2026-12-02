@@ -223,18 +223,27 @@ export function BriefMessageRow({
     }
   };
 
-  // System event notices render quietly centered
+  // System event notices render quietly centered (tinted clearly on driver/turn errors)
   if (isSystemPost && !isRetracted) {
+    const isErrorNotice =
+      post.body.includes('失败') ||
+      post.body.includes('异常') ||
+      post.body.includes('错误') ||
+      post.body.toLowerCase().includes('error');
     return (
       <div
         data-post-seq={post.seq}
         className="my-2 flex justify-center px-4 text-center"
       >
         <span
-          className="rounded-[12px] px-3 py-1 text-[12px]"
+          className="max-w-[85%] rounded-[12px] px-3 py-1.5 text-[12px] leading-relaxed"
           style={{
-            backgroundColor: 'var(--md-sys-color-surface-container-low)',
-            color: 'var(--md-sys-color-on-surface-variant)',
+            backgroundColor: isErrorNotice
+              ? 'var(--md-sys-color-error-container)'
+              : 'var(--md-sys-color-surface-container-low)',
+            color: isErrorNotice
+              ? 'var(--md-sys-color-on-error-container)'
+              : 'var(--md-sys-color-on-surface-variant)',
           }}
         >
           {post.body}
