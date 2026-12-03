@@ -1,12 +1,35 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowUp, AtSign, Loader2, Square, Users, X } from 'lucide-react';
+import {
+  ArrowUp,
+  AtSign,
+  Code2,
+  FileCode2,
+  FileText,
+  Loader2,
+  Paperclip,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
 import type {
+  BoardAttachment,
   BoardPost,
   BoardPostRequest,
   BoardRunMember,
   RoleProfile,
+  WorkspaceFileEntry,
 } from '@whiteboard/protocol';
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_PER_POST,
+  whiteboardApi,
+} from '../../api/client';
+import { formatByteSize, makeCallId } from '../../api/format';
 import {
   ChatAvatar,
   cleanHumanBriefText,
@@ -14,39 +37,145 @@ import {
   getSpeakerName,
 } from './chatUtils';
 
+const LONG_PASTE_CHAR_THRESHOLD = 1500;
+const LONG_PASTE_LINE_THRESHOLD = 30;
+
+interface DraftAttachmentItem {
+  localId: string;
+  status: 'uploading' | 'ready';
+  kind: 'image' | 'file' | 'snippet';
+  label: string;
+  sizeBytes?: number;
+  previewUrl?: string;
+  snippetContent?: string;
+  attachment?: BoardAttachment;
+}
+
+type MentionCandidate =
+  | {
+      key: string;
+      type: 'member';
+      roleId: string;
+      name: string;
+      subtitle?: string;
+      client?: string;
+      avatarUrl?: string | null;
+      isAll?: boolean;
+      isCloneSpawn?: boolean;
+    }
+  | {
+      key: string;
+      type: 'file';
+      file: WorkspaceFileEntry;
+    };
+
+interface ActiveAtTrigger {
+  start: number;
+  end: number;
+  query: string;
+}
+
+function findActiveAtTrigger(
+  value: string,
+  cursorPos: number,
+): ActiveAtTrigger | null {
+  const before = value.slice(0, cursorPos);
+  const match = /(?:^|[\s([{"'，。！？、；：])@([^\s@]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1];
+  const atIndex = cursorPos - query.length - 1;
+  return {
+    start: atIndex,
+    end: cursorPos,
+    query,
+  };
+}
+
 export interface ChatComposerProps {
+  runId: string;
+  isSwarm?: boolean;
   members: BoardRunMember[];
   roles: RoleProfile[];
   supersedeTarget: BoardPost | null;
   onClearSupersede: () => void;
   pendingMention?: { token: string; nonce: number } | null;
   isWorking?: boolean;
+  canRecover?: boolean;
+  interruptedReason?: string | null;
   onStopRun?: () => Promise<unknown> | void;
+  onRecoverRun?: () => Promise<unknown> | void;
   isLight: boolean;
   reducedMotion: boolean;
   onSubmitPost: (input: Omit<BoardPostRequest, 'runId'>) => Promise<unknown>;
 }
 
 export function ChatComposer({
+  runId,
+  isSwarm = false,
   members,
   roles,
   supersedeTarget,
   onClearSupersede,
   pendingMention,
   isWorking = false,
+  canRecover = false,
+  interruptedReason = null,
   onStopRun,
+  onRecoverRun,
   isLight,
   reducedMotion,
   onSubmitPost,
 }: ChatComposerProps) {
   const [text, setText] = useState('');
+  const [draftAttachments, setDraftAttachments] = useState<
+    DraftAttachmentItem[]
+  >([]);
+  const [composerError, setComposerError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false);
+  const [atTrigger, setAtTrigger] = useState<ActiveAtTrigger | null>(null);
+  const [activeCandidateIdx, setActiveCandidateIdx] = useState(0);
+  const [fileResults, setFileResults] = useState<WorkspaceFileEntry[]>([]);
+  const [searchingFiles, setSearchingFiles] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [previewItem, setPreviewItem] = useState<DraftAttachmentItem | null>(
+    null,
+  );
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const isComposingRef = useRef(false);
+  const dragDepthRef = useRef(0);
   const lastMentionNonceRef = useRef<number>(0);
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+  const prevRunIdRef = useRef<string>(runId);
+
+  // Revoke any remaining blob preview URLs on unmount
+  useEffect(() => {
+    const urls = objectUrlsRef.current;
+    return () => {
+      urls.forEach((u) => URL.revokeObjectURL(u));
+      urls.clear();
+    };
+  }, []);
+
+  // Reset draft attachments and menus when switching sessions
+  useEffect(() => {
+    if (prevRunIdRef.current !== runId) {
+      prevRunIdRef.current = runId;
+      objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      objectUrlsRef.current.clear();
+      setDraftAttachments([]);
+      setComposerError(null);
+      setMentionMenuOpen(false);
+      setAtTrigger(null);
+      setPreviewItem(null);
+    }
+  }, [runId]);
 
   useEffect(() => {
     if (!pendingMention || pendingMention.nonce === lastMentionNonceRef.current) {
@@ -63,7 +192,7 @@ export function ChatComposer({
     textareaRef.current?.focus();
   }, [pendingMention]);
 
-  // Close mention chip picker on outside click
+  // Close mention popup on outside click
   useEffect(() => {
     if (!mentionMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
@@ -83,46 +212,451 @@ export function ChatComposer({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(128, Math.max(24, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(136, Math.max(24, el.scrollHeight))}px`;
   }, [text]);
 
-  const insertMention = (token: string) => {
-    setText((prev) => {
-      // Replace trailing bare `@` if user typed `@` to open the picker
-      if (prev.endsWith('@')) {
-        return `${prev.slice(0, -1)}${token} `;
-      }
-      const trimmedEnd = prev.trimEnd();
-      if (!trimmedEnd) return `${token} `;
-      if (trimmedEnd.includes(token)) return prev;
-      return `${trimmedEnd} ${token} `;
-    });
-    setMentionMenuOpen(false);
-    textareaRef.current?.focus();
-  };
+  // 150ms debounced workspace file search when `@` menu is open
+  const mentionQuery = atTrigger?.query ?? '';
+  useEffect(() => {
+    if (!mentionMenuOpen || !runId) {
+      setFileResults([]);
+      setSearchingFiles(false);
+      return;
+    }
 
-  const handleChange = (value: string) => {
-    setText(value);
-    if (/(?:^|\s)@$/.test(value)) {
-      setMentionMenuOpen(true);
-    } else if (mentionMenuOpen && !value.includes('@')) {
+    const controller = new AbortController();
+    setSearchingFiles(true);
+    const timer = window.setTimeout(() => {
+      void whiteboardApi
+        .listRunFiles(runId, mentionQuery.trim(), 10, controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setFileResults(res.files ?? []);
+            setSearchingFiles(false);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setFileResults([]);
+            setSearchingFiles(false);
+          }
+        });
+    }, 150);
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [mentionMenuOpen, runId, mentionQuery]);
+
+  // Combined Member + Clone Instance + Workspace File candidates
+  const candidates = useMemo<MentionCandidate[]>(() => {
+    if (!mentionMenuOpen) return [];
+    const q = mentionQuery.trim().toLowerCase();
+    const list: MentionCandidate[] = [];
+
+    for (const member of members) {
+      const name = getSpeakerName(
+        member.roleId,
+        roles,
+        member.templateRoleId,
+      );
+      if (
+        !q ||
+        member.roleId.toLowerCase().includes(q) ||
+        name.toLowerCase().includes(q)
+      ) {
+        list.push({
+          key: `m:${member.roleId}`,
+          type: 'member',
+          roleId: member.roleId,
+          name,
+          subtitle: `@${member.roleId}`,
+          client: member.effectiveClient,
+          avatarUrl: getRoleAvatarUrl(
+            member.roleId,
+            roles,
+            member.templateRoleId,
+          ),
+        });
+      }
+    }
+
+    // Swarm concurrent instance suggestions when user types e.g. `@backend-` or `@investigator-2`
+    if (isSwarm && q) {
+      const shardMatch = /^([a-z0-9][a-z0-9_-]{0,20})-([1-6]?)$/.exec(q);
+      if (shardMatch) {
+        const baseId = shardMatch[1];
+        const numFilter = shardMatch[2];
+        const baseEnrolled = members.find(
+          (m) => m.roleId === baseId && !m.templateRoleId,
+        );
+        const baseRole = roles.find((r) => r.roleId === baseId && r.enabled);
+        if (baseEnrolled && baseRole) {
+          const indices = numFilter
+            ? [Number(numFilter)]
+            : [1, 2, 3];
+          for (const n of indices) {
+            const cloneId = `${baseId}-${n}`;
+            if (members.some((m) => m.roleId === cloneId)) continue;
+            list.push({
+              key: `clone:${cloneId}`,
+              type: 'member',
+              roleId: cloneId,
+              name: `${getSpeakerName(baseId, roles)} #${n}`,
+              subtitle: `并发分片 @${cloneId}`,
+              client: baseEnrolled.effectiveClient,
+              avatarUrl: getRoleAvatarUrl(baseId, roles),
+              isCloneSpawn: true,
+            });
+          }
+        }
+      }
+    }
+
+    if (!q || 'all'.includes(q) || '全体成员'.includes(q)) {
+      list.push({
+        key: 'm:all',
+        type: 'member',
+        roleId: 'all',
+        name: '全体成员',
+        subtitle: '@all',
+        isAll: true,
+      });
+    }
+
+    for (const file of fileResults) {
+      list.push({
+        key: `f:${file.path}`,
+        type: 'file',
+        file,
+      });
+    }
+
+    return list;
+  }, [mentionMenuOpen, mentionQuery, members, roles, isSwarm, fileResults]);
+
+  useEffect(() => {
+    setActiveCandidateIdx(0);
+  }, [mentionQuery, fileResults.length, mentionMenuOpen]);
+
+  const removeDraftItem = useCallback((localId: string) => {
+    setDraftAttachments((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+        objectUrlsRef.current.delete(target.previewUrl);
+      }
+      return prev.filter((item) => item.localId !== localId);
+    });
+  }, []);
+
+  const uploadFiles = useCallback(
+    async (incoming: File[]) => {
+      if (incoming.length === 0) return;
+      setComposerError(null);
+
+      const remainingSlots =
+        MAX_ATTACHMENTS_PER_POST - draftAttachments.length;
+      if (remainingSlots <= 0) {
+        setComposerError(
+          `单条消息最多添加 ${MAX_ATTACHMENTS_PER_POST} 个附件`,
+        );
+        return;
+      }
+
+      const accepted = incoming.slice(0, remainingSlots);
+      if (incoming.length > remainingSlots) {
+        setComposerError(
+          `已超出上限，仅保留前 ${remainingSlots} 个附件（最多 ${MAX_ATTACHMENTS_PER_POST} 个）`,
+        );
+      }
+
+      for (const file of accepted) {
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          setComposerError(`「${file.name}」超过 10 MB 大小限制`);
+          continue;
+        }
+        const isImg = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type);
+        const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+        if (previewUrl) objectUrlsRef.current.add(previewUrl);
+
+        const localId = makeCallId('draft_att');
+        const label =
+          file.name?.trim() ||
+          `paste-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
+
+        setDraftAttachments((prev) => [
+          ...prev,
+          {
+            localId,
+            status: 'uploading',
+            kind: isImg ? 'image' : 'file',
+            label,
+            sizeBytes: file.size,
+            previewUrl,
+          },
+        ]);
+
+        try {
+          const res = await whiteboardApi.uploadRunAttachment(
+            runId,
+            file,
+            label,
+          );
+          setDraftAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    status: 'ready',
+                    kind:
+                      res.attachment.kind === 'image' ? 'image' : 'file',
+                    label: res.attachment.label,
+                    sizeBytes: res.attachment.sizeBytes,
+                    attachment: res.attachment,
+                  }
+                : item,
+            ),
+          );
+        } catch (err) {
+          if (previewUrl) {
+            URL.revokeObjectURL(previewUrl);
+            objectUrlsRef.current.delete(previewUrl);
+          }
+          setDraftAttachments((prev) =>
+            prev.filter((item) => item.localId !== localId),
+          );
+          setComposerError(
+            err instanceof Error ? err.message : `上传「${label}」失败`,
+          );
+        }
+      }
+    },
+    [draftAttachments.length, runId],
+  );
+
+  const foldLongPasteAsSnippet = useCallback(
+    async (pastedText: string) => {
+      if (draftAttachments.length >= MAX_ATTACHMENTS_PER_POST) {
+        setComposerError(
+          `单条消息最多添加 ${MAX_ATTACHMENTS_PER_POST} 个附件`,
+        );
+        return;
+      }
+      const bytes = new TextEncoder().encode(pastedText);
+      if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+        setComposerError('粘贴内容超过 10 MB 上限');
+        return;
+      }
+
+      setComposerError(null);
+      const lineCount = pastedText.split(/\r?\n/).length;
+      const label = `粘贴片段 (${lineCount} 行 · ${formatByteSize(bytes.byteLength)})`;
+      const localId = makeCallId('draft_snip');
+
+      setDraftAttachments((prev) => [
+        ...prev,
+        {
+          localId,
+          status: 'uploading',
+          kind: 'snippet',
+          label,
+          sizeBytes: bytes.byteLength,
+          snippetContent: pastedText,
+        },
+      ]);
+
+      try {
+        const uploaded = await whiteboardApi.uploadSnippetAttachment(
+          { runId },
+          pastedText,
+          label,
+        );
+        setDraftAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: 'ready',
+                  attachment: uploaded,
+                }
+              : item,
+          ),
+        );
+      } catch (err) {
+        setDraftAttachments((prev) =>
+          prev.filter((item) => item.localId !== localId),
+        );
+        setComposerError(
+          err instanceof Error ? err.message : '粘贴片段保存失败',
+        );
+      }
+    },
+    [draftAttachments.length, runId],
+  );
+
+  const selectCandidate = useCallback(
+    (candidate: MentionCandidate) => {
+      const el = textareaRef.current;
+      if (candidate.type === 'member') {
+        const token = `@${candidate.roleId}`;
+        setText((prev) => {
+          if (atTrigger) {
+            const prefix = prev.slice(0, atTrigger.start);
+            const suffix = prev.slice(atTrigger.end);
+            const nextVal = `${prefix}${token} ${suffix.replace(/^\s+/, '')}`;
+            const nextCursor = prefix.length + token.length + 1;
+            window.requestAnimationFrame(() => {
+              el?.focus();
+              el?.setSelectionRange(nextCursor, nextCursor);
+            });
+            return nextVal;
+          }
+          const trimmed = prev.trimEnd();
+          return trimmed ? `${trimmed} ${token} ` : `${token} `;
+        });
+      } else {
+        // Attach workspace file reference chip cleanly & strip `@query` trigger
+        if (draftAttachments.length >= MAX_ATTACHMENTS_PER_POST) {
+          setComposerError(
+            `单条消息最多添加 ${MAX_ATTACHMENTS_PER_POST} 个附件`,
+          );
+        } else if (
+          !draftAttachments.some(
+            (d) => d.attachment?.path === candidate.file.path,
+          )
+        ) {
+          const att: BoardAttachment = {
+            id: `att_${Math.random().toString(16).slice(2, 14).padEnd(12, '0').slice(0, 12)}`,
+            kind: 'file',
+            label: candidate.file.name,
+            path: candidate.file.path,
+            relPath: candidate.file.path,
+          };
+          setDraftAttachments((prev) => [
+            ...prev,
+            {
+              localId: makeCallId('draft_file'),
+              status: 'ready',
+              kind: 'file',
+              label: candidate.file.name,
+              attachment: att,
+            },
+          ]);
+        }
+
+        if (atTrigger) {
+          setText((prev) => {
+            const prefix = prev.slice(0, atTrigger.start);
+            const suffix = prev.slice(atTrigger.end);
+            const nextVal = `${prefix}${suffix}`;
+            window.requestAnimationFrame(() => {
+              el?.focus();
+              el?.setSelectionRange(prefix.length, prefix.length);
+            });
+            return nextVal;
+          });
+        }
+      }
+
       setMentionMenuOpen(false);
+      setAtTrigger(null);
+      el?.focus();
+    },
+    [atTrigger, draftAttachments],
+  );
+
+  const syncAtTriggerFromInput = (
+    value: string,
+    cursorPos: number | null | undefined,
+  ) => {
+    const pos = cursorPos ?? value.length;
+    const found = findActiveAtTrigger(value, pos);
+    if (found) {
+      setAtTrigger(found);
+      setMentionMenuOpen(true);
+    } else {
+      setAtTrigger(null);
+      if (mentionMenuOpen) {
+        setMentionMenuOpen(false);
+      }
     }
   };
 
+  const handleToggleAtButton = () => {
+    if (mentionMenuOpen) {
+      setMentionMenuOpen(false);
+      setAtTrigger(null);
+      return;
+    }
+    const el = textareaRef.current;
+    const pos = el?.selectionStart ?? text.length;
+    const existing = findActiveAtTrigger(text, pos);
+    if (existing) {
+      setAtTrigger(existing);
+      setMentionMenuOpen(true);
+      el?.focus();
+      return;
+    }
+    const needLeadingSpace =
+      pos > 0 && !/[\s([{"'，。！？、；：]/.test(text[pos - 1]);
+    const insert = needLeadingSpace ? ' @' : '@';
+    const nextVal = `${text.slice(0, pos)}${insert}${text.slice(pos)}`;
+    const nextCursor = pos + insert.length;
+    setText(nextVal);
+    setAtTrigger({
+      start: nextCursor - 1,
+      end: nextCursor,
+      query: '',
+    });
+    setMentionMenuOpen(true);
+    window.requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const readyAttachments = useMemo(
+    () =>
+      draftAttachments
+        .filter(
+          (item): item is DraftAttachmentItem & { attachment: BoardAttachment } =>
+            item.status === 'ready' && Boolean(item.attachment),
+        )
+        .map((item) => item.attachment),
+    [draftAttachments],
+  );
+
+  const isUploading = draftAttachments.some((d) => d.status === 'uploading');
+  const hasSendableContent =
+    text.trim().length > 0 || readyAttachments.length > 0;
+
   const handleSubmit = async () => {
     const trimmed = text.trim();
-    if (!trimmed || sending) return;
+    if ((!trimmed && readyAttachments.length === 0) || sending || isUploading) {
+      return;
+    }
     setSending(true);
     setMentionMenuOpen(false);
+    setAtTrigger(null);
+    setComposerError(null);
     try {
-      await onSubmitPost({
+      const res = await onSubmitPost({
         text: trimmed,
         kind: 'note',
         supersedes: supersedeTarget?.seq,
+        ...(readyAttachments.length > 0
+          ? { attachments: readyAttachments }
+          : {}),
       });
-      setText('');
-      if (supersedeTarget) onClearSupersede();
+      if (res !== null) {
+        setText('');
+        objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+        objectUrlsRef.current.clear();
+        setDraftAttachments([]);
+        if (supersedeTarget) onClearSupersede();
+      }
     } finally {
       setSending(false);
     }
@@ -138,92 +672,289 @@ export function ChatComposer({
     }
   };
 
-  const hasInput = text.trim().length > 0;
+  const handleRecover = async () => {
+    if (!onRecoverRun || recovering) return;
+    setRecovering(true);
+    try {
+      await onRecoverRun();
+    } finally {
+      setRecovering(false);
+    }
+  };
+
+  const hasAnyDraft = text.trim().length > 0 || draftAttachments.length > 0;
   const showStopButton = Boolean(
-    isWorking && onStopRun && !hasInput && !sending,
+    isWorking && onStopRun && !hasAnyDraft && !sending && !isUploading,
   );
+  const showRecoverButton = Boolean(
+    !showStopButton &&
+      canRecover &&
+      onRecoverRun &&
+      !hasAnyDraft &&
+      !sending &&
+      !isUploading,
+  );
+
+  const memberCandidates = candidates.filter((c) => c.type === 'member');
+  const fileCandidates = candidates.filter((c) => c.type === 'file');
 
   return (
     <div
       ref={containerRef}
       className="relative w-full max-w-[920px] shrink-0 pb-4 pl-4 pr-10 pt-2"
     >
-      {/* Floating @ mention chip selector */}
+      {/* Hidden native file input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          if (picked.length > 0) {
+            void uploadFiles(picked);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Dual-Mode `@` Autocomplete Popup (Members + Workspace Files) */}
       <AnimatePresence>
         {mentionMenuOpen && (
           <motion.div
+            role="listbox"
+            aria-label="提及成员或引用工作区文件"
+            data-testid="chat-mention-menu"
             initial={reducedMotion ? false : { opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={reducedMotion ? undefined : { opacity: 0, y: 4 }}
-            transition={{ duration: reducedMotion ? 0 : 0.15 }}
-            className="mb-2 flex flex-wrap items-center gap-1.5 rounded-[16px] p-2"
+            transition={{ duration: reducedMotion ? 0 : 0.14 }}
+            className="mb-2 max-h-[280px] overflow-y-auto rounded-[16px] p-2"
             style={{
               backgroundColor: 'var(--md-sys-color-surface-container-high)',
               border: '1px solid var(--md-sys-color-outline-variant)',
               boxShadow: 'var(--md-sys-elevation-level2)',
             }}
           >
-            {members.map((member) => {
-              const name = getSpeakerName(member.roleId, roles);
-              return (
-                <button
-                  key={member.roleId}
-                  type="button"
-                  onClick={() => insertMention(`@${member.roleId}`)}
-                  className="m3-interactive inline-flex items-center gap-1.5 rounded-[12px] px-2.5 py-1 text-[12.5px] font-medium"
-                  style={{
-                    backgroundColor:
-                      'var(--md-sys-color-surface-container-lowest)',
-                    color: 'var(--md-sys-color-on-surface)',
-                    border: '1px solid var(--md-sys-color-outline-variant)',
-                  }}
+            {memberCandidates.length > 0 && (
+              <div>
+                <div
+                  className="px-2 pb-1 pt-0.5 text-[10.5px] font-semibold uppercase tracking-[0.06em]"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                 >
-                  <ChatAvatar
-                    client={member.effectiveClient}
-                    avatarUrl={getRoleAvatarUrl(member.roleId, roles)}
-                    name={name}
-                    frameSize={20}
-                    botSize={16}
-                    activity="idle"
-                    isLight={isLight}
-                    reducedMotion={reducedMotion}
-                    borderColor="transparent"
-                    backgroundColor="transparent"
-                  />
-                  <span>{name}</span>
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              onClick={() => insertMention('@all')}
-              className="m3-interactive inline-flex items-center gap-1.5 rounded-[12px] px-2.5 py-1 text-[12.5px] font-medium"
-              style={{
-                backgroundColor: 'var(--md-sys-color-secondary-container)',
-                color: 'var(--md-sys-color-on-secondary-container)',
-              }}
+                  团队成员
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 px-1 pb-1.5">
+                  {memberCandidates.map((cand) => {
+                    if (cand.type !== 'member') return null;
+                    const flatIdx = candidates.findIndex(
+                      (c) => c.key === cand.key,
+                    );
+                    const isActive = flatIdx === activeCandidateIdx;
+                    return (
+                      <button
+                        key={cand.key}
+                        type="button"
+                        role="option"
+                        aria-selected={isActive}
+                        onMouseEnter={() => setActiveCandidateIdx(flatIdx)}
+                        onClick={() => selectCandidate(cand)}
+                        className="m3-interactive inline-flex items-center gap-1.5 rounded-[12px] px-2.5 py-1 text-[12.5px] font-medium"
+                        style={{
+                          backgroundColor: cand.isAll
+                            ? 'var(--md-sys-color-secondary-container)'
+                            : isActive
+                              ? 'var(--md-sys-color-primary-container)'
+                              : 'var(--md-sys-color-surface-container-lowest)',
+                          color: cand.isAll
+                            ? 'var(--md-sys-color-on-secondary-container)'
+                            : isActive
+                              ? 'var(--md-sys-color-on-primary-container)'
+                              : 'var(--md-sys-color-on-surface)',
+                          border: `1px solid ${
+                            isActive
+                              ? 'var(--md-sys-color-primary)'
+                              : 'var(--md-sys-color-outline-variant)'
+                          }`,
+                        }}
+                      >
+                        {cand.isAll ? (
+                          <Users size={13} />
+                        ) : cand.isCloneSpawn ? (
+                          <Sparkles size={12} />
+                        ) : (
+                          <ChatAvatar
+                            client={cand.client}
+                            avatarUrl={cand.avatarUrl}
+                            name={cand.name}
+                            frameSize={20}
+                            botSize={16}
+                            activity="idle"
+                            isLight={isLight}
+                            reducedMotion={reducedMotion}
+                            borderColor="transparent"
+                            backgroundColor="transparent"
+                          />
+                        )}
+                        <span>{cand.name}</span>
+                        {cand.isCloneSpawn && (
+                          <span className="wb-mono text-[10.5px] opacity-75">
+                            @{cand.roleId}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Workspace Files Section */}
+            <div
+              className={memberCandidates.length > 0 ? 'border-t pt-1.5' : ''}
+              style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
             >
-              <Users size={13} />
-              <span>全体成员</span>
-            </button>
+              <div className="flex items-center justify-between px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-[0.06em]">
+                <span
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  工作区文件引用
+                </span>
+                {searchingFiles && (
+                  <Loader2
+                    size={11}
+                    className="wb-animate-spin"
+                    style={{ color: 'var(--md-sys-color-primary)' }}
+                  />
+                )}
+              </div>
+
+              {fileCandidates.length === 0 ? (
+                <div
+                  className="px-2 py-1 text-[11.5px]"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  {searchingFiles
+                    ? '正在检索文件…'
+                    : mentionQuery
+                      ? '未找到匹配的工作区文件'
+                      : '继续输入文件名以检索引用…'}
+                </div>
+              ) : (
+                <div className="space-y-0.5">
+                  {fileCandidates.map((cand) => {
+                    if (cand.type !== 'file') return null;
+                    const flatIdx = candidates.findIndex(
+                      (c) => c.key === cand.key,
+                    );
+                    const isActive = flatIdx === activeCandidateIdx;
+                    return (
+                      <button
+                        key={cand.key}
+                        type="button"
+                        role="option"
+                        aria-selected={isActive}
+                        onMouseEnter={() => setActiveCandidateIdx(flatIdx)}
+                        onClick={() => selectCandidate(cand)}
+                        className="m3-interactive flex w-full items-center justify-between gap-3 rounded-[10px] px-2.5 py-1.5 text-left text-[12px]"
+                        style={{
+                          backgroundColor: isActive
+                            ? 'var(--md-sys-color-secondary-container)'
+                            : 'transparent',
+                          color: isActive
+                            ? 'var(--md-sys-color-on-secondary-container)'
+                            : 'var(--md-sys-color-on-surface)',
+                        }}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <FileCode2
+                            size={13}
+                            className="shrink-0"
+                            style={{ color: 'var(--md-sys-color-primary)' }}
+                          />
+                          <span className="truncate font-medium">
+                            {cand.file.name}
+                          </span>
+                        </span>
+                        <span
+                          className="wb-mono max-w-[55%] truncate text-[11px]"
+                          style={{
+                            color: 'var(--md-sys-color-on-surface-variant)',
+                          }}
+                        >
+                          {cand.file.path}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Main M3 Composer Container — clean 1px border tone shift on focus, zero heavy highlight ring */}
+      {/* Main M3 Composer Container — supports drag-and-drop & paste */}
       <div
-        className="overflow-hidden rounded-[24px] px-3.5 py-2.5"
+        onDragEnter={(e) => {
+          if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+          e.preventDefault();
+          dragDepthRef.current += 1;
+          setIsDragOver(true);
+        }}
+        onDragOver={(e) => {
+          if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+        }}
+        onDragLeave={(e) => {
+          if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+          e.preventDefault();
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) {
+            setIsDragOver(false);
+          }
+        }}
+        onDrop={(e) => {
+          if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setIsDragOver(false);
+          const dropped = Array.from(e.dataTransfer.files);
+          if (dropped.length > 0) {
+            void uploadFiles(dropped);
+          }
+        }}
+        className="relative overflow-hidden rounded-[24px] px-3.5 py-2.5"
         style={{
           backgroundColor: 'var(--md-sys-color-surface-container-high)',
           border: `1px solid ${
-            isFocused
-              ? 'var(--md-sys-color-outline)'
-              : 'var(--md-sys-color-outline-variant)'
+            isDragOver
+              ? 'var(--md-sys-color-primary)'
+              : isFocused
+                ? 'var(--md-sys-color-outline)'
+                : 'var(--md-sys-color-outline-variant)'
           }`,
           transition: 'border-color 150ms ease',
         }}
       >
-        {/* Slim Supersede Banner when updating a previously read brief */}
+        {/* Pure-Opacity Drag Overlay (ZERO filter / backdrop-filter blur) */}
+        <div
+          aria-hidden={!isDragOver}
+          className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center gap-2 rounded-[23px] text-[13px] font-medium"
+          style={{
+            backgroundColor: 'var(--md-sys-color-primary-container)',
+            color: 'var(--md-sys-color-on-primary-container)',
+            border: '1.5px dashed var(--md-sys-color-primary)',
+            opacity: isDragOver ? 0.96 : 0,
+            transition: reducedMotion ? 'none' : 'opacity 140ms ease',
+          }}
+        >
+          <Upload size={16} />
+          <span>松开添加图片或文件（最多 8 个，单个 ≤ 10MB）</span>
+        </div>
+
+        {/* Slim Supersede Banner */}
         <AnimatePresence initial={false}>
           {supersedeTarget && (
             <motion.div
@@ -238,7 +969,8 @@ export function ChatComposer({
               }}
             >
               <span className="truncate">
-                更新原简报：{cleanHumanBriefText(supersedeTarget.body).slice(0, 52)}
+                更新原简报：
+                {cleanHumanBriefText(supersedeTarget.body).slice(0, 52)}
               </span>
               <button
                 type="button"
@@ -252,11 +984,168 @@ export function ChatComposer({
           )}
         </AnimatePresence>
 
+        {/* Top Attachment Tray (56x56 Image Thumbnails + File/Snippet Pill Chips) */}
+        {draftAttachments.length > 0 && (
+          <div
+            data-testid="composer-attachment-tray"
+            className="mb-2 flex flex-wrap items-center gap-2 pt-0.5"
+          >
+            {draftAttachments.map((item) => {
+              const imgSrc = item.previewUrl || item.attachment?.url;
+              if (item.kind === 'image' && imgSrc) {
+                return (
+                  <div
+                    key={item.localId}
+                    className="group relative h-14 w-14 shrink-0 overflow-hidden rounded-[12px] border"
+                    style={{
+                      borderColor: 'var(--md-sys-color-outline-variant)',
+                      backgroundColor:
+                        'var(--md-sys-color-surface-container-lowest)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setPreviewItem(item)}
+                      className="block h-full w-full"
+                      title={`${item.label} · 点击放大预览`}
+                    >
+                      <img
+                        src={imgSrc}
+                        alt={item.label}
+                        className="h-full w-full object-cover"
+                      />
+                    </button>
+
+                    {item.status === 'uploading' && (
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45">
+                        <Loader2
+                          size={16}
+                          className="wb-animate-spin text-white"
+                        />
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => removeDraftItem(item.localId)}
+                      aria-label={`移除 ${item.label}`}
+                      className="absolute right-1 top-1 flex h-4.5 w-4.5 items-center justify-center rounded-full bg-black/65 text-white opacity-90 transition-opacity hover:opacity-100"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              }
+
+              const Icon =
+                item.kind === 'snippet'
+                  ? Code2
+                  : item.attachment?.path
+                    ? FileCode2
+                    : FileText;
+
+              return (
+                <div
+                  key={item.localId}
+                  className="inline-flex max-w-[260px] items-center gap-1.5 rounded-[12px] border py-1 pl-2.5 pr-1.5 text-[12px]"
+                  style={{
+                    backgroundColor:
+                      'var(--md-sys-color-surface-container-lowest)',
+                    borderColor: 'var(--md-sys-color-outline-variant)',
+                    color: 'var(--md-sys-color-on-surface)',
+                  }}
+                >
+                  {item.status === 'uploading' ? (
+                    <Loader2
+                      size={13}
+                      className="wb-animate-spin shrink-0"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                    />
+                  ) : (
+                    <Icon
+                      size={13}
+                      className="shrink-0"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    disabled={!item.snippetContent}
+                    onClick={() => {
+                      if (item.snippetContent) setPreviewItem(item);
+                    }}
+                    className="min-w-0 flex-1 truncate text-left font-medium disabled:cursor-default"
+                    title={item.attachment?.path || item.label}
+                  >
+                    {item.label}
+                  </button>
+                  {item.sizeBytes && item.kind !== 'snippet' ? (
+                    <span
+                      className="wb-mono shrink-0 text-[10.5px]"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {formatByteSize(item.sizeBytes)}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => removeDraftItem(item.localId)}
+                    aria-label={`移除 ${item.label}`}
+                    className="m3-interactive flex h-5 w-5 shrink-0 items-center justify-center rounded-full"
+                    style={{
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Inline Attachment Validation Notice */}
+        {composerError && (
+          <div
+            className="mb-2 flex items-center justify-between gap-2 rounded-[10px] px-2.5 py-1 text-[12px]"
+            style={{
+              backgroundColor: 'var(--md-sys-color-error-container)',
+              color: 'var(--md-sys-color-on-error-container)',
+            }}
+          >
+            <span className="truncate">{composerError}</span>
+            <button
+              type="button"
+              onClick={() => setComposerError(null)}
+              aria-label="关闭提示"
+              className="shrink-0 opacity-80 hover:opacity-100"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
         {/* Input Row */}
-        <div className="flex items-end gap-2">
+        <div className="flex items-end gap-1.5">
           <button
             type="button"
-            onClick={() => setMentionMenuOpen((v) => !v)}
+            data-testid="composer-attach-btn"
+            onClick={() => fileInputRef.current?.click()}
+            className="m3-interactive flex h-9 w-9 shrink-0 items-center justify-center rounded-[18px]"
+            style={{
+              color: 'var(--md-sys-color-on-surface-variant)',
+            }}
+            title="添加图片或本地文件（支持 Ctrl+V 粘贴与拖拽）"
+            aria-label="添加附件"
+          >
+            <Paperclip size={17} />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleAtButton}
             className="m3-interactive flex h-9 w-9 shrink-0 items-center justify-center rounded-[18px]"
             style={{
               backgroundColor: mentionMenuOpen
@@ -266,8 +1155,8 @@ export function ChatComposer({
                 ? 'var(--md-sys-color-on-secondary-container)'
                 : 'var(--md-sys-color-on-surface-variant)',
             }}
-            title="提及成员"
-            aria-label="提及成员"
+            title="提及成员或引用工作区文件 (@)"
+            aria-label="提及成员或工作区文件"
           >
             <AtSign size={17} />
           </button>
@@ -275,31 +1164,121 @@ export function ChatComposer({
           <textarea
             ref={textareaRef}
             value={text}
-            onChange={(e) => handleChange(e.target.value)}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false;
+              syncAtTriggerFromInput(
+                e.currentTarget.value,
+                e.currentTarget.selectionStart,
+              );
+            }}
+            onChange={(e) => {
+              const val = e.target.value;
+              setText(val);
+              if (!isComposingRef.current) {
+                syncAtTriggerFromInput(val, e.target.selectionStart);
+              }
+            }}
+            onPaste={(e) => {
+              const dt = e.clipboardData;
+              if (!dt) return;
+
+              // 1. Clipboard files / pasted screenshots take priority
+              const files: File[] = [];
+              if (dt.files && dt.files.length > 0) {
+                files.push(...Array.from(dt.files));
+              } else if (dt.items) {
+                for (const item of Array.from(dt.items)) {
+                  if (item.kind === 'file') {
+                    const f = item.getAsFile();
+                    if (f) files.push(f);
+                  }
+                }
+              }
+              if (files.length > 0) {
+                e.preventDefault();
+                void uploadFiles(files);
+                return;
+              }
+
+              // 2. Fold super-long pasted text/logs/code into a clean snippet chip
+              const pasted = dt.getData('text/plain');
+              if (pasted) {
+                const lineCount = pasted.split(/\r?\n/).length;
+                if (
+                  pasted.length >= LONG_PASTE_CHAR_THRESHOLD ||
+                  lineCount >= LONG_PASTE_LINE_THRESHOLD
+                ) {
+                  e.preventDefault();
+                  void foldLongPasteAsSnippet(pasted);
+                }
+              }
+            }}
             onFocus={() => setIsFocused(true)}
             onBlur={() => setIsFocused(false)}
             rows={1}
             placeholder={
               supersedeTarget
                 ? '输入更新后的简报内容…'
-                : '输入消息，@ 可提及成员…'
+                : '输入消息，@ 提及成员或文件，支持粘贴/拖拽图片…'
             }
-            className="wb-plain-input max-h-32 min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
+            className="wb-plain-input max-h-34 min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
             style={{
               color: 'var(--md-sys-color-on-surface)',
               outline: 'none',
               boxShadow: 'none',
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape' && mentionMenuOpen) {
-                setMentionMenuOpen(false);
+              // Strictly protect CJK IME composition state
+              if (e.nativeEvent.isComposing || isComposingRef.current) {
                 return;
               }
+
+              if (mentionMenuOpen) {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setMentionMenuOpen(false);
+                  setAtTrigger(null);
+                  return;
+                }
+                if (candidates.length > 0) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setActiveCandidateIdx((i) => (i + 1) % candidates.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setActiveCandidateIdx(
+                      (i) => (i - 1 + candidates.length) % candidates.length,
+                    );
+                    return;
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault();
+                    const picked =
+                      candidates[activeCandidateIdx] ?? candidates[0];
+                    if (picked) selectCandidate(picked);
+                    return;
+                  }
+                }
+              }
+
+              // Empty input + Backspace removes the last attachment chip
               if (
-                e.key === 'Enter' &&
-                !e.shiftKey &&
-                !e.nativeEvent.isComposing
+                e.key === 'Backspace' &&
+                text.length === 0 &&
+                draftAttachments.length > 0
               ) {
+                e.preventDefault();
+                const last = draftAttachments[draftAttachments.length - 1];
+                if (last) removeDraftItem(last.localId);
+                return;
+              }
+
+              if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 void handleSubmit();
               }
@@ -326,11 +1305,34 @@ export function ChatComposer({
               )}
               <span>停止</span>
             </button>
+          ) : showRecoverButton ? (
+            <button
+              type="button"
+              data-testid="chat-recover-run"
+              disabled={recovering}
+              onClick={() => void handleRecover()}
+              className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-60"
+              style={{
+                backgroundColor: 'var(--md-sys-color-primary-container)',
+                color: 'var(--md-sys-color-on-primary-container)',
+              }}
+              title={
+                interruptedReason
+                  ? `${interruptedReason} · 点击校准状态并唤醒负责人恢复推进`
+                  : '会话已中断或暂停，点击校准成员状态并唤醒负责人统筹续跑'
+              }
+            >
+              <RotateCcw
+                size={14}
+                className={recovering ? 'wb-animate-spin' : ''}
+              />
+              <span>{recovering ? '恢复中…' : '恢复进程'}</span>
+            </button>
           ) : (
             <button
               type="button"
               data-testid="chat-send-message"
-              disabled={sending || !hasInput}
+              disabled={sending || isUploading || !hasSendableContent}
               onClick={() => void handleSubmit()}
               className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-40"
               style={{
@@ -338,16 +1340,93 @@ export function ChatComposer({
                 color: 'var(--md-sys-color-on-primary)',
               }}
             >
-              {sending ? (
+              {sending || isUploading ? (
                 <Loader2 size={14} className="wb-animate-spin" />
               ) : (
                 <ArrowUp size={15} strokeWidth={2.3} />
               )}
-              <span>发送</span>
+              <span>{isUploading ? '上传中' : '发送'}</span>
             </button>
           )}
         </div>
       </div>
+
+      {/* Pure GPU Draft Preview Modal (Image or Folded Snippet) */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {previewItem && (
+              <div
+                className="fixed inset-0 z-[80] flex items-center justify-center p-6"
+                role="dialog"
+                aria-modal="true"
+                aria-label={previewItem.label}
+              >
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: reducedMotion ? 0 : 0.15 }}
+                  onClick={() => setPreviewItem(null)}
+                  className="absolute inset-0"
+                  style={{ backgroundColor: 'rgb(0 0 0 / 0.8)' }}
+                />
+
+                <motion.div
+                  initial={
+                    reducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, scale: 0.96 }
+                  }
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={
+                    reducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, scale: 0.97 }
+                  }
+                  transition={{ duration: reducedMotion ? 0 : 0.18 }}
+                  className="relative z-10 flex max-h-[82vh] max-w-[86vw] flex-col items-center"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPreviewItem(null)}
+                    className="mb-2 self-end rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
+                    aria-label="关闭预览"
+                  >
+                    <X size={18} />
+                  </button>
+
+                  {previewItem.kind === 'image' &&
+                  (previewItem.previewUrl || previewItem.attachment?.url) ? (
+                    <img
+                      src={previewItem.previewUrl || previewItem.attachment?.url}
+                      alt={previewItem.label}
+                      className="max-h-[75vh] max-w-[84vw] rounded-[14px] object-contain"
+                    />
+                  ) : (
+                    <div
+                      className="max-h-[72vh] w-[min(680px,84vw)] overflow-auto rounded-[16px] border p-4"
+                      style={{
+                        backgroundColor:
+                          'var(--md-sys-color-surface-container-lowest)',
+                        borderColor: 'var(--md-sys-color-outline-variant)',
+                        color: 'var(--md-sys-color-on-surface)',
+                      }}
+                    >
+                      <div className="mb-2 text-[13px] font-medium">
+                        {previewItem.label}
+                      </div>
+                      <pre className="wb-mono m-0 whitespace-pre-wrap break-words text-[12px] leading-relaxed">
+                        {previewItem.snippetContent ?? ''}
+                      </pre>
+                    </div>
+                  )}
+                </motion.div>
+              </div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
     </div>
   );
 }

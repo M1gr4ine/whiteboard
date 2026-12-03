@@ -9,7 +9,7 @@ const fakeClaude = String.raw`
 const args = process.argv.slice(1);
 if (args.includes('--help')) {
   require('node:fs').appendFileSync(args[args.indexOf('--help-count') + 1], 'x');
-  console.log('--input-format --output-format stream-json --session-id --resume --model --strict-mcp-config --safe-mode --tools --permission-mode --permission-prompts dontAsk acceptEdits');
+  console.log('--input-format --output-format stream-json --session-id --resume --model --strict-mcp-config --safe-mode --tools --permission-mode <mode> (choices: "acceptEdits", "auto", "dontAsk") --permission-prompts --effort <level> Effort level (low, medium, high, xhigh, max)');
 } else {
   let input = '';
   process.stdin.setEncoding('utf8');
@@ -45,12 +45,18 @@ test('Claude streams a new turn, resumes it, and applies read-only permissions',
     assert.equal(firstOutput.args[firstOutput.args.indexOf('--tools') + 1], 'Read,Glob,Grep');
     assert.equal(firstOutput.args[firstOutput.args.indexOf('--permission-mode') + 1], 'dontAsk');
     assert.equal(firstOutput.args[firstOutput.args.indexOf('--model') + 1], 'model-test');
+    const multimedia = await driver.sendTurn({ ...request, sessionId, prompt: 'image', reasoningEffort: 'max', attachments: [{ kind: 'image', name: 'image.png', path: 'C:/workspace/image.png', mimeType: 'image/png', data: 'YQ==' }, { kind: 'snippet', name: 'snippet.txt', path: 'C:/workspace/snippet.txt' }] });
+    assert.equal(multimedia.appliedReasoningEffort, 'max');
+    const multimediaOutput = JSON.parse((await multimedia.completion).text) as { args: string[]; prompt: { type: string; text?: string; source?: { data: string } }[] };
+    assert.equal(multimediaOutput.args[multimediaOutput.args.indexOf('--effort') + 1], 'max');
+    assert.match(multimediaOutput.prompt[0].text!, /snippet.txt/);
+    assert.equal(multimediaOutput.prompt[1].source?.data, 'YQ==');
     const second = await driver.sendTurn({ ...request, sessionId, prompt: 'again' });
     const secondResult = await second.completion;
     const secondOutput = JSON.parse(secondResult.text) as { args: string[] };
     assert.equal(secondOutput.args[secondOutput.args.indexOf('--resume') + 1], sessionId);
     assert.notEqual(firstResult.turnId, secondResult.turnId);
-    assert.equal(secondResult.tokensTotal, 18);
+    assert.equal(secondResult.tokensTotal, 27);
     assert.equal(await readFile(counter, 'utf8'), 'x');
     const resumed = await driver.sendTurn({ ...request, sessionId: 'previous-session', prompt: 'again' });
     assert.equal((await resumed.completion).tokensTotal, undefined);
@@ -58,7 +64,7 @@ test('Claude streams a new turn, resumes it, and applies read-only permissions',
     const writerId = await driver.startSession(writer);
     const writerResult = await (await driver.sendTurn({ ...writer, sessionId: writerId, prompt: 'write' })).completion;
     const writerOutput = JSON.parse(writerResult.text) as { args: string[] };
-    assert.equal(writerOutput.args[writerOutput.args.indexOf('--permission-mode') + 1], 'acceptEdits');
+    assert.equal(writerOutput.args[writerOutput.args.indexOf('--permission-mode') + 1], 'auto');
     assert.equal(writerOutput.args.includes('--model'), false);
     assert.equal(await readFile(counter, 'utf8'), 'x');
     const failed = await driver.sendTurn({ ...request, sessionId, prompt: 'fail' });

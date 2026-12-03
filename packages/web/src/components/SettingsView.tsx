@@ -6,6 +6,7 @@ import {
   Moon,
   Pencil,
   Plus,
+  Power,
   RotateCcw,
   Sun,
   Trash2,
@@ -32,17 +33,27 @@ import {
 } from '../hud-bots';
 import {
   formatCurrencyBalance,
+  formatReasoningEffortLabel,
+  formatReasoningEffortShort,
   formatRelativeTime,
   formatResetCountdown,
   getClientMeta,
   getRoleDisplayName,
   quotaColor,
+  resolveModelReasoningCapability,
 } from '../api/format';
 import {
   resizeAvatarFileToDataUrl,
   type HudPrefs,
   type HudScale,
 } from '../api/hudPrefs';
+import {
+  CLOSE_TO_TRAY_STORAGE_KEY,
+  getCloseToTray,
+  isTauriDesktop,
+  quitDesktopApp,
+  setCloseToTray,
+} from '../api/tauriHud';
 import {
   WorkflowSettingsPanel,
   type WorkflowPresetDraftInput,
@@ -128,6 +139,55 @@ export function SettingsView({
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [copiedMcp, setCopiedMcp] = useState(false);
+  const [closeToTray, setCloseToTrayState] = useState<boolean>(true);
+  const [savingCloseToTray, setSavingCloseToTray] = useState(false);
+  const [quittingApp, setQuittingApp] = useState(false);
+  const inDesktop = isTauriDesktop();
+
+  useEffect(() => {
+    let active = true;
+    const syncTrayPref = () => {
+      void getCloseToTray().then((enabled) => {
+        if (active) setCloseToTrayState(enabled);
+      });
+    };
+    syncTrayPref();
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === CLOSE_TO_TRAY_STORAGE_KEY) syncTrayPref();
+    };
+    window.addEventListener('focus', syncTrayPref);
+    window.addEventListener('whiteboard-tray-prefs-changed', syncTrayPref);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', syncTrayPref);
+      window.removeEventListener('whiteboard-tray-prefs-changed', syncTrayPref);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const handleToggleCloseToTray = async () => {
+    if (savingCloseToTray) return;
+    const next = !closeToTray;
+    setSavingCloseToTray(true);
+    setCloseToTrayState(next);
+    try {
+      const saved = await setCloseToTray(next);
+      setCloseToTrayState(saved);
+    } finally {
+      setSavingCloseToTray(false);
+    }
+  };
+
+  const handleQuitApp = async () => {
+    if (!inDesktop || quittingApp) return;
+    setQuittingApp(true);
+    try {
+      await quitDesktopApp();
+    } finally {
+      setQuittingApp(false);
+    }
+  };
 
   useEffect(() => {
     if (initialTab) {
@@ -150,6 +210,8 @@ export function SettingsView({
   const [newResp, setNewResp] = useState('');
   const [newClient, setNewClient] = useState<ClientKind>('claude');
   const [newModel, setNewModel] = useState<string>('__default__');
+  const [newReasoningEffort, setNewReasoningEffort] =
+    useState<string>('__default__');
   const [newSandboxMode, setNewSandboxMode] = useState<
     'workspace-write' | 'read-only'
   >('workspace-write');
@@ -261,13 +323,30 @@ export function SettingsView({
     setCreatingRole(true);
     setCreateError(null);
     try {
+      const newCap = resolveModelReasoningCapability(
+        newClient,
+        newModel === '__default__' ? null : newModel,
+        providers,
+      );
+      const effectiveEffort =
+        newCap.supported &&
+        newReasoningEffort !== '__default__' &&
+        newCap.options.some((o) => o.id === newReasoningEffort)
+          ? newReasoningEffort
+          : null;
+      const effectiveSandbox =
+        newClient === 'antigravity' || newClient === 'deepseek'
+          ? 'workspace-write'
+          : newSandboxMode;
+
       const res = await onCreateRole({
         roleId: id,
         title,
         responsibilities: resp,
         client: newClient,
         model: newModel === '__default__' ? null : newModel,
-        sandboxMode: newSandboxMode,
+        reasoningEffort: effectiveEffort,
+        sandboxMode: effectiveSandbox,
         avatarUrl: newAvatarUrl,
         enabled: true,
       });
@@ -275,6 +354,7 @@ export function SettingsView({
         setNewRoleId('');
         setNewTitle('');
         setNewResp('');
+        setNewReasoningEffort('__default__');
         setNewSandboxMode('workspace-write');
         setNewAvatarUrl(null);
         setShowCreateForm(false);
@@ -306,6 +386,13 @@ export function SettingsView({
   const selectedNewClientProvider = providers.find(
     (p) => p.client === newClient,
   );
+  const newRoleReasoningCap = resolveModelReasoningCapability(
+    newClient,
+    newModel === '__default__' ? null : newModel,
+    providers,
+  );
+  const newRoleForbidsReadOnly =
+    newClient === 'antigravity' || newClient === 'deepseek';
 
   return (
     <div
@@ -454,31 +541,56 @@ export function SettingsView({
                 </div>
               </section>
 
-              {/* Roles Header + Add Role Action */}
-              <div className="flex items-center justify-between pt-1">
+              {/* Roles Header + Probe Models + Add Role Action */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <span
                   className="text-[13px] font-medium"
                   style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                 >
                   协作角色 ({roles.length})
                 </span>
-                <button
-                  type="button"
-                  data-testid="add-role-toggle-btn"
-                  onClick={() => {
-                    setShowCreateForm((v) => !v);
-                    setCreateError(null);
-                  }}
-                  className="m3-interactive inline-flex h-9 items-center gap-1.5 px-3.5 text-[12.5px] font-medium"
-                  style={{
-                    borderRadius: '18px',
-                    backgroundColor: 'var(--md-sys-color-primary-container)',
-                    color: 'var(--md-sys-color-on-primary-container)',
-                  }}
-                >
-                  {showCreateForm ? <X size={14} /> : <Plus size={14} />}
-                  <span>{showCreateForm ? '收起' : '添加角色'}</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={refreshingModels}
+                    data-testid="refresh-role-models-btn"
+                    onClick={() => void handleRefreshModels()}
+                    className="m3-interactive inline-flex h-9 items-center gap-1.5 px-3.5 text-[12px] font-medium disabled:opacity-50"
+                    style={{
+                      borderRadius: '18px',
+                      backgroundColor:
+                        'var(--md-sys-color-surface-container-high)',
+                      color: 'var(--md-sys-color-on-surface)',
+                    }}
+                    title="实时探测本机各客户端模型列表与真实支持的思考等级档位"
+                  >
+                    {refreshingModels ? (
+                      <Loader2 size={13} className="wb-animate-spin" />
+                    ) : (
+                      <RotateCcw size={13} />
+                    )}
+                    <span>
+                      {refreshingModels ? '探测中…' : '刷新模型与档位'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="add-role-toggle-btn"
+                    onClick={() => {
+                      setShowCreateForm((v) => !v);
+                      setCreateError(null);
+                    }}
+                    className="m3-interactive inline-flex h-9 items-center gap-1.5 px-3.5 text-[12.5px] font-medium"
+                    style={{
+                      borderRadius: '18px',
+                      backgroundColor: 'var(--md-sys-color-primary-container)',
+                      color: 'var(--md-sys-color-on-primary-container)',
+                    }}
+                  >
+                    {showCreateForm ? <X size={14} /> : <Plus size={14} />}
+                    <span>{showCreateForm ? '收起' : '添加角色'}</span>
+                  </button>
+                </div>
               </div>
 
               {/* Inline Create Custom Role Form */}
@@ -618,8 +730,25 @@ export function SettingsView({
                       <select
                         value={newClient}
                         onChange={(e) => {
-                          setNewClient(e.target.value as ClientKind);
+                          const next = e.target.value as ClientKind;
+                          setNewClient(next);
                           setNewModel('__default__');
+                          if (next === 'antigravity' || next === 'deepseek') {
+                            setNewSandboxMode('workspace-write');
+                          }
+                          const nextCap = resolveModelReasoningCapability(
+                            next,
+                            null,
+                            providers,
+                          );
+                          if (
+                            newReasoningEffort !== '__default__' &&
+                            !nextCap.options.some(
+                              (o) => o.id === newReasoningEffort,
+                            )
+                          ) {
+                            setNewReasoningEffort('__default__');
+                          }
                         }}
                         className="h-9 border px-2.5 text-[12.5px]"
                         style={{
@@ -639,7 +768,23 @@ export function SettingsView({
 
                       <select
                         value={newModel}
-                        onChange={(e) => setNewModel(e.target.value)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setNewModel(val);
+                          const nextCap = resolveModelReasoningCapability(
+                            newClient,
+                            val === '__default__' ? null : val,
+                            providers,
+                          );
+                          if (
+                            newReasoningEffort !== '__default__' &&
+                            !nextCap.options.some(
+                              (o) => o.id === newReasoningEffort,
+                            )
+                          ) {
+                            setNewReasoningEffort('__default__');
+                          }
+                        }}
                         className="wb-mono h-9 border px-2.5 text-[12px]"
                         style={{
                           borderRadius: '10px',
@@ -659,9 +804,69 @@ export function SettingsView({
                         ))}
                       </select>
 
+                      {newRoleReasoningCap.supported ? (
+                        <select
+                          aria-label="新角色思考等级"
+                          data-testid="create-role-effort-select"
+                          value={newReasoningEffort}
+                          onChange={(e) =>
+                            setNewReasoningEffort(e.target.value)
+                          }
+                          className="h-9 border px-2.5 text-[12px]"
+                          style={{
+                            borderRadius: '10px',
+                            backgroundColor:
+                              'var(--md-sys-color-surface-container)',
+                            borderColor: 'var(--md-sys-color-outline-variant)',
+                            color: 'var(--md-sys-color-on-surface)',
+                          }}
+                          title={
+                            newRoleReasoningCap.notice ||
+                            '设置该岗位推理/思考等级'
+                          }
+                        >
+                          <option value="__default__">
+                            默认思考
+                            {newRoleReasoningCap.defaultEffort
+                              ? ` · ${formatReasoningEffortShort(newRoleReasoningCap.defaultEffort)}`
+                              : ''}
+                          </option>
+                          {newRoleReasoningCap.options.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <select
+                          aria-label="新角色思考等级"
+                          data-testid="create-role-effort-select"
+                          disabled
+                          value=""
+                          className="h-9 border px-2.5 text-[12px] disabled:opacity-60"
+                          style={{
+                            borderRadius: '10px',
+                            backgroundColor:
+                              'var(--md-sys-color-surface-container)',
+                            borderColor: 'var(--md-sys-color-outline-variant)',
+                            color: 'var(--md-sys-color-on-surface-variant)',
+                          }}
+                          title={
+                            newRoleReasoningCap.notice ||
+                            '当前模型未开放自定义思考等级，由模型自动托管'
+                          }
+                        >
+                          <option value="">自动（模型托管）</option>
+                        </select>
+                      )}
+
                       <select
                         aria-label="新角色沙箱权限"
-                        value={newSandboxMode}
+                        value={
+                          newRoleForbidsReadOnly
+                            ? 'workspace-write'
+                            : newSandboxMode
+                        }
                         onChange={(e) =>
                           setNewSandboxMode(
                             e.target.value as 'workspace-write' | 'read-only',
@@ -675,9 +880,21 @@ export function SettingsView({
                           borderColor: 'var(--md-sys-color-outline-variant)',
                           color: 'var(--md-sys-color-on-surface)',
                         }}
+                        title={
+                          newRoleForbidsReadOnly
+                            ? 'Antigravity / DeepSeek ACP 通道当前仅支持工作区读写权限；如需强只读沙箱请选 Codex 或 Claude Code'
+                            : '沙箱权限'
+                        }
                       >
                         <option value="workspace-write">工作区读写</option>
-                        <option value="read-only">只读沙箱</option>
+                        <option
+                          value="read-only"
+                          disabled={newRoleForbidsReadOnly}
+                        >
+                          {newRoleForbidsReadOnly
+                            ? '只读沙箱（当前客户端不支持）'
+                            : '只读沙箱'}
+                        </option>
                       </select>
                     </div>
 
@@ -744,6 +961,14 @@ export function SettingsView({
                     const provider = providers.find(
                       (p) => p.client === role.client,
                     );
+                    const reasoningCap = resolveModelReasoningCapability(
+                      role.client,
+                      role.model,
+                      providers,
+                    );
+                    const forbidsReadOnly =
+                      role.client === 'antigravity' ||
+                      role.client === 'deepseek';
                     const isBusy = busyRoleId === role.roleId;
                     const isEditing = editingRoleId === role.roleId;
                     const isCustom = role.builtin === false;
@@ -893,11 +1118,34 @@ export function SettingsView({
                                 const nextProv = providers.find(
                                   (p) => p.client === nextClient,
                                 );
+                                const nextModel =
+                                  nextProv?.requiresHoldConfirmForCustomModel
+                                    ? null
+                                    : (nextProv?.defaultModel ?? null);
+                                const nextCap = resolveModelReasoningCapability(
+                                  nextClient,
+                                  nextModel,
+                                  providers,
+                                );
+                                const nextForbidsReadOnly =
+                                  nextClient === 'antigravity' ||
+                                  nextClient === 'deepseek';
+                                const keepEffort =
+                                  role.reasoningEffort &&
+                                  nextCap.options.some(
+                                    (o) => o.id === role.reasoningEffort,
+                                  );
+
                                 void handlePatchRole(role.roleId, {
                                   client: nextClient,
-                                  model: nextProv?.requiresHoldConfirmForCustomModel
-                                    ? null
-                                    : (nextProv?.defaultModel ?? null),
+                                  model: nextModel,
+                                  ...(role.reasoningEffort && !keepEffort
+                                    ? { reasoningEffort: null }
+                                    : {}),
+                                  ...(nextForbidsReadOnly &&
+                                  role.sandboxMode === 'read-only'
+                                    ? { sandboxMode: 'workspace-write' }
+                                    : {}),
                                 });
                               }}
                               className="h-9 border px-2.5 text-[12.5px]"
@@ -923,8 +1171,23 @@ export function SettingsView({
                               value={role.model ?? '__default__'}
                               onChange={(e) => {
                                 const val = e.target.value;
+                                const nextModel =
+                                  val === '__default__' ? null : val;
+                                const nextCap = resolveModelReasoningCapability(
+                                  role.client,
+                                  nextModel,
+                                  providers,
+                                );
+                                const keepEffort =
+                                  role.reasoningEffort &&
+                                  nextCap.options.some(
+                                    (o) => o.id === role.reasoningEffort,
+                                  );
                                 void handlePatchRole(role.roleId, {
-                                  model: val === '__default__' ? null : val,
+                                  model: nextModel,
+                                  ...(role.reasoningEffort && !keepEffort
+                                    ? { reasoningEffort: null }
+                                    : {}),
                                 });
                               }}
                               className="wb-mono h-9 border px-2.5 text-[12px]"
@@ -948,15 +1211,91 @@ export function SettingsView({
                               ))}
                             </select>
 
+                            {reasoningCap.supported ? (
+                              <select
+                                aria-label={`${role.roleId} 思考等级`}
+                                data-testid={`role-effort-${role.roleId}`}
+                                disabled={isBusy}
+                                value={role.reasoningEffort ?? '__default__'}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  void handlePatchRole(role.roleId, {
+                                    reasoningEffort:
+                                      val === '__default__' ? null : val,
+                                  });
+                                }}
+                                className="h-9 border px-2.5 text-[12px]"
+                                style={{
+                                  borderRadius: '10px',
+                                  backgroundColor:
+                                    'var(--md-sys-color-surface-container)',
+                                  borderColor:
+                                    'var(--md-sys-color-outline-variant)',
+                                  color: 'var(--md-sys-color-on-surface)',
+                                }}
+                                title={
+                                  reasoningCap.notice ||
+                                  '设置该岗位的推理/思考等级'
+                                }
+                              >
+                                <option value="__default__">
+                                  默认思考
+                                  {reasoningCap.defaultEffort
+                                    ? ` · ${formatReasoningEffortShort(reasoningCap.defaultEffort)}`
+                                    : ''}
+                                </option>
+                                {role.reasoningEffort &&
+                                  !reasoningCap.options.some(
+                                    (o) => o.id === role.reasoningEffort,
+                                  ) && (
+                                    <option value={role.reasoningEffort}>
+                                      {formatReasoningEffortLabel(
+                                        role.reasoningEffort,
+                                      )}
+                                    </option>
+                                  )}
+                                {reasoningCap.options.map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <select
+                                aria-label={`${role.roleId} 思考等级`}
+                                data-testid={`role-effort-${role.roleId}`}
+                                disabled
+                                value=""
+                                className="h-9 border px-2.5 text-[12px] disabled:opacity-60"
+                                style={{
+                                  borderRadius: '10px',
+                                  backgroundColor:
+                                    'var(--md-sys-color-surface-container)',
+                                  borderColor:
+                                    'var(--md-sys-color-outline-variant)',
+                                  color:
+                                    'var(--md-sys-color-on-surface-variant)',
+                                }}
+                                title={
+                                  reasoningCap.notice ||
+                                  '当前模型未暴露自定义思考等级，由模型自动托管'
+                                }
+                              >
+                                <option value="">自动（模型托管）</option>
+                              </select>
+                            )}
+
                             <select
                               aria-label={`${role.roleId} 沙箱权限`}
                               disabled={isBusy}
                               value={
-                                role.sandboxMode ??
-                                (role.roleId === 'reviewer' ||
-                                role.roleId === 'fact-checker'
-                                  ? 'read-only'
-                                  : 'workspace-write')
+                                forbidsReadOnly
+                                  ? 'workspace-write'
+                                  : (role.sandboxMode ??
+                                    (role.roleId === 'reviewer' ||
+                                    role.roleId === 'fact-checker'
+                                      ? 'read-only'
+                                      : 'workspace-write'))
                               }
                               onChange={(e) => {
                                 const val = e.target.value as
@@ -975,10 +1314,21 @@ export function SettingsView({
                                   'var(--md-sys-color-outline-variant)',
                                 color: 'var(--md-sys-color-on-surface)',
                               }}
-                              title="沙箱权限：只读适合审查岗位，工作区读写适合研发岗位"
+                              title={
+                                forbidsReadOnly
+                                  ? 'Antigravity / DeepSeek ACP 通道当前仅支持工作区读写权限；如需强只读隔离请选 Codex 或 Claude Code'
+                                  : '沙箱权限：只读适合审查岗位，工作区读写适合研发岗位'
+                              }
                             >
                               <option value="workspace-write">工作区读写</option>
-                              <option value="read-only">只读沙箱</option>
+                              <option
+                                value="read-only"
+                                disabled={forbidsReadOnly}
+                              >
+                                {forbidsReadOnly
+                                  ? '只读沙箱（当前客户端不支持）'
+                                  : '只读沙箱'}
+                              </option>
                             </select>
 
                             <M3Switch
@@ -1700,12 +2050,135 @@ export function SettingsView({
                   </div>
                 </div>
               </section>
+
+              {/* 后台常驻与系统托盘（默认开启：关闭窗口隐藏至托盘不断连） */}
+              <section
+                className="space-y-4 border p-5"
+                style={{
+                  borderRadius: '20px',
+                  backgroundColor: 'var(--md-sys-color-surface-container-low)',
+                  borderColor: 'var(--md-sys-color-outline-variant)',
+                }}
+                data-testid="desktop-tray-section"
+              >
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div
+                      className="text-[14px] font-medium"
+                      style={{ color: 'var(--md-sys-color-on-surface)' }}
+                    >
+                      关闭窗口时最小化到系统托盘（保持后台常驻）
+                    </div>
+                    <div
+                      className="mt-0.5 text-[12px]"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {inDesktop
+                        ? '开启后点击关闭按钮将隐藏至系统托盘，保持后台服务与所有执行中的 Agent 会话不断开'
+                        : '桌面客户端专属设置（当前为浏览器模式，配置已预保存）'}
+                    </div>
+                  </div>
+
+                  <M3Switch
+                    checked={closeToTray}
+                    disabled={savingCloseToTray}
+                    label="关闭窗口时最小化到系统托盘"
+                    testId="settings-close-to-tray-switch"
+                    onToggle={() => void handleToggleCloseToTray()}
+                  />
+                </div>
+
+                {inDesktop && (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-3 border-t pt-3.5"
+                    style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+                  >
+                    <span
+                      className="text-[12px]"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      如需彻底停止后台服务与托盘常驻进程，可点击右侧完全退出
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="settings-quit-app-btn"
+                      disabled={quittingApp}
+                      onClick={() => void handleQuitApp()}
+                      className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 px-3.5 text-[12.5px] font-medium disabled:opacity-60"
+                      style={{
+                        borderRadius: '18px',
+                        backgroundColor: 'var(--md-sys-color-error-container)',
+                        color: 'var(--md-sys-color-on-error-container)',
+                      }}
+                    >
+                      {quittingApp ? (
+                        <Loader2 size={13} className="wb-animate-spin" />
+                      ) : (
+                        <Power size={13} />
+                      )}
+                      <span>完全退出白板</span>
+                    </button>
+                  </div>
+                )}
+              </section>
             </>
           )}
 
           {/* TAB 4: 宿主与调试 */}
           {activeTab === 'debug' && (
             <>
+              <section
+                className="flex flex-wrap items-center justify-between gap-3 border p-5"
+                style={{
+                  borderRadius: '20px',
+                  backgroundColor: 'var(--md-sys-color-surface-container-low)',
+                  borderColor: 'var(--md-sys-color-outline-variant)',
+                }}
+              >
+                <div>
+                  <div
+                    className="text-[13.5px] font-medium"
+                    style={{ color: 'var(--md-sys-color-on-surface)' }}
+                  >
+                    桌面宿主生命周期与托盘常驻
+                  </div>
+                  <div
+                    className="mt-0.5 text-[12px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    关闭窗口进托盘：{closeToTray ? '已开启（后台保持运行）' : '已关闭（关窗即退出）'}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2.5">
+                  <M3Switch
+                    checked={closeToTray}
+                    disabled={savingCloseToTray}
+                    label="关闭窗口进托盘"
+                    onToggle={() => void handleToggleCloseToTray()}
+                  />
+                  {inDesktop && (
+                    <button
+                      type="button"
+                      disabled={quittingApp}
+                      onClick={() => void handleQuitApp()}
+                      className="m3-interactive inline-flex h-8 shrink-0 items-center gap-1.5 px-3 text-[12px] font-medium disabled:opacity-60"
+                      style={{
+                        borderRadius: '16px',
+                        backgroundColor: 'var(--md-sys-color-error-container)',
+                        color: 'var(--md-sys-color-on-error-container)',
+                      }}
+                    >
+                      <Power size={12} />
+                      <span>完全退出白板</span>
+                    </button>
+                  )}
+                </div>
+              </section>
               <section
                 className="space-y-3 border p-5"
                 style={{

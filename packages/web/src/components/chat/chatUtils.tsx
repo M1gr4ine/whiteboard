@@ -7,25 +7,15 @@ import type {
   RunDetail,
 } from '@whiteboard/protocol';
 import { AgentBotAvatar, type AgentBotActivity } from '../../hud-bots';
+import { getRoleDisplayName, resolveRoleProfile } from '../../api/format';
 
-const BUILTIN_ROLE_NAMES: Record<string, string> = {
-  'tech-lead': '负责人',
-  architect: '架构师',
-  backend: '后端',
-  frontend: '前端',
-  reviewer: '审查',
-  qa: '测试',
-  user: '你',
-  system: '系统',
-  all: '全体成员',
-};
-
-/** Returns the custom uploaded avatar URL for a role, if configured in Settings. */
+/** Returns the custom uploaded avatar URL for a role (falling back to template role for numbered clones). */
 export function getRoleAvatarUrl(
   roleId: string,
   roles: readonly RoleProfile[],
+  templateRoleId?: string | null,
 ): string | null {
-  const profile = roles.find((r) => r.roleId === roleId);
+  const profile = resolveRoleProfile(roleId, roles, templateRoleId);
   const raw = profile?.avatarUrl?.trim();
   return raw ? raw : null;
 }
@@ -142,20 +132,13 @@ export function ChatAvatar({
   );
 }
 
-/** Clean human-readable Chinese speaker name (no noisy `@roleId` syntax in headers). */
+/** Clean human-readable Chinese speaker name (supports numbered instances like `后端 #2` and `调查师`). */
 export function getSpeakerName(
   roleId: string,
   roles: readonly RoleProfile[],
+  templateRoleId?: string | null,
 ): string {
-  const lower = roleId.toLowerCase();
-  if (lower in BUILTIN_ROLE_NAMES) {
-    return BUILTIN_ROLE_NAMES[lower];
-  }
-  const profile = roles.find((r) => r.roleId === roleId);
-  if (profile?.title) {
-    return profile.title.split('/')[0].trim();
-  }
-  return roleId;
+  return getRoleDisplayName(roleId, roles, templateRoleId);
 }
 
 /** Concise member status label for avatar hover tooltips. */
@@ -191,7 +174,9 @@ export function getMemberBotActivity(
 
   const activeStage = runDetail.stages.find((s) => s.status === 'active');
   const inActiveStage = Boolean(
-    activeStage?.stage.roleIds.includes(member.roleId),
+    activeStage?.stage.roleIds.includes(member.roleId) ||
+      (member.templateRoleId &&
+        activeStage?.stage.roleIds.includes(member.templateRoleId)),
   );
   const doneInActiveStage =
     inActiveStage && activeStage?.completedSeqs[member.roleId] !== undefined;
@@ -202,8 +187,13 @@ export function getMemberBotActivity(
     return 'working';
   }
 
-  const memberStages = runDetail.stages.filter((s) =>
-    s.stage.roleIds.includes(member.roleId),
+  const memberStages = runDetail.stages.filter(
+    (s) =>
+      s.stage.roleIds.includes(member.roleId) ||
+      Boolean(
+        member.templateRoleId &&
+          s.stage.roleIds.includes(member.templateRoleId),
+      ),
   );
   if (
     memberStages.length > 0 &&
@@ -337,16 +327,150 @@ export function cleanHumanBriefText(body: string): string {
 }
 
 /**
- * Renders clean human-scannable brief copy with subtle `@成员` mentions and inline code spans.
+ * Extracts a concise 3–4 line human-readable executive brief from a long technical post
+ * when explicit `post.summary` is absent (stripping `<details>`, code fences, tables,
+ * pure routing `@mention` headers, and raw file paths).
+ */
+export function extractHumanBrief(
+  rawBody: string,
+  maxLines = 4,
+  maxChars = 240,
+): string {
+  const withoutDetails = cleanHumanBriefText(rawBody)
+    .replace(/<details[\s\S]*?<\/details>/gi, '\n')
+    .replace(/```[\s\S]*?```/g, '\n')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+
+  const rawLines = withoutDetails.split(/\r?\n/);
+  const picked: string[] = [];
+  let charTotal = 0;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    let line = rawLines[i].trim();
+    if (!line) continue;
+    if (/^[-*_]{3,}$/.test(line)) continue;
+    if (/^\|.*\|$/.test(line)) continue;
+    if (/^<\/?(?:details|summary)[^>]*>$/i.test(line)) continue;
+    // Skip pure routing mention lines like `@tech-lead @backend`
+    if (/^(?:(?:@[a-z0-9][a-z0-9_-]{0,23}|at-all)\s*)+$/i.test(line)) {
+      continue;
+    }
+    // Skip generic section headers so actual conclusions below get picked
+    if (
+      /^#{1,6}\s*(?:简报摘要|当前进度|总结|结论|摘要|并行研发派工|工作组)\b/i.test(
+        line,
+      )
+    ) {
+      continue;
+    }
+
+    line = line.replace(/^#{1,6}\s+/, '').trim();
+    if (!line) continue;
+
+    if (charTotal + line.length > maxChars) {
+      const remain = Math.max(0, maxChars - charTotal);
+      if (remain >= 24) {
+        picked.push(`${line.slice(0, remain).trimEnd()}…`);
+      } else if (picked.length === 0) {
+        picked.push(`${line.slice(0, maxChars).trimEnd()}…`);
+      }
+      break;
+    }
+
+    picked.push(line);
+    charTotal += line.length;
+    if (picked.length >= maxLines) break;
+  }
+
+  if (picked.length > 0) {
+    return picked.join('\n');
+  }
+
+  const fallback = withoutDetails.replace(/\s+/g, ' ').trim();
+  if (!fallback) return '';
+  return fallback.length > maxChars
+    ? `${fallback.slice(0, maxChars).trimEnd()}…`
+    : fallback;
+}
+
+export interface HumanBriefView {
+  displayBody: string;
+  hasFullBoardDetail: boolean;
+}
+
+/**
+ * Computes the layered presentation for Group Chat:
+ * - User / System / Decision posts always show full content in chat.
+ * - Short Agent messages (<= 220 chars, <= 5 lines, no code fence / table / details) show full text.
+ * - Long Agent messages (or posts carrying explicit `summary`) show a crisp brief + Board deep-link.
+ */
+export function resolveHumanBriefView(post: BoardPost): HumanBriefView {
+  const cleanedFull = cleanHumanBriefText(post.body);
+  if (
+    post.authorRole === 'user' ||
+    post.authorRole === 'system' ||
+    (post.kind === 'decision' && Boolean(post.decision))
+  ) {
+    return { displayBody: cleanedFull, hasFullBoardDetail: false };
+  }
+
+  // If edited in-place and summary wasn't updated, prefer fresh body if summary equals stale text;
+  // server clears/updates summary on edit per #16, and explicit non-empty summary wins when present.
+  const explicitSummary = post.summary?.trim()
+    ? cleanHumanBriefText(post.summary)
+    : '';
+  if (explicitSummary) {
+    return {
+      displayBody: explicitSummary,
+      hasFullBoardDetail:
+        cleanedFull.length > 0 && cleanedFull !== explicitSummary,
+    };
+  }
+
+  if (!cleanedFull) {
+    return { displayBody: '', hasFullBoardDetail: false };
+  }
+
+  const hasCodeFence = /(?:^|\n)\s*```/.test(cleanedFull);
+  const hasDetails = /<details[\s>]/i.test(cleanedFull);
+  const hasMarkdownTable =
+    /(?:^|\n)\s*\|[^\n]+\|\s*\n\s*\|[-:\s|]+\|/.test(cleanedFull);
+  const nonEmptyLines = cleanedFull
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
+  const isLongTechnical =
+    hasCodeFence ||
+    hasDetails ||
+    hasMarkdownTable ||
+    cleanedFull.length > 220 ||
+    nonEmptyLines.length > 5;
+
+  if (!isLongTechnical) {
+    return { displayBody: cleanedFull, hasFullBoardDetail: false };
+  }
+
+  const extracted = extractHumanBrief(cleanedFull);
+  return {
+    displayBody: extracted || cleanedFull.slice(0, 220),
+    hasFullBoardDetail: true,
+  };
+}
+
+/**
+ * Renders clean human-scannable brief copy with `**bold**`, inline `` `code` ``,
+ * `@成员` mentions, and clickable `#seq` board references.
  */
 export function renderCleanBriefBody(
   rawBody: string,
   roles: readonly RoleProfile[],
   isOnPrimaryContainer = false,
+  onSelectSeq?: (seq: number) => void,
 ): ReactNode {
   const body = cleanHumanBriefText(rawBody);
+  if (!body) return null;
   const lines = body.split('\n');
-  const tokenRegex = /(`[^`]+`|@[a-z0-9][a-z0-9_-]{0,23})/gi;
+  const tokenRegex =
+    /(\*\*[^*\n]+\*\*|`[^`\n]+`|@[a-z0-9][a-z0-9_-]{0,23}|#\d+\b)/gi;
 
   return lines.map((line, lineIdx) => {
     const parts: ReactNode[] = [];
@@ -355,13 +479,30 @@ export function renderCleanBriefBody(
     tokenRegex.lastIndex = 0;
 
     while ((match = tokenRegex.exec(line)) !== null) {
+      const token = match[0];
+      const prevChar = match.index > 0 ? line[match.index - 1] : '';
+
+      // Ensure `@role` and `#seq` aren't mid-word fragments (e.g. email or URL anchor)
+      if (
+        (token.startsWith('@') || token.startsWith('#')) &&
+        prevChar &&
+        /[a-zA-Z0-9_/#-]/.test(prevChar)
+      ) {
+        continue;
+      }
+
       if (match.index > lastIndex) {
         parts.push(line.slice(lastIndex, match.index));
       }
-      const token = match[0];
       const key = `${lineIdx}-${match.index}`;
 
-      if (token.startsWith('`') && token.endsWith('`')) {
+      if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+        parts.push(
+          <strong key={key} className="font-semibold">
+            {token.slice(2, -2)}
+          </strong>,
+        );
+      } else if (token.startsWith('`') && token.endsWith('`')) {
         parts.push(
           <code
             key={key}
@@ -394,6 +535,46 @@ export function renderCleanBriefBody(
             @{label}
           </span>,
         );
+      } else if (token.startsWith('#')) {
+        const seqNum = Number.parseInt(token.slice(1), 10);
+        if (onSelectSeq && Number.isInteger(seqNum) && seqNum > 0) {
+          parts.push(
+            <button
+              key={key}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectSeq(seqNum);
+              }}
+              className="wb-mono mx-0.5 inline-flex items-center rounded-[5px] px-1 py-0 text-[12px] font-medium hover:underline"
+              style={{
+                backgroundColor: isOnPrimaryContainer
+                  ? 'rgb(0 0 0 / 0.12)'
+                  : 'var(--md-sys-color-surface-container-highest)',
+                color: isOnPrimaryContainer
+                  ? 'var(--md-sys-color-on-primary-container)'
+                  : 'var(--md-sys-color-primary)',
+              }}
+              title={`查看 #${seqNum}`}
+            >
+              {token}
+            </button>,
+          );
+        } else {
+          parts.push(
+            <span
+              key={key}
+              className="wb-mono font-medium"
+              style={{
+                color: isOnPrimaryContainer
+                  ? 'var(--md-sys-color-on-primary-container)'
+                  : 'var(--md-sys-color-primary)',
+              }}
+            >
+              {token}
+            </span>,
+          );
+        }
       }
 
       lastIndex = match.index + token.length;

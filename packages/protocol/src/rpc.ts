@@ -23,6 +23,7 @@ import type {
   OriginSurface,
   PostKind,
   ProviderCapability,
+  ReasoningEffort,
   RoleProfile,
   RunDetail,
   RunStatus,
@@ -101,6 +102,7 @@ export interface BoardListWorkflowsResponse {
 /* -------------------------------------------------------------------------- */
 
 export interface RoleOverrideSpec {
+  reasoningEffort?: ReasoningEffort | null;
   client?: ClientKind;
   model?: string | null;
   enabled?: boolean;
@@ -191,6 +193,7 @@ export interface BoardReadResponse {
 /* -------------------------------------------------------------------------- */
 
 export interface BoardPostRequest {
+  summary?: string | null;
   runId?: string;
   text: string;
   kind?: Exclude<PostKind, 'spec' | 'decision'>;
@@ -314,6 +317,7 @@ export interface AlreadyPulledError {
 }
 
 export interface BoardEditRequest {
+  summary?: string | null;
   runId?: string;
   seq: number;
   text: string;
@@ -463,6 +467,13 @@ export interface UpdateRunRequest {
 
 export interface UpdateRunResponse { ok: true; run: BoardRun }
 export interface DeleteRunResponse { ok: true; runId: string; mirrorCleanupFailedRunIds?: string[] }
+
+export interface RecoverRunResponse {
+  ok: true;
+  run: BoardRun;
+  wokenRoleIds: string[];
+  resetMembers: string[];
+}
 export interface RetryRunMemberResponse { ok: true; member: BoardRunMember }
 
 export interface CreateWorkspaceRequest { name?: string; workspaceCwd: string }
@@ -481,6 +492,7 @@ export interface DeleteWorkspaceResponse {
 }
 
 export interface UpdateRoleProfileRequest {
+  reasoningEffort?: ReasoningEffort | null;
   roleId: string;
   title?: string;
   responsibilities?: string;
@@ -501,6 +513,7 @@ export interface UpdateRoleProfileResponse {
 }
 
 export interface CreateRoleProfileRequest {
+  reasoningEffort?: ReasoningEffort | null;
   roleId: string;
   title: string;
   responsibilities: string;
@@ -518,6 +531,20 @@ export interface CreateRoleProfileRequest {
 export interface CreateRoleProfileResponse {
   ok: true;
   role: RoleProfile;
+}
+
+export interface UploadAttachmentResponse {
+  ok: true;
+  attachment: BoardAttachment;
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  name: string;
+}
+
+export interface ListRunFilesResponse {
+  files: WorkspaceFileEntry[];
 }
 
 export interface DeleteRoleProfileResponse {

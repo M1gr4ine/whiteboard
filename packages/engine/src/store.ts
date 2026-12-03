@@ -45,7 +45,7 @@ export interface OutboxRecord {
   runId: string;
   roleId: string;
   targetSeq: number;
-  kind: 'doorbell' | 'spawn' | 'decision_resume' | 'manual_retry';
+  kind: 'doorbell' | 'spawn' | 'decision_resume' | 'manual_retry' | 'edit_redelivery';
   payloadText: string;
   status: 'pending' | 'leased' | 'delivered' | 'failed';
   leaseUntilMs: number | null;
@@ -95,6 +95,7 @@ interface PostRow {
   author_role: string;
   author_key: string;
   body: string;
+  summary: string | null;
   mentions_json: string;
   kind: string;
   status_tag: string | null;
@@ -117,6 +118,10 @@ interface MemberRow {
   participant_key: string | null;
   effective_client: string;
   effective_model: string | null;
+  effective_reasoning_effort: string | null;
+  applied_reasoning_effort: string | null;
+  effective_sandbox_mode: string | null;
+  template_role_id: string | null;
   workspace_cwd: string;
   materialization: string;
   last_pulled_seq: number;
@@ -140,6 +145,7 @@ interface RoleRow {
   responsibilities: string;
   client: string;
   model: string | null;
+  reasoning_effort: string | null;
   codex_launch_mode: string;
   workspace_mode: string;
   sandbox_mode: string | null;
@@ -263,6 +269,7 @@ function mapPostRow(row: PostRow): StoredBoardPost {
     authorRole: row.author_role,
     authorKey: row.author_key,
     body: row.body,
+    summary: row.summary,
     mentions: safeJsonParse<string[]>(row.mentions_json, []),
     kind: row.kind as PostKind,
     statusTag: (row.status_tag as StatusTag | null) ?? null,
@@ -292,6 +299,10 @@ function mapMemberRow(row: MemberRow): StoredBoardMember {
     participantKey: row.participant_key,
     effectiveClient: row.effective_client as ClientKind,
     effectiveModel: row.effective_model,
+    effectiveReasoningEffort: row.effective_reasoning_effort,
+    ...(row.applied_reasoning_effort === null ? {} : { appliedReasoningEffort: row.applied_reasoning_effort || null }),
+    effectiveSandboxMode: row.effective_sandbox_mode as SandboxMode | null,
+    templateRoleId: row.template_role_id,
     workspaceCwd: row.workspace_cwd,
     materialization: row.materialization as Materialization,
     lastPulledSeq: row.last_pulled_seq,
@@ -328,6 +339,7 @@ function mapRoleRow(row: RoleRow): RoleProfile {
     responsibilities: row.responsibilities,
     client: row.client as ClientKind,
     model: row.model,
+    reasoningEffort: row.reasoning_effort,
     codexLaunchMode: row.codex_launch_mode as CodexLaunchMode,
     workspaceMode: row.workspace_mode as WorkspaceMode,
     sandboxMode,
@@ -731,6 +743,14 @@ export class BoardStore {
     return result.changes > 0;
   }
 
+  markOutboxFailed(eventId: string, token: string, nowMs: number): boolean {
+    const result = this.db.prepare(`UPDATE board_doorbell_outbox
+      SET status='failed', lease_until_ms=NULL, lease_token=NULL
+      WHERE event_id=? AND status='leased' AND lease_token=? AND lease_until_ms>?`)
+      .run(eventId, token, nowMs);
+    return result.changes > 0;
+  }
+
   supersedePendingOutbox(runId: string, roleId: string, beforeSeq: number, nowMs: number): void {
     this.db.prepare(
       `UPDATE board_doorbell_outbox
@@ -785,15 +805,16 @@ export class BoardStore {
     this.db
       .prepare(
         `INSERT INTO board_role_profiles (
-           role_id, title, responsibilities, client, model,
+           role_id, title, responsibilities, client, model, reasoning_effort,
            codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, accent_color,
            avatar_url, builtin
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(role_id) DO UPDATE SET
            title = excluded.title,
            responsibilities = excluded.responsibilities,
            client = excluded.client,
            model = excluded.model,
+           reasoning_effort = excluded.reasoning_effort,
            codex_launch_mode = excluded.codex_launch_mode,
            workspace_mode = excluded.workspace_mode,
            sandbox_mode = excluded.sandbox_mode,
@@ -808,6 +829,7 @@ export class BoardStore {
         profile.responsibilities,
         profile.client,
         profile.model,
+        profile.reasoningEffort ?? null,
         profile.codexLaunchMode,
         profile.workspaceMode,
         sandboxMode,
@@ -1068,13 +1090,13 @@ export class BoardStore {
     this.db
       .prepare(
         `INSERT INTO board_run_members (
-           run_id, role_id, participant_key, effective_client, effective_model,
+           run_id, role_id, participant_key, effective_client, effective_model, effective_reasoning_effort, applied_reasoning_effort, effective_sandbox_mode, template_role_id,
            workspace_cwd, materialization, last_pulled_seq, point_pulled_seqs_json,
            pending_pull_ack_token, pending_pull_ack_seqs_json,
            doorbell_seq, spawn_request_id, tokens_total, cost_micros_usd,
            status_reason, session_state, current_activity, context_usage_pct,
            updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         member.runId,
@@ -1082,6 +1104,10 @@ export class BoardStore {
         member.participantKey,
         member.effectiveClient,
         member.effectiveModel,
+        member.effectiveReasoningEffort ?? null,
+        member.appliedReasoningEffort === undefined ? null : member.appliedReasoningEffort ?? '',
+        member.effectiveSandboxMode ?? null,
+        member.templateRoleId ?? null,
         member.workspaceCwd,
         member.materialization,
         member.lastPulledSeq,
@@ -1151,6 +1177,7 @@ export class BoardStore {
     roleId: string,
     patch: Partial<{
       participantKey: string | null;
+      appliedReasoningEffort: string | null;
       materialization: Materialization;
       lastPulledSeq: number;
       pointPulledSeqs: number[];
@@ -1173,6 +1200,10 @@ export class BoardStore {
     if ('participantKey' in patch) {
       sets.push('participant_key = ?');
       params.push(patch.participantKey ?? null);
+    }
+    if (patch.appliedReasoningEffort !== undefined) {
+      sets.push('applied_reasoning_effort = ?');
+      params.push(patch.appliedReasoningEffort ?? '');
     }
     if (patch.materialization !== undefined) {
       sets.push('materialization = ?');
@@ -1252,11 +1283,11 @@ export class BoardStore {
         `INSERT INTO board_posts (
            run_id, seq, global_revision, stage_epoch, root_seq, reply_to_seq,
            supersedes_seq, superseded_by_seq, author_role, author_key,
-           body, mentions_json, kind, status_tag, decision_json,
+           body, summary, mentions_json, kind, status_tag, decision_json,
            attachments_json, status, prior_status, retracted_at_ms,
            expires_at_ms, expire_after_stage_id, expire_after_stage_epoch,
            call_id, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         post.runId,
@@ -1270,6 +1301,7 @@ export class BoardStore {
         post.authorRole,
         post.authorKey,
         post.body,
+        post.summary ?? null,
         JSON.stringify(post.mentions),
         post.kind,
         post.statusTag,
@@ -1375,6 +1407,7 @@ export class BoardStore {
       globalRevision: number;
       supersededBySeq: number | null;
       body: string;
+      summary: string | null;
       mentions: string[];
       decision: BoardDecisionSpec | null;
       status: PostStatus;
@@ -1397,6 +1430,10 @@ export class BoardStore {
     if (patch.body !== undefined) {
       sets.push('body = ?');
       params.push(patch.body);
+    }
+    if ('summary' in patch) {
+      sets.push('summary = ?');
+      params.push(patch.summary ?? null);
     }
     if (patch.mentions !== undefined) {
       sets.push('mentions_json = ?');

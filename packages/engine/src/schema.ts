@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS board_runs (
     parent_run_id TEXT REFERENCES board_runs(run_id),
     next_seq INTEGER NOT NULL DEFAULT 1,
     autonomous_wakes_since_user INTEGER NOT NULL DEFAULT 0,
-    max_autonomous_turns INTEGER NOT NULL DEFAULT 20,
+    max_autonomous_turns INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
@@ -131,7 +131,7 @@ CREATE TABLE IF NOT EXISTS board_workflow_presets (
     mode TEXT NOT NULL DEFAULT 'pipeline',
     coordinator_role_id TEXT,
     include_all_enabled_roles INTEGER NOT NULL DEFAULT 0,
-    max_autonomous_turns INTEGER NOT NULL DEFAULT 20,
+    max_autonomous_turns INTEGER NOT NULL DEFAULT 0,
     stages_json TEXT NOT NULL
 ) WITHOUT ROWID;
 
@@ -243,6 +243,15 @@ export function initDatabase(dbPath: string): DatabaseSync {
       ).run();
     }
 
+    if (!roleCols.has('reasoning_effort')) db.exec('ALTER TABLE board_role_profiles ADD COLUMN reasoning_effort TEXT');
+    const memberCols = new Set((db.prepare('PRAGMA table_info(board_run_members)').all() as {name: string}[]).map(c => c.name));
+    if (!memberCols.has('effective_reasoning_effort')) db.exec('ALTER TABLE board_run_members ADD COLUMN effective_reasoning_effort TEXT');
+    if (!memberCols.has('applied_reasoning_effort')) db.exec('ALTER TABLE board_run_members ADD COLUMN applied_reasoning_effort TEXT');
+    if (!memberCols.has('effective_sandbox_mode')) db.exec('ALTER TABLE board_run_members ADD COLUMN effective_sandbox_mode TEXT');
+    if (!memberCols.has('template_role_id')) db.exec('ALTER TABLE board_run_members ADD COLUMN template_role_id TEXT');
+    const postCols = new Set((db.prepare('PRAGMA table_info(board_posts)').all() as {name: string}[]).map(c => c.name));
+    if (!postCols.has('summary')) db.exec('ALTER TABLE board_posts ADD COLUMN summary TEXT');
+
     db.prepare(
       `INSERT OR IGNORE INTO board_meta (key, value) VALUES ('global_revision', '0')`,
     ).run();
@@ -292,6 +301,39 @@ export function initDatabase(dbPath: string): DatabaseSync {
         preset.maxAutonomousTurns,
         JSON.stringify(preset.stages),
       );
+    }
+
+    const swarm = db.prepare("SELECT stages_json FROM board_workflow_presets WHERE preset_id='swarm-auto' AND builtin=1 AND include_all_enabled_roles=1").get();
+    if (swarm) {
+      const stages = JSON.parse(String(swarm.stages_json)) as {roleIds: string[]}[];
+      if (stages[0] && !stages[0].roleIds.includes('investigator')) {
+        stages[0].roleIds.push('investigator');
+        db.prepare("UPDATE board_workflow_presets SET stages_json=? WHERE preset_id='swarm-auto'").run(JSON.stringify(stages));
+      }
+    }
+
+    const migratedUnlimited = db.prepare("SELECT value FROM board_meta WHERE key = 'migrated_unlimited_autonomous_turns'").get();
+    if (!migratedUnlimited) {
+      db.prepare(`
+        UPDATE board_workflow_presets
+        SET max_autonomous_turns = 0
+        WHERE builtin = 1
+          AND (
+            (preset_id = 'full-delivery' AND max_autonomous_turns = 20) OR
+            (preset_id = 'parallel-feature' AND max_autonomous_turns = 16) OR
+            (preset_id = 'quick-fix' AND max_autonomous_turns = 10) OR
+            (preset_id = 'codex-parallel-review' AND max_autonomous_turns = 12) OR
+            (preset_id = 'swarm-auto' AND max_autonomous_turns = 24)
+          )
+      `).run();
+      db.prepare(`
+        UPDATE board_runs
+        SET max_autonomous_turns = 0
+        WHERE origin_surface <> 'demo_seed'
+          AND status IN ('running', 'paused', 'waiting_decision')
+          AND max_autonomous_turns IN (10, 12, 16, 20, 24)
+      `).run();
+      db.prepare("INSERT OR REPLACE INTO board_meta (key, value) VALUES ('migrated_unlimited_autonomous_turns', '1')").run();
     }
 
     const missingSnapshots = db.prepare(`SELECT r.run_id, p.* FROM board_runs r

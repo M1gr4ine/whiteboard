@@ -9,6 +9,7 @@ import { performance } from 'node:perf_hooks';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { storeUpload } from '../src/attachments.js';
 import { BoardEngine } from '@whiteboard/engine';
 import {
   MCP_TOOL_NAMES,
@@ -471,6 +472,44 @@ test('a future or malformed SSE cursor resets only its own connection and resume
   }
 });
 
+test('MCP validates file references and preserves idempotent replays', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-mcp-files-'));
+  fs.writeFileSync(path.join(dir, 'local.txt'), 'local');
+  const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: false,
+    offeredProjects: [{ projectId: 'project', name: 'project', workspaceCwd: dir }] });
+  const mcp = createMcpServer(engine, { defaultCaller: { participantKey: 'codex:mcp-files', client: 'codex' } });
+  const call = (name: string, args: object) => {
+    const response = mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    assert.ok(response?.result);
+    return response.result as { isError: boolean; structuredContent: any };
+  };
+  const local = { id: 'local', kind: 'file', label: 'local', path: 'local.txt' };
+  const start = { title: 'files', requirement: '', project: 'project', presetId: 'parallel-feature', bindCallerAs: 'architect', callId: 'files-start', attachments: [local] };
+  try {
+    const invalid = call('board_start_run', { ...start, callId: 'invalid-start', attachments: [{ ...local, path: 'missing.txt' }] });
+    assert.equal(invalid.isError, true);
+    assert.equal(invalid.structuredContent.code, 'INVALID_ARGUMENT');
+    const created = call('board_start_run', start);
+    assert.equal(created.isError, false);
+    const runId = created.structuredContent.run.runId as string;
+    const uploaded = await storeUpload(dir, runId, 'file', 'uploaded.txt', 'application/octet-stream', Buffer.from('uploaded'));
+    const post = { runId, text: '', callId: 'file-post', attachments: [uploaded] };
+    assert.equal(call('board_post', post).structuredContent.posted, true);
+    const wrongRun = { ...uploaded, relPath: `.whiteboard/attachments/run_aaaaaaaaaaaa/${uploaded.id}` };
+    assert.equal(call('board_post', { runId, text: 'bad', attachments: [wrongRun] }).structuredContent.code, 'INVALID_ARGUMENT');
+    assert.equal(call('board_start_run', { ...start, callId: 'inbox-start', attachments: [{ ...uploaded, relPath: `.whiteboard/attachments/_inbox/${uploaded.id}` }] }).structuredContent.code, 'INVALID_ARGUMENT');
+    assert.equal(call('board_post', { text: 'snippet', attachments: [{ id: 's', kind: 'snippet', label: 's', content: 'plain text' }] }).structuredContent.posted, true);
+    fs.unlinkSync(path.join(dir, 'local.txt'));
+    fs.unlinkSync(path.join(dir, uploaded.relPath!));
+    assert.equal(call('board_start_run', start).structuredContent.idempotentReplay, true);
+    assert.equal(call('board_post', post).structuredContent.idempotentReplay, true);
+    assert.equal(call('board_post', { ...post, text: 'changed' }).structuredContent.code, 'IDEMPOTENCY_CONFLICT');
+  } finally {
+    engine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('3. MCP stdio server protocol roundtrip (all 8 tools, <10ms latency, chunked UTF-8)', async () => {
   const engine = new BoardEngine({
     dbPath: ':memory:',
@@ -650,19 +689,24 @@ test('3. MCP stdio server protocol roundtrip (all 8 tools, <10ms latency, chunke
       14,
       'board_post',
       {
-        text: '@backend 请在阶段二实现核心接口',
+        text: '@backend 请实现接口。示例 `@backend-2`：\n```ts\n// @reviewer @all\n```',
+        summary: '接口已交接',
         kind: 'note',
         call_id: 'mcp-post-1',
       },
     );
     assert.equal(r4.data.posted, true);
-    const postSeq = (r4.data.post as { seq: number }).seq;
+    const { seq: postSeq, summary, mentions } = r4.data.post as { seq: number; summary: string; mentions: string[] };
+    assert.equal(summary, '接口已交接');
+    assert.deepEqual(mentions, ['@backend']);
 
     const r5 = callTool(15, 'board_edit', {
       seq: postSeq,
       text: '@backend 请在阶段二实现核心接口（已修订）',
+      summary: '接口范围已修订',
     });
     assert.equal(r5.data.ok, true);
+    assert.equal((r5.data.post as { summary: string }).summary, '接口范围已修订');
 
     const r6 = callTool(16, 'board_retract', { seq: postSeq });
     assert.equal(r6.data.ok, true);

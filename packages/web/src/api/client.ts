@@ -1,6 +1,7 @@
 import type {
   AnswerCardRequest,
   AnswerCardResponse,
+  BoardAttachment,
   BoardAskUserRequest,
   BoardAskUserResponse,
   BoardEditResponse,
@@ -11,6 +12,7 @@ import type {
   BoardReadRequest,
   BoardReadResponse,
   BoardRetractResponse,
+  BoardRun,
   BoardStartRunRequest,
   BoardStartRunResponse,
   BoardUndoRetractResponse,
@@ -28,6 +30,7 @@ import type {
   DispatcherSummary,
   HealthResponse,
   ListModelsResponse,
+  ListRunFilesResponse,
   RetryRunMemberResponse,
   RunDetail,
   UpdateRoleProfileRequest,
@@ -36,10 +39,154 @@ import type {
   UpdateRunResponse,
   UpdateWorkflowPresetRequest,
   UpdateWorkspaceRequest,
+  UploadAttachmentResponse,
   WorkflowPresetMutationResponse,
   WorkspaceMutationResponse,
 } from '@whiteboard/protocol';
 import { makeCallId } from './format';
+
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_POST = 8;
+
+export type UploadAttachmentKind = 'image' | 'file' | 'snippet';
+
+export interface RecoverRunPayload {
+  ok: true;
+  run: BoardRun;
+  wokenRoleIds: string[];
+  resetMembers: string[];
+}
+
+/**
+ * Inspects magic bytes so image uploads match server-side verification
+ * (`image/png`, `image/jpeg`, `image/webp`, `image/gif`), falling back to `'file'`
+ * for non-bitmap/renamed files (e.g. `.svg`, `.ico`, or misnamed screenshots).
+ */
+export function detectImageMimeFromBytes(bytes: Uint8Array): string | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  return null;
+}
+
+async function uploadBinaryAttachment(
+  endpointUrl: string,
+  payload: Blob | Uint8Array,
+  filename: string,
+  requestedKind?: UploadAttachmentKind,
+): Promise<UploadAttachmentResponse> {
+  const byteLength =
+    payload instanceof Uint8Array ? payload.byteLength : payload.size;
+  if (byteLength <= 0) {
+    throw new Error('无法上传空文件');
+  }
+  if (byteLength > MAX_ATTACHMENT_BYTES) {
+    throw new Error('单个附件不能超过 10 MB');
+  }
+
+  const headSlice =
+    payload instanceof Uint8Array
+      ? payload.subarray(0, 16)
+      : new Uint8Array(await payload.slice(0, 16).arrayBuffer());
+  const detectedImageMime = detectImageMimeFromBytes(headSlice);
+
+  const kind: UploadAttachmentKind =
+    requestedKind === 'snippet'
+      ? 'snippet'
+      : detectedImageMime
+        ? 'image'
+        : 'file';
+
+  const contentType =
+    kind === 'image' && detectedImageMime
+      ? detectedImageMime
+      : kind === 'snippet'
+        ? 'text/plain; charset=utf-8'
+        : payload instanceof Blob && payload.type
+          ? payload.type
+          : 'application/octet-stream';
+
+  const safeLabel =
+    filename.replace(/[\0\r\n]/g, '').trim().slice(0, 240) || 'attachment';
+
+  const body: BodyInit =
+    payload instanceof Uint8Array
+      ? new Blob([payload.slice()], { type: contentType })
+      : payload;
+
+  const res = await fetch(endpointUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': contentType,
+      'X-Attachment-Filename': encodeURIComponent(safeLabel),
+      'X-Attachment-Kind': kind,
+    },
+    body,
+  });
+
+  const text = await res.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(`上传响应格式异常 (HTTP ${res.status})`);
+    }
+  }
+  if (!res.ok) {
+    const msg =
+      parsed &&
+      typeof parsed === 'object' &&
+      'message' in parsed &&
+      typeof (parsed as { message?: unknown }).message === 'string'
+        ? (parsed as { message: string }).message
+        : `上传附件失败 (HTTP ${res.status})`;
+    throw new Error(msg);
+  }
+  return parsed as UploadAttachmentResponse;
+}
 
 const STRUCTURED_ERROR_CODES = new Set<string>([
   'UNREAD_BOARD_UPDATES',
@@ -205,6 +352,18 @@ export const whiteboardApi = {
       {
         method: 'POST',
         body: JSON.stringify({}),
+      },
+    );
+  },
+
+  recoverRun(runId: string): Promise<RecoverRunPayload> {
+    return requestJson<RecoverRunPayload>(
+      `/api/runs/${encodeURIComponent(runId)}/recover`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          callId: makeCallId('recover'),
+        }),
       },
     );
   },
@@ -397,5 +556,98 @@ export const whiteboardApi = {
         }),
       },
     );
+  },
+
+  uploadRunAttachment(
+    runId: string,
+    file: File | Blob,
+    filename?: string,
+    kind?: UploadAttachmentKind,
+  ): Promise<UploadAttachmentResponse> {
+    const resolvedName =
+      filename ||
+      (file instanceof File && file.name ? file.name : `upload-${Date.now()}`);
+    return uploadBinaryAttachment(
+      `/api/runs/${encodeURIComponent(runId)}/attachments`,
+      file,
+      resolvedName,
+      kind,
+    );
+  },
+
+  uploadWorkspaceAttachment(
+    projectId: string,
+    file: File | Blob,
+    filename?: string,
+    kind?: UploadAttachmentKind,
+  ): Promise<UploadAttachmentResponse> {
+    const resolvedName =
+      filename ||
+      (file instanceof File && file.name ? file.name : `upload-${Date.now()}`);
+    return uploadBinaryAttachment(
+      `/api/workspaces/${encodeURIComponent(projectId)}/attachments`,
+      file,
+      resolvedName,
+      kind,
+    );
+  },
+
+  deleteWorkspaceAttachment(
+    projectId: string,
+    attachmentId: string,
+  ): Promise<{ ok: true }> {
+    return requestJson<{ ok: true }>(
+      `/api/workspaces/${encodeURIComponent(projectId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+  },
+
+  async uploadSnippetAttachment(
+    target: { runId: string } | { projectId: string },
+    content: string,
+    label?: string,
+  ): Promise<BoardAttachment> {
+    const lineCount = content.split(/\r?\n/).length;
+    const resolvedLabel = label || `粘贴片段 (${lineCount} 行)`;
+    const bytes = new TextEncoder().encode(content);
+    const endpoint =
+      'runId' in target
+        ? `/api/runs/${encodeURIComponent(target.runId)}/attachments`
+        : `/api/workspaces/${encodeURIComponent(target.projectId)}/attachments`;
+    const res = await uploadBinaryAttachment(
+      endpoint,
+      bytes,
+      resolvedLabel,
+      'snippet',
+    );
+    return {
+      ...res.attachment,
+      preview: content.slice(0, 320),
+    };
+  },
+
+  listRunFiles(
+    runId: string,
+    query = '',
+    limit = 20,
+    signal?: AbortSignal,
+  ): Promise<ListRunFilesResponse> {
+    const qs = new URLSearchParams();
+    if (query) qs.set('q', query);
+    qs.set('limit', String(limit));
+    return requestJson<ListRunFilesResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/files?${qs.toString()}`,
+      signal ? { signal } : undefined,
+    );
+  },
+
+  async fetchAttachmentText(url: string): Promise<string> {
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`读取附件内容失败 (HTTP ${res.status})`);
+    }
+    return res.text();
   },
 };

@@ -953,6 +953,23 @@ export function useWhiteboard() {
     [refreshAll, showToast],
   );
 
+  const recoverRun = useCallback(
+    async (runId: string) => {
+      try {
+        const res = await whiteboardApi.recoverRun(runId);
+        if (res.ok) {
+          showToast('已校准成员状态并唤醒负责人恢复进程', 'emerald');
+          await refreshAll(runId);
+        }
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '恢复进程失败', 'rose');
+        return null;
+      }
+    },
+    [refreshAll, showToast],
+  );
+
   const updateWorkspace = useCallback(
     async (
       projectId: string,
@@ -1064,6 +1081,7 @@ export function useWhiteboard() {
     updateRun,
     deleteRun,
     retryMember,
+    recoverRun,
     updateWorkspace,
     deleteWorkspace,
     refreshModels,

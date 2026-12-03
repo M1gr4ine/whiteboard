@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import http, {
   type IncomingMessage,
   type Server,
@@ -6,7 +7,7 @@ import http, {
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { BoardEngine, BoardEngineError } from '@whiteboard/engine';
+import { BoardEngine, BoardEngineError, validateAttachments } from '@whiteboard/engine';
 import {
   formatDecisionId,
   type AnswerCardRequest,
@@ -20,6 +21,7 @@ import {
   type BoardReadRequest,
   type BoardRetractRequest,
   type BoardStartRunRequest,
+  type BoardStartRunResponse,
   type BootstrapResponse,
   type CallerContext,
   type CreateRoleProfileRequest,
@@ -30,10 +32,12 @@ import {
   type DecisionSurface,
   type DemoAction,
   type HealthResponse,
+  type RecoverRunResponse,
   type RunStatus,
   type UpdateRoleProfileRequest,
 } from '@whiteboard/protocol';
-import { removeBoardMirror } from './drivers/mirror.js';
+import { excludeBoardDirectory, removeBoardMirror } from './drivers/mirror.js';
+import { AttachmentError, claimInboxAttachments, cleanInbox, cleanOrphanScopes, createAttachmentScope, listWorkspaceFiles, MAX_ATTACHMENT_BYTES, readUploadedAttachment, removeAttachmentScope, removeInboxAttachment, resolveDriverAttachments, storeUpload } from './attachments.js';
 import { parseClientKind, resolveDefaultWebDistDir } from './config.js';
 
 export const SERVER_VERSION = '0.1.0';
@@ -78,6 +82,7 @@ export interface HttpServerOptions {
   onRefreshModels?: () => Promise<void> | void;
   onRefreshUsage?: () => Promise<void> | void;
   onStopRun?: (runId: string) => Promise<void> | void;
+  onRecoverRun?: (runId: string) => RecoverRunResponse;
   removeRunMirror?: typeof removeBoardMirror;
   onError?: (err: unknown) => void;
 }
@@ -123,7 +128,7 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   );
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Accept, Last-Event-ID, X-Call-Id, X-Whiteboard-Caller, X-Whiteboard-Role, X-Whiteboard-Client',
+    'Content-Type, Accept, Last-Event-ID, X-Call-Id, X-Whiteboard-Caller, X-Whiteboard-Role, X-Whiteboard-Client, X-Attachment-Filename, X-Attachment-Kind',
   );
 }
 
@@ -146,6 +151,18 @@ function sendJson(
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
+}
+
+async function readAttachmentBody(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += data.length;
+    if (total > MAX_ATTACHMENT_BYTES) throw new HttpRouteError(413, 'INVALID_ARGUMENT', 'Attachment exceeds 10 MB');
+    chunks.push(data);
+  }
+  return Buffer.concat(chunks);
 }
 
 async function readJsonBody(
@@ -302,6 +319,12 @@ function mapEngineError(err: unknown): {
   statusCode: number;
   payload: BoardApiError;
 } {
+  if (err instanceof AttachmentError || err instanceof URIError) {
+    return { statusCode: 400, payload: { ok: false, code: 'INVALID_ARGUMENT', message: err.message } };
+  }
+  if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+    return { statusCode: 404, payload: { ok: false, code: 'INVALID_ARGUMENT', message: 'Requested file not found' } };
+  }
   if (err instanceof HttpRouteError) {
     return {
       statusCode: err.statusCode,
@@ -565,6 +588,15 @@ export function createHttpServer(
   const walPollTimer = setInterval(flushAllClients, walPollIntervalMs);
   walPollTimer.unref();
 
+  const cleanInboxes = () => Promise.all(engine.store.listWorkspaces().map(async workspace => {
+    await cleanInbox(workspace.workspaceCwd);
+    await cleanOrphanScopes(workspace.workspaceCwd, runId => Boolean(engine.store.getRun(runId)));
+  }))
+    .catch(error => options.onError?.(error));
+  void cleanInboxes();
+  const inboxTimer = setInterval(() => void cleanInboxes(), 6 * 60 * 60 * 1000);
+  inboxTimer.unref();
+
   async function deleteWithMirrors<T extends DeleteRunResponse | DeleteWorkspaceResponse>(mutate: () => T) {
     const removed: Array<{ runId: string; workspaceCwd: string }> = [];
     const unsubscribe = engine.subscribe(event => {
@@ -772,6 +804,69 @@ export function createHttpServer(
           sendJson(req, res, 201, engine.createWorkspace(body as unknown as CreateWorkspaceRequest));
           return;
         }
+        const workspaceUpload = pathname.match(/^\/api\/workspaces\/([^/]+)\/attachments$/);
+        const runUpload = pathname.match(/^\/api\/runs\/([^/]+)\/attachments$/);
+        if (method === 'POST' && (workspaceUpload || runUpload)) {
+          const scope = workspaceUpload ? '_inbox' : decodeURIComponent(runUpload![1]);
+          const workspace = workspaceUpload
+            ? engine.store.listWorkspaces().find(w => w.projectId === decodeURIComponent(workspaceUpload[1]) && !w.archived)
+            : engine.store.getRun(scope);
+          if (!workspace) throw new HttpRouteError(404, 'INVALID_ARGUMENT', 'Workspace or run not found');
+          const filename = req.headers['x-attachment-filename'];
+          const kind = req.headers['x-attachment-kind'];
+          if (typeof filename !== 'string' || (kind !== 'image' && kind !== 'file' && kind !== 'snippet')) {
+            throw new HttpRouteError(400, 'INVALID_ARGUMENT', 'Attachment filename and kind are required');
+          }
+          const label = decodeURIComponent(filename);
+          const data = await readAttachmentBody(req);
+          await excludeBoardDirectory(workspace.workspaceCwd);
+          const uploaded = await storeUpload(workspace.workspaceCwd, scope, kind, label,
+            (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase(), data);
+          sendJson(req, res, 201, { ok: true, attachment: workspaceUpload
+            ? { ...uploaded, url: `/api/workspaces/${encodeURIComponent(decodeURIComponent(workspaceUpload[1]))}/attachments/${uploaded.id}` }
+            : uploaded });
+          return;
+        }
+        const inboxItem = pathname.match(/^\/api\/workspaces\/([^/]+)\/attachments\/([^/]+)$/);
+        if (inboxItem && (method === 'GET' || method === 'DELETE')) {
+          const workspace = engine.store.listWorkspaces().find(w => w.projectId === decodeURIComponent(inboxItem[1]) && !w.archived);
+          if (!workspace) throw new HttpRouteError(404, 'INVALID_ARGUMENT', 'Workspace not found');
+          const id = decodeURIComponent(inboxItem[2]);
+          if (method === 'DELETE') {
+            await removeInboxAttachment(workspace.workspaceCwd, id);
+            sendJson(req, res, 200, { ok: true });
+          } else {
+            const { meta, data } = await readUploadedAttachment(workspace.workspaceCwd, '_inbox', id);
+            applyCorsHeaders(req, res);
+            res.writeHead(200, { 'Content-Type': meta.mimeType, 'Content-Length': data.length,
+              'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400',
+              ...(meta.kind === 'image' ? {} : { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(meta.label)}` }) });
+            res.end(data);
+          }
+          return;
+        }
+        const attachmentDownload = pathname.match(/^\/api\/runs\/([^/]+)\/attachments\/([^/]+)$/);
+        if (method === 'GET' && attachmentDownload) {
+          const runId = decodeURIComponent(attachmentDownload[1]);
+          const run = engine.store.getRun(runId);
+          if (!run) throw new HttpRouteError(404, 'INVALID_ARGUMENT', 'Run not found');
+          const { meta, data } = await readUploadedAttachment(run.workspaceCwd, runId, decodeURIComponent(attachmentDownload[2]));
+          applyCorsHeaders(req, res);
+          res.writeHead(200, { 'Content-Type': meta.mimeType, 'Content-Length': data.length,
+            'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400',
+            ...(meta.kind === 'image' ? {} : { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(meta.label)}` }) });
+          res.end(data);
+          return;
+        }
+        const runFiles = pathname.match(/^\/api\/runs\/([^/]+)\/files$/);
+        if (method === 'GET' && runFiles) {
+          const run = engine.store.getRun(decodeURIComponent(runFiles[1]));
+          if (!run) throw new HttpRouteError(404, 'INVALID_ARGUMENT', 'Run not found');
+          const rawLimit = url.searchParams.get('limit');
+          const limit = rawLimit ? Math.min(parsePositiveInt(rawLimit, 'limit'), 100) : 20;
+          sendJson(req, res, 200, { files: await listWorkspaceFiles(run.workspaceCwd, url.searchParams.get('q') ?? '', limit) });
+          return;
+        }
         const workspaceMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
         if (workspaceMatch && method === 'PATCH') {
           sendJson(req, res, 200, engine.updateWorkspace(decodeURIComponent(workspaceMatch[1]), await readJsonBody(req)));
@@ -878,8 +973,62 @@ export function createHttpServer(
               'hub_sheet',
             callId: resolveCallId(req, body),
           };
-          const started = engine.startRun(startReq, caller);
+          const replay = engine.lookupStartRunIdempotency(startReq, caller);
+          if (replay) {
+            sendJson(req, res, 200, replay);
+            return;
+          }
+          validateAttachments(startReq.attachments);
+          let started: BoardStartRunResponse;
+          if (startReq.attachments?.length) {
+            const workspace = engine.store.listWorkspaces().find(w => !w.archived &&
+              (w.projectId === startReq.project || w.name === startReq.project || w.workspaceCwd === startReq.project));
+            if (!workspace) throw new HttpRouteError(400, 'INVALID_ARGUMENT', 'Attachments require a registered workspace');
+            const allocatedRunId = `run_${randomBytes(6).toString('hex')}`;
+            await createAttachmentScope(workspace.workspaceCwd, allocatedRunId);
+            const claimedInboxIds: string[] = [];
+            try {
+              const claimed = [];
+              for (const item of startReq.attachments) {
+                if (item.relPath === `.whiteboard/attachments/_inbox/${item.id}`) {
+                  claimed.push(...await claimInboxAttachments(workspace.workspaceCwd, allocatedRunId, [item]));
+                  claimedInboxIds.push(item.id);
+                } else {
+                  await resolveDriverAttachments(workspace.workspaceCwd, allocatedRunId, [item]);
+                  claimed.push(item);
+                }
+              }
+              started = engine.startRun({ ...startReq, attachments: claimed }, caller, allocatedRunId, startReq);
+              if (started.idempotentReplay) await removeAttachmentScope(workspace.workspaceCwd, allocatedRunId);
+            } catch (error) {
+              if (!engine.store.getRun(allocatedRunId)) await removeAttachmentScope(workspace.workspaceCwd, allocatedRunId);
+              const concurrentReplay = engine.lookupStartRunIdempotency(startReq, caller);
+              if (concurrentReplay) {
+                sendJson(req, res, 200, concurrentReplay);
+                return;
+              }
+              throw error;
+            }
+            if (!started.idempotentReplay) {
+              for (const id of new Set(claimedInboxIds)) {
+                try { await removeInboxAttachment(workspace.workspaceCwd, id); }
+                catch (error) {
+                  if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+                  if (options.onError) options.onError(error);
+                  else process.emitWarning(`Failed to clean claimed inbox attachment ${id}: ${String(error)}`);
+                }
+              }
+            }
+          } else started = engine.startRun(startReq, caller);
           sendJson(req, res, started.idempotentReplay ? 200 : 201, started);
+          return;
+        }
+
+        const recoverRunMatch = pathname.match(/^\/api\/runs\/([^/]+)\/recover$/);
+        if (method === 'POST' && recoverRunMatch) {
+          const runId = decodeURIComponent(recoverRunMatch[1]);
+          const result = options.onRecoverRun ? options.onRecoverRun(runId) : engine.recoverRun(runId, []);
+          sendJson(req, res, 200, result);
           return;
         }
 
@@ -934,13 +1083,21 @@ export function createHttpServer(
               body.pullAckToken.trim().length > 0
                 ? body.pullAckToken.trim()
                 : undefined,
-            attachments: Array.isArray(body.attachments)
-              ? (body.attachments as BoardPostRequest['attachments'])
-              : undefined,
             asRoleId:
               typeof body.asRoleId === 'string' ? body.asRoleId : undefined,
             callId: resolveCallId(req, body),
           };
+          validateAttachments(postReq.attachments);
+          if (postReq.attachments?.length) {
+            const replay = engine.lookupPostIdempotency(postReq, caller);
+            if (replay) {
+              sendJson(req, res, 200, replay);
+              return;
+            }
+            const run = engine.store.getRun(runId);
+            if (!run) throw new HttpRouteError(404, 'RUN_NOT_FOUND', 'Run not found');
+            await resolveDriverAttachments(run.workspaceCwd, runId, postReq.attachments);
+          }
           const result = engine.post(postReq, caller);
           sendJson(req, res, result.posted ? 201 : 200, result);
           return;
@@ -979,6 +1136,7 @@ export function createHttpServer(
             runId,
             seq,
             text: body.text as string,
+            summary: typeof body.summary === 'string' || body.summary === null ? body.summary : undefined,
             asRoleId:
               typeof body.asRoleId === 'string' ? body.asRoleId : undefined,
             callId: resolveCallId(req, body),
@@ -1179,6 +1337,7 @@ export function createHttpServer(
       new Promise((resolve) => {
         clearInterval(keepaliveTimer);
         clearInterval(walPollTimer);
+        clearInterval(inboxTimer);
         unsubscribeEngine();
         for (const entry of sseClients) {
           try {

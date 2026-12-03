@@ -10,6 +10,9 @@
     "core:default",
     "core:window:allow-start-dragging",
     "allow-set-hud-mode",
-    "allow-start-hud-drag"
+    "allow-start-hud-drag",
+    "allow-get-close-to-tray",
+    "allow-set-close-to-tray",
+    "allow-quit-app"
   ]
 }

@@ -114,6 +114,21 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
     accentColor: '#14B8A6',
     builtin: true,
   },
+  {
+    roleId: 'investigator',
+    title: '信息调查师',
+    responsibilities: '以调研取证为主，检索源码和文档并将证据交给同事。当前通道有工作区读写权限；需要强制只读可切换至 Codex 或 Claude 的只读沙箱。',
+    client: 'antigravity',
+    model: 'gemini-4-hydrogen',
+    reasoningEffort: null,
+    codexLaunchMode: 'auto',
+    workspaceMode: 'shared',
+    sandboxMode: 'workspace-write',
+    enabled: true,
+    sortOrder: 8,
+    accentColor: '#8B5CF6',
+    builtin: true,
+  },
 ];
 
 export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
@@ -123,7 +138,7 @@ export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
     description: '定界 → 架构契约 → 前后端并行研发（汇合门禁）→ 审查 → QA 验收',
     builtin: true,
     mode: 'pipeline',
-    maxAutonomousTurns: 20,
+    maxAutonomousTurns: 0,
     stages: [
       {
         id: 'scope',
@@ -168,7 +183,7 @@ export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
     description: '架构方案 → 前后端并行开发（汇合门禁）→ QA 联调验收',
     builtin: true,
     mode: 'pipeline',
-    maxAutonomousTurns: 16,
+    maxAutonomousTurns: 0,
     stages: [
       {
         id: 'design',
@@ -199,7 +214,7 @@ export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
     description: '适合边界清晰的小型修复：后端 (gpt-6.2-astra) 定位实现 → 只读审查 (gpt-6.2-sol) 核验合入',
     builtin: true,
     mode: 'pipeline',
-    maxAutonomousTurns: 10,
+    maxAutonomousTurns: 0,
     stages: [
       {
         id: 'implement',
@@ -223,7 +238,7 @@ export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
     description: '单工作区并发拉起 @backend (gpt-6.2-astra) 与 @reviewer (gpt-6.2-sol 只读沙箱) 同跑并汇合',
     builtin: true,
     mode: 'pipeline',
-    maxAutonomousTurns: 12,
+    maxAutonomousTurns: 0,
     stages: [
       {
         id: 'dual-codex',
@@ -242,7 +257,7 @@ export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
     mode: 'swarm',
     coordinatorRoleId: 'tech-lead',
     includeAllEnabledRoles: true,
-    maxAutonomousTurns: 24,
+    maxAutonomousTurns: 0,
     stages: [
       {
         id: 'swarm-collab',
@@ -252,6 +267,7 @@ export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
           'tech-lead',
           'architect',
           'fact-checker',
+          'investigator',
           'backend',
           'frontend',
           'reviewer',
@@ -506,9 +522,24 @@ export function extractMentions(text: string, explicitMentions?: string[]): stri
     }
   }
 
-  const regex = /(?:^|[\s([{"'，。！？、；：])@([a-z0-9][a-z0-9_-]{0,23})/gi;
+  // Examples in Markdown are documentation; only mentions in prose route work.
+  let fence = '';
+  const prose = text.split(/\r?\n/).map(line => {
+    const marker = /^\s*(?:>\s*)*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker?.[1].startsWith(fence) && !marker[2].trim()) fence = '';
+      return '';
+    }
+    if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+      fence = marker[1];
+      return '';
+    }
+    return line;
+  }).join('\n').replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, ' ');
+
+  const regex = /(?:^|[\s([{"'，。！？、；：])@([a-z0-9][a-z0-9_-]{0,23})(?![a-z0-9_-])/gi;
   let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
+  while ((match = regex.exec(prose)) !== null) {
     addToken(`@${match[1]}`);
   }
 

@@ -20,6 +20,8 @@ import {
 import {
   getEffectiveModelLabel,
   getRoleDisplayName,
+  resolveMemberReasoningDisplay,
+  resolveRoleProfile,
 } from '../../api/format';
 import {
   getMemberBotActivity,
@@ -86,17 +88,29 @@ export function SwarmMembersTab({
   const matchesQuery = (m: BoardRunMember): boolean => {
     const q = query.trim().toLowerCase();
     if (!q) return true;
-    const name = getRoleDisplayName(m.roleId, roles).toLowerCase();
-    const prof = roleMap.get(m.roleId);
+    const name = getRoleDisplayName(
+      m.roleId,
+      roles,
+      m.templateRoleId,
+    ).toLowerCase();
+    const prof = resolveRoleProfile(m.roleId, roles, m.templateRoleId);
     const model = getEffectiveModelLabel(
       m.effectiveClient,
       m.effectiveModel,
       providers,
     ).toLowerCase();
+    const effort = (
+      m.appliedReasoningEffort ??
+      m.effectiveReasoningEffort ??
+      prof?.reasoningEffort ??
+      ''
+    ).toLowerCase();
     return (
       m.roleId.toLowerCase().includes(q) ||
+      Boolean(m.templateRoleId?.toLowerCase().includes(q)) ||
       name.includes(q) ||
       model.includes(q) ||
+      effort.includes(q) ||
       Boolean(prof?.responsibilities?.toLowerCase().includes(q)) ||
       Boolean(prof?.title?.toLowerCase().includes(q))
     );
@@ -135,14 +149,26 @@ export function SwarmMembersTab({
     member: BoardRunMember,
     isCoordinatorRow = false,
   ) => {
-    const prof = roleMap.get(member.roleId);
+    const prof =
+      resolveRoleProfile(member.roleId, roles, member.templateRoleId) ??
+      roleMap.get(member.roleId);
     const act = getMemberBotActivity(member, runDetail);
-    const displayName = getRoleDisplayName(member.roleId, roles);
+    const displayName = getRoleDisplayName(
+      member.roleId,
+      roles,
+      member.templateRoleId,
+    );
     const modelLabel = getEffectiveModelLabel(
       member.effectiveClient,
       member.effectiveModel,
       providers,
     );
+    const reasoningDisplay = resolveMemberReasoningDisplay(
+      member,
+      prof?.reasoningEffort,
+    );
+    const effectiveSandbox =
+      member.effectiveSandboxMode ?? prof?.sandboxMode ?? 'workspace-write';
     const latestPost = latestPostByRole.get(member.roleId) ?? null;
     const isStandby =
       member.materialization === 'standby' && !latestPost && !member.statusReason;
@@ -157,7 +183,11 @@ export function SwarmMembersTab({
         <div className="flex items-start gap-3">
           <SquareBotAvatar
             client={member.effectiveClient}
-            avatarUrl={getRoleAvatarUrl(member.roleId, roles)}
+            avatarUrl={getRoleAvatarUrl(
+              member.roleId,
+              roles,
+              member.templateRoleId,
+            )}
             name={displayName}
             size={38}
             botSize={23}
@@ -171,7 +201,7 @@ export function SwarmMembersTab({
           />
 
           <div className="min-w-0 flex-1">
-            {/* Top row: @role + specialty  |  model · #seq */}
+            {/* Top row: @role + specialty  |  model · effort · #seq */}
             <div className="flex items-baseline justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5 truncate">
                 <span
@@ -180,6 +210,19 @@ export function SwarmMembersTab({
                 >
                   @{displayName}
                 </span>
+                {member.templateRoleId && (
+                  <span
+                    className="wb-mono shrink-0 rounded-[5px] px-1.5 py-0.5 text-[10px]"
+                    style={{
+                      backgroundColor:
+                        'var(--md-sys-color-secondary-container)',
+                      color: 'var(--md-sys-color-on-secondary-container)',
+                    }}
+                    title={`基于 @${member.templateRoleId} 并发衍生的独立会话实例`}
+                  >
+                    @{member.roleId}
+                  </span>
+                )}
                 <span
                   className="truncate text-[11.5px]"
                   style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
@@ -188,7 +231,7 @@ export function SwarmMembersTab({
                     ? '主导人'
                     : prof?.responsibilities || `@${member.roleId}`}
                 </span>
-                {prof?.sandboxMode === 'read-only' && (
+                {effectiveSandbox === 'read-only' && (
                   <span
                     className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[10px]"
                     style={{
@@ -208,9 +251,26 @@ export function SwarmMembersTab({
                 className="wb-mono flex shrink-0 items-center gap-1 text-[11px]"
                 style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
               >
-                <span className="max-w-[120px] truncate" title={modelLabel}>
+                <span className="max-w-[116px] truncate" title={modelLabel}>
                   {modelLabel}
                 </span>
+                {reasoningDisplay && (
+                  <span
+                    data-testid={`member-effort-${member.roleId}`}
+                    className="rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: reasoningDisplay.degraded
+                        ? 'var(--m3-status-waiting-container)'
+                        : 'var(--md-sys-color-surface-container-high)',
+                      color: reasoningDisplay.degraded
+                        ? 'var(--m3-status-waiting)'
+                        : 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                    title={reasoningDisplay.tooltip}
+                  >
+                    {reasoningDisplay.badgeLabel}
+                  </span>
+                )}
                 {latestPost && (
                   <>
                     <span>·</span>

@@ -3,19 +3,28 @@ import { appendFile, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:
 import path from 'node:path';
 import type { BoardEngine } from '@whiteboard/engine';
 import type { BoardPost, RunDetail } from '@whiteboard/protocol';
+import { removeAttachmentScope } from '../attachments.js';
 
 export function renderBoardPost(post: BoardPost): string {
   return [
     `## #${post.seq} · @${post.authorRole} · ${post.kind}${post.statusTag ? ' [' + post.statusTag + ']' : ''}`,
     post.mentions.join(' '),
     post.body,
-    ...post.attachments.map(item => JSON.stringify(item)),
+    ...(post.attachments.length ? ['Attachments:', ...post.attachments.map(item => {
+      const location = item.relPath ?? item.path ?? item.url;
+      const lines = item.lineRange ? ':' + item.lineRange.join('-') : '';
+      const metadata = [location ? location + lines : null, item.mimeType,
+        item.sizeBytes === undefined ? null : Math.ceil(item.sizeBytes / 1024) + ' KB'].filter(Boolean).join(', ');
+      const content = item.kind === 'snippet' || item.kind === 'diff' ? item.content ?? item.preview : null;
+      return `- [${item.kind}] ${item.label}${metadata ? ' (' + metadata + ')' : ''}${content ? '\n' + content : ''}`;
+    })] : []),
   ].filter(Boolean).join('\n');
 }
 
 export interface MirrorSnapshot {
   file: string;
   content: string;
+  livePosts: BoardPost[];
   detail: RunDetail;
 }
 
@@ -31,16 +40,30 @@ export async function removeBoardMirror(runId: string, workspaceCwd: string): Pr
   const directory = path.join(workspaceCwd, '.whiteboard');
   const stat = await statIfPresent(directory);
   if (!stat) return;
-  if (!stat.isDirectory() || path.basename(runId) !== runId) {
+  if (!stat.isDirectory() || !/^[a-z0-9_-]+$/i.test(runId)) {
     throw new Error('Invalid board mirror path');
   }
   await rm(path.join(directory, 'run-' + runId + '.md'), { force: true });
+  if (/^run_[a-f0-9]{12}$/.test(runId)) await removeAttachmentScope(workspaceCwd, runId);
 }
 
-async function excludeMirror(cwd: string) {
+export async function excludeBoardDirectory(cwd: string) {
   const git = path.join(cwd, '.git');
-  if (!(await statIfPresent(git))?.isDirectory()) return;
-  const info = path.join(git, 'info');
+  const gitStat = await statIfPresent(git);
+  if (!gitStat) return;
+  let gitDir = git;
+  if (gitStat.isFile()) {
+    const match = /^gitdir: (.+)\r?\n?$/.exec(await readFile(git, 'utf8'));
+    if (!match) throw new Error(`Invalid gitdir file: ${git}`);
+    gitDir = path.resolve(cwd, match[1]);
+    const commonDirFile = path.join(gitDir, 'commondir');
+    if (await statIfPresent(commonDirFile)) {
+      const commonDir = (await readFile(commonDirFile, 'utf8')).replace(/\r?\n$/, '');
+      if (!commonDir) throw new Error(`Invalid commondir file: ${commonDirFile}`);
+      gitDir = path.resolve(gitDir, commonDir);
+    }
+  } else if (!gitStat.isDirectory()) return;
+  const info = path.join(gitDir, 'info');
   if (!(await statIfPresent(info))?.isDirectory()) return;
   const file = path.join(info, 'exclude');
   const stat = await statIfPresent(file);
@@ -100,7 +123,7 @@ export class WorkspaceBoardMirror {
     try { await mkdir(dir); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     if (!(await lstat(dir)).isDirectory()) throw new Error(`Expected a workspace directory: ${dir}`);
-    await excludeMirror(cwd);
+    await excludeBoardDirectory(cwd);
     const detail = this.engine.store.withReadTransaction(() => this.engine.getRunDetail(runId)!);
     const live = detail.posts.filter(p => !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited'));
     const { run, preset, members } = detail;
@@ -157,7 +180,7 @@ export class WorkspaceBoardMirror {
       const delay = Math.min(2_147_483_647, Math.max(1, expires - this.engine.getNowMs()));
       this.expirations.set(runId, setTimeout(() => this.schedule(runId), delay).unref());
     }
-    return { file, content, detail };
+    return { file, content, livePosts: live, detail };
   }
 
   async removeRun(runId: string, workspaceCwd: string): Promise<void> {

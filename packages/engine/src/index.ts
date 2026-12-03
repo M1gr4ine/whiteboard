@@ -1,6 +1,7 @@
 export {
   BoardEngine,
   BoardEngineError,
+  validateAttachments,
   type AtomicBoardSnapshot,
   type BoardDeltaListener,
   type BoardEngineOptions,
@@ -24,3 +25,4 @@ export {
 } from './doorbell.js';
 
 export { DEMO_RUN_IDS } from './seed.js';
+export { isPostAddressedToRole } from './timeliness.js';

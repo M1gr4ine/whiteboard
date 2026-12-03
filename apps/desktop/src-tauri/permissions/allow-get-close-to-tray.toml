@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-get-close-to-tray"
+description = "Allows reading whether closing the Whiteboard desktop window minimizes to the system tray."
+commands.allow = ["get_close_to_tray"]

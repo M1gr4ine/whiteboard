@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-quit-app"
+description = "Allows explicitly shutting down the Whiteboard desktop shell and embedded background server."
+commands.allow = ["quit_app"]

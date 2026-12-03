@@ -45,6 +45,7 @@ import {
   SwarmSidePanel,
   type FlightDeltaEvent,
 } from '../swarm';
+import { AttachmentGallery } from './AttachmentGallery';
 import { BriefMessageRow } from './BriefMessageRow';
 import { ChatComposer } from './ChatComposer';
 import {
@@ -79,6 +80,7 @@ export interface GroupChatPaneProps {
   onEnterHudMode: () => void;
   onStopRun?: () => Promise<unknown> | void;
   onResumeRun?: () => Promise<unknown> | void;
+  onRecoverRun?: () => Promise<unknown> | void;
   onPostMessage: (
     input: Omit<BoardPostRequest, 'runId'>,
   ) => Promise<BoardPostResponse | null | void>;
@@ -121,6 +123,7 @@ export function GroupChatPane({
   onEnterHudMode,
   onStopRun,
   onResumeRun,
+  onRecoverRun,
   onPostMessage,
   onEditPost,
   onRetractPost,
@@ -141,6 +144,10 @@ export function GroupChatPane({
   const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(() =>
     Boolean(preset?.mode === 'swarm'),
   );
+  const [boardFocusSeq, setBoardFocusSeq] = useState<{
+    seq: number;
+    nonce: number;
+  } | null>(null);
   const [retryingRoleId, setRetryingRoleId] = useState<string | null>(null);
   const [togglingRunState, setTogglingRunState] = useState(false);
   const [pendingMention, setPendingMention] = useState<{
@@ -242,18 +249,62 @@ export function GroupChatPane({
     [members, runDetail],
   );
 
-  // Whether the session is actively working (drives Stop vs Send in ChatComposer)
+  const runRecoveryMeta = run as typeof run & {
+    canRecover?: boolean;
+    interruptedReason?: string | null;
+  };
+
+  // Whether the session is actively working (drives Stop vs Recover vs Send in ChatComposer)
   const isWorking = useMemo(
     () =>
       run.status === 'running' &&
-      members.some(
-        (m) =>
-          m.sessionState === 'working' ||
-          m.materialization === 'spawning' ||
-          (m.doorbellSeq > m.lastPulledSeq && !m.statusReason),
-      ),
-    [run.status, members],
+      (members.some(
+        (m) => m.sessionState === 'working' || m.materialization === 'spawning',
+      ) ||
+        (runRecoveryMeta.canRecover === undefined &&
+          members.some(
+            (m) => m.doorbellSeq > m.lastPulledSeq && !m.statusReason,
+          ))),
+    [run.status, runRecoveryMeta.canRecover, members],
   );
+
+  // Unified recovery predicate matching Requirement 7 frozen contract (#31)
+  const canRecover = useMemo(() => {
+    if (typeof runRecoveryMeta.canRecover === 'boolean') {
+      return runRecoveryMeta.canRecover;
+    }
+    if (posts.length === 0) return false;
+    if (
+      run.status === 'completed' ||
+      run.status === 'archived' ||
+      run.status === 'waiting_decision'
+    ) {
+      return false;
+    }
+    if (
+      members.some(
+        (m) => m.sessionState === 'working' || m.materialization === 'spawning',
+      )
+    ) {
+      return false;
+    }
+    if (run.status === 'paused') return true;
+    if (run.status === 'running') {
+      const hasErroredMember = members.some((m) =>
+        Boolean(m.statusReason?.trim()),
+      );
+      const hasPendingDoorbell = members.some(
+        (m) => m.doorbellSeq > m.lastPulledSeq,
+      );
+      const hasOpenSwarmGroup = Boolean(
+        run.swarmPlan?.groups?.some(
+          (g) => g.status === 'in_progress' || g.status === 'pending',
+        ),
+      );
+      return hasErroredMember || hasPendingDoorbell || hasOpenSwarmGroup;
+    }
+    return false;
+  }, [runRecoveryMeta.canRecover, posts.length, run.status, run.swarmPlan, members]);
 
   // Compact header avatars: in Swarm mode, prioritize woken members so 7+ standby bots don't crowd the header
   const headerMembers = useMemo(() => {
@@ -285,6 +336,11 @@ export function GroupChatPane({
 
   const handleInsertRoleMention = useCallback((roleId: string) => {
     setPendingMention({ token: `@${roleId}`, nonce: Date.now() });
+  }, []);
+
+  const handleOpenPostInBoard = useCallback((seq: number) => {
+    setSidePanelOpen(true);
+    setBoardFocusSeq({ seq, nonce: Date.now() });
   }, []);
 
   const topAnchoredMembers = pullAnchors.get(0) ?? [];
@@ -324,6 +380,7 @@ export function GroupChatPane({
       prevPullRunIdRef.current = runId;
       setSupersedeTarget(null);
       setSpecExpanded(false);
+      setBoardFocusSeq(null);
       setSidePanelOpen(Boolean(preset?.mode === 'swarm'));
       setSweptSeqs(new Set());
       setRecentlyPulledRoleIds(new Set());
@@ -550,9 +607,17 @@ export function GroupChatPane({
               >
                 {headerMembers.map((member) => {
                   const activity = getMemberBotActivity(member, runDetail);
-                  const name = getSpeakerName(member.roleId, roles);
+                  const name = getSpeakerName(
+                    member.roleId,
+                    roles,
+                    member.templateRoleId,
+                  );
                   const statusLabel = getMemberStatusLabel(member, activity);
-                  const avatarUrl = getRoleAvatarUrl(member.roleId, roles);
+                  const avatarUrl = getRoleAvatarUrl(
+                    member.roleId,
+                    roles,
+                    member.templateRoleId,
+                  );
                   const isStandby = member.materialization === 'standby';
 
                   return (
@@ -829,14 +894,23 @@ export function GroupChatPane({
                   data-collapsed={specExpanded ? 'false' : 'true'}
                 >
                   <div className="wb-accordion-inner">
-                    <p
-                      className="pb-3 text-[13px] leading-relaxed whitespace-pre-wrap"
-                      style={{
-                        color: 'var(--md-sys-color-on-surface-variant)',
-                      }}
-                    >
-                      {cleanHumanBriefText(specPost.body)}
-                    </p>
+                    <div className="pb-3">
+                      <p
+                        className="text-[13px] leading-relaxed whitespace-pre-wrap"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {cleanHumanBriefText(specPost.body)}
+                      </p>
+                      {specPost.attachments.length > 0 && (
+                        <AttachmentGallery
+                          runId={run.runId}
+                          attachments={specPost.attachments}
+                          reducedMotion={effectiveReducedMotion}
+                        />
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -907,7 +981,11 @@ export function GroupChatPane({
                       <div className="flex min-w-0 items-center gap-2">
                         <AlertTriangle size={14} className="shrink-0" />
                         <span className="font-medium">
-                          {getSpeakerName(member.roleId, roles)}
+                          {getSpeakerName(
+                            member.roleId,
+                            roles,
+                            member.templateRoleId,
+                          )}
                         </span>
                         <span className="truncate opacity-90">
                           {member.statusReason}
@@ -1017,6 +1095,7 @@ export function GroupChatPane({
                               onUndoRetract={onUndoRetract}
                               onRequestSupersede={setSupersedeTarget}
                               onAnswerDecision={onAnswerDecision}
+                              onOpenInBoard={handleOpenPostInBoard}
                             />
                           </div>
 
@@ -1043,13 +1122,18 @@ export function GroupChatPane({
           {/* Clean M3 Bottom Composer (Stop button when working & input empty; Send button when typing) */}
           <div className="mx-auto w-full max-w-[920px]">
             <ChatComposer
+              runId={run.runId}
+              isSwarm={isSwarm}
               members={members}
               roles={roles}
               supersedeTarget={supersedeTarget}
               onClearSupersede={() => setSupersedeTarget(null)}
               pendingMention={pendingMention}
               isWorking={isWorking}
+              canRecover={canRecover}
+              interruptedReason={runRecoveryMeta.interruptedReason ?? null}
               onStopRun={onStopRun}
+              onRecoverRun={onRecoverRun ?? onResumeRun}
               isLight={isLight}
               reducedMotion={effectiveReducedMotion}
               onSubmitPost={onPostMessage}
@@ -1065,6 +1149,7 @@ export function GroupChatPane({
             providers={providers}
             userAvatarUrl={userAvatarUrl}
             flightEvents={flightEvents}
+            focusSeq={boardFocusSeq}
             theme={theme}
             reducedMotion={effectiveReducedMotion}
             onClose={() => setSidePanelOpen(false)}

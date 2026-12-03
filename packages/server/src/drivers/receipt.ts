@@ -1,7 +1,7 @@
 import type { BoardAskUserRequest, BoardDecisionOption, BoardPostRequest, SwarmWorkGroup } from '@whiteboard/protocol';
 
 export type AgentReceipt =
-  | ({ action: 'post' } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'pullAckToken' | 'swarmPlan'>)
+  | ({ action: 'post' } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan'>)
   | ({ action: 'ask_user' } & Pick<BoardAskUserRequest, 'question' | 'whyAsking' | 'options'>);
 
 export interface ParsedAgentOutput { body: string; receipt: AgentReceipt }
@@ -57,11 +57,13 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
     return { body, receipt: { action: 'ask_user', question, whyAsking, options } };
   }
   if (data?.action !== 'post' && !(data?.action === undefined && typeof data?.statusTag === 'string')) return fallback;
-  const { kind = 'deliverable', statusTag, mentions, pullAckToken, swarmPlan: rawSwarmPlan } = data;
+  const { kind = 'deliverable', statusTag, mentions, replyTo, summary, pullAckToken, swarmPlan: rawSwarmPlan } = data;
   if (!['note', 'deliverable', 'status'].includes(kind)
       || (statusTag !== undefined && !['done', 'approved', 'blocked', 'changes-requested'].includes(statusTag))
       || (mentions !== undefined && !(Array.isArray(mentions) && mentions.every(m => typeof m === 'string')))
+      || (replyTo !== undefined && !(Number.isSafeInteger(replyTo) && replyTo > 0))
+      || (summary != null && typeof summary !== 'string')
       || (pullAckToken !== undefined && typeof pullAckToken !== 'string')) return fallback;
   const swarmPlan = parseSwarmPlan(rawSwarmPlan);
-  return { body, receipt: { action: 'post', kind, statusTag, mentions, pullAckToken, ...(swarmPlan ? { swarmPlan } : {}) } };
+  return { body, receipt: { action: 'post', kind, statusTag, mentions, replyTo, summary: summary?.trim(), pullAckToken, ...(swarmPlan ? { swarmPlan } : {}) } };
 }

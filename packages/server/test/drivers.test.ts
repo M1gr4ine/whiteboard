@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { BoardEngine } from '@whiteboard/engine';
 import type { ProviderCapability } from '@whiteboard/protocol';
 import { HostAgentTransport } from '../src/drivers/host-transport.js';
+import { claimInboxAttachments, storeUpload } from '../src/attachments.js';
 import { WorkspaceBoardMirror } from '../src/drivers/mirror.js';
 import { parseAgentTurnOutput } from '../src/drivers/receipt.js';
 import type { AgentDriver, DriverTurnCompletion, DriverTurnRequest } from '../src/drivers/types.js';
@@ -76,6 +77,7 @@ test('mirror follows edits, expiry, supersede chains and active decisions withou
 class MockDriver implements AgentDriver {
   readonly client = 'codex';
   private sequence = 0;
+  appliedReasoningEffort: string | null | undefined;
   readonly turns: Array<{ request: DriverTurnRequest; finish: (text: string) => void; fail: (err: Error) => void }> = [];
   async listModels() { return ['mock']; }
   async detectCapabilities(): Promise<ProviderCapability> {
@@ -87,7 +89,7 @@ class MockDriver implements AgentDriver {
     const completion = new Promise<DriverTurnCompletion>((resolve, reject) => {
       this.turns.push({ request, finish: text => resolve({ turnId, text, tokensTotal: 123 }), fail: reject });
     });
-    return { completion };
+    return { completion, appliedReasoningEffort: this.appliedReasoningEffort };
   }
   async close() { this.turns.forEach(t => t.fail(new Error('closed'))); }
 }
@@ -109,7 +111,7 @@ async function fixture(t: TestContext) {
   });
   const start = (title: string) => engine.startRun({ title, requirement: title, project: cwd, presetId: 'quick-fix',
     rolesOverride: { backend: { client: 'codex', model: 'mock' }, reviewer: { client: 'codex', model: 'mock' } } }).run.runId;
-  return { start, host, engine, driver, errors, advance: () => { time += 10_001; } };
+  return { cwd, start, host, engine, driver, errors, advance: () => { time += 10_001; } };
 }
 
 test('host releases the lease before inference, binds before point-read, reviews a new post once, then wakes read-only reviewer', async t => {
@@ -141,8 +143,39 @@ test('host releases the lease before inference, binds before point-read, reviews
   assert.equal(post.authorKey, member().participantKey);
   assert.equal(post.callId, 'host:' + runId + ':backend:turn-1');
   assert.equal(driver.turns[2].request.sandboxMode, 'read-only');
+  assert.match(driver.turns[2].request.prompt, /你是 Whiteboard 的 @reviewer/);
+  assert.match(driver.turns[2].request.prompt, /reviewed requirement/);
   driver.turns[2].finish(output('all good', { action: 'post', statusTag: 'approved' }));
   await waitUntil(() => engine.store.getRun(runId)!.status === 'completed');
+  assert.deepEqual(errors, []);
+});
+
+test('subsequent wake sends only unread relevant posts and point-reads exactly those posts', async t => {
+  const { start, engine, driver, errors } = await fixture(t);
+  const runId = start('original user requirement');
+  await waitUntil(() => engine.store.getMember(runId, 'backend')!.lastPulledSeq === 1);
+  const first = driver.turns[0];
+  assert.match(first.request.prompt, /你是 Whiteboard 的 @backend/);
+  assert.match(first.request.prompt, /original user requirement/);
+
+  const unrelated = engine.post({ runId, asRoleId: 'reviewer', text: 'unrelated peer note', kind: 'note' });
+  const alreadyRead = engine.post({ runId, text: 'already point-read user note' });
+  const mentioned = engine.post({ runId, asRoleId: 'reviewer', text: '@backend targeted update', kind: 'note' });
+  assert.ok(unrelated.posted && alreadyRead.posted && mentioned.posted);
+  engine.read({ runId, asRoleId: 'backend', seqs: [alreadyRead.post.seq] });
+  first.finish('first turn finished');
+  await waitUntil(() => engine.store.getMember(runId, 'backend')!.sessionState === 'idle');
+  await engine.doorbell.drain();
+  await waitUntil(() => driver.turns.length === 2);
+  const second = driver.turns[1];
+  assert.equal(second.request.sessionId, first.request.sessionId);
+  assert.match(second.request.prompt, /targeted update/);
+  assert.doesNotMatch(second.request.prompt, /original user requirement|unrelated peer note|already point-read user note/);
+  assert.doesNotMatch(second.request.prompt, /你是 Whiteboard 的 @backend/);
+  await waitUntil(() => engine.store.getMember(runId, 'backend')!.pointPulledSeqs.includes(mentioned.post.seq));
+  const member = engine.store.getMember(runId, 'backend')!;
+  assert.equal(member.lastPulledSeq, 1);
+  assert.deepEqual(member.pointPulledSeqs, [alreadyRead.post.seq, mentioned.post.seq]);
   assert.deepEqual(errors, []);
 });
 
@@ -232,4 +265,116 @@ test('a blank completion records a visible failure and releases the member for r
   assert.equal(member.sessionState, 'idle');
   assert.match(member.statusReason ?? '', /empty/i);
   assert.ok(engine.store.listPosts(runId).some(post => post.authorKey === 'system' && /empty/i.test(post.body)));
+});
+
+
+test('host delivers only new attachments, records summary and the applied effort', async t => {
+  const { cwd, engine, driver, errors } = await fixture(t);
+  const runId = 'run_123456789abc';
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  const uploaded = await storeUpload(cwd, '_inbox', 'image', 'initial.png', 'image/png', png);
+  const [initial] = await claimInboxAttachments(cwd, runId, [uploaded]);
+  driver.appliedReasoningEffort = 'high';
+  engine.startRun({ title: 'attachment test', requirement: 'Look at this', project: cwd, presetId: 'quick-fix', attachments: [initial],
+    rolesOverride: { backend: { client: 'codex', model: 'mock', reasoningEffort: 'max' }, reviewer: { client: 'codex', model: 'mock' } } }, undefined, runId);
+  await waitUntil(() => driver.turns.length === 1 && engine.store.getMember(runId, 'backend')?.sessionState === 'working');
+  const first = driver.turns[0];
+  assert.equal(first.request.reasoningEffort, 'max');
+  assert.equal(engine.store.getMember(runId, 'backend')!.appliedReasoningEffort, 'high');
+  assert.deepEqual(first.request.attachments, [{ kind: 'image', name: 'initial.png', path: path.join(cwd, initial.relPath!), mimeType: 'image/png', data: png.toString('base64') }]);
+  first.finish(output('Full technical details', { action: 'post', kind: 'note', summary: 'Short summary' }));
+  await waitUntil(() => engine.store.getMember(runId, 'backend')?.sessionState === 'idle');
+  assert.equal(engine.store.listPosts(runId).find(post => post.body === 'Full technical details')?.summary, 'Short summary');
+
+  engine.post({ runId, text: 'continue working' });
+  await engine.doorbell.drain();
+  await waitUntil(() => driver.turns.length === 2);
+  assert.deepEqual(driver.turns[1].request.attachments, []);
+  const newer = await storeUpload(cwd, runId, 'image', 'new.png', 'image/png', png);
+  engine.post({ runId, text: 'new image while working', attachments: [newer] });
+  driver.turns[1].finish(output('done', { action: 'post', statusTag: 'done' }));
+  await waitUntil(() => driver.turns.length === 3);
+  const retry = driver.turns[2];
+  assert.deepEqual(retry.request.attachments?.map(item => item.name), ['new.png']);
+  assert.equal(retry.request.attachments?.[0].data, png.toString('base64'));
+  const token = /"pullAckToken":"([^"]+)"/.exec(retry.request.prompt)![1];
+  retry.finish(output('Reviewed', { action: 'post', statusTag: 'done', summary: 'Reviewed new image', pullAckToken: token }));
+  await waitUntil(() => engine.store.listPosts(runId).some(post => post.body === 'Reviewed'));
+  assert.equal(engine.store.listPosts(runId).find(post => post.body === 'Reviewed')?.summary, 'Reviewed new image');
+  assert.deepEqual(errors, []);
+});
+
+test('editing a post while delivery is being acknowledged redelivers its latest revision after a normal note', async t => {
+  const { start, engine, driver, errors } = await fixture(t);
+  const send = driver.sendTurn.bind(driver);
+  let runId: string;
+  driver.sendTurn = async request => {
+    if (!driver.turns.length) {
+      assert.match(request.prompt, /before editing/);
+      assert.ok(engine.edit({ runId, seq: 2, text: 'after editing' }).ok);
+    }
+    return send(request);
+  };
+  runId = start('edit redelivery');
+  const post = engine.post({ runId, text: 'before editing' });
+  assert.ok(post.posted);
+  await waitUntil(() => driver.turns.length === 1 && engine.store.getMember(runId, 'backend')?.sessionState === 'working');
+  driver.turns[0].finish(output('ordinary note', { action: 'post', kind: 'note' }));
+  await waitUntil(() => driver.turns.length === 2);
+  assert.match(driver.turns[1].request.prompt, /after editing/);
+  assert.doesNotMatch(driver.turns[1].request.prompt, /before editing/);
+  assert.deepEqual(errors, []);
+});
+
+test('rehydrateIdleSessions lets a completed run wake its previously bound idle agent after restart', async t => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-rehydrate-'));
+  const dbPath = path.join(cwd, 'board.sqlite');
+  t.after(async () => { await rm(cwd, { recursive: true, force: true }); });
+
+  const driver1 = new MockDriver();
+  let host1!: HostAgentTransport;
+  const engine1 = new BoardEngine({
+    dbPath, platform: 'linux', providerCapabilities: [await driver1.detectCapabilities()],
+    transport: { spawnSession: p => host1.spawnSession(p), enqueueDoorbell: p => host1.enqueueDoorbell(p) },
+  });
+  host1 = new HostAgentTransport(engine1, { drivers: [driver1] });
+  const runId = engine1.startRun({
+    title: 'Restart follow-up', requirement: 'Initial task', project: cwd, presetId: 'quick-fix',
+    rolesOverride: { backend: { client: 'codex', model: 'mock' }, reviewer: { client: 'codex', model: 'mock' } },
+  }).run.runId;
+  await waitUntil(() => driver1.turns.length === 1 && engine1.store.getMember(runId, 'backend')?.sessionState === 'working');
+  driver1.turns[0].finish(output('impl done', { action: 'post', statusTag: 'done' }));
+  await waitUntil(() => driver1.turns.length === 2 && engine1.store.getMember(runId, 'reviewer')?.sessionState === 'working');
+  driver1.turns[1].finish(output('approved', { action: 'post', statusTag: 'approved' }));
+  await waitUntil(() => engine1.store.getRun(runId)?.status === 'completed' && engine1.store.getMember(runId, 'reviewer')?.sessionState === 'idle');
+  const reviewerKey = engine1.store.getMember(runId, 'reviewer')!.participantKey!;
+  engine1.doorbell.close();
+  await host1.close();
+  engine1.close();
+
+  // Fresh engine + host runtime simulating a Whiteboard process restart
+  const driver2 = new MockDriver();
+  let host2!: HostAgentTransport;
+  const errors2: Error[] = [];
+  const engine2 = new BoardEngine({
+    dbPath, platform: 'linux', providerCapabilities: [await driver2.detectCapabilities()],
+    transport: { spawnSession: p => host2.spawnSession(p), enqueueDoorbell: p => host2.enqueueDoorbell(p) },
+  });
+  host2 = new HostAgentTransport(engine2, { drivers: [driver2], onError: e => errors2.push(e) });
+  try {
+    host2.rehydrateIdleSessions();
+    assert.equal(engine2.getStandaloneSessions().length, 0);
+    const followUp = engine2.post({ runId, text: '@reviewer 补充说明一下权限边界' });
+    assert.equal(followUp.posted, true);
+    await waitUntil(() => driver2.turns.length === 1);
+    assert.equal('codex:' + driver2.turns[0].request.sessionId, reviewerKey);
+    assert.match(driver2.turns[0].request.prompt, /补充说明一下权限边界/);
+    driver2.turns[0].finish(output('权限说明如下', { action: 'post', kind: 'note' }));
+    await waitUntil(() => engine2.store.listPosts(runId).some(p => p.body === '权限说明如下'));
+    assert.deepEqual(errors2, []);
+  } finally {
+    engine2.doorbell.close();
+    await host2.close();
+    engine2.close();
+  }
 });

@@ -27,6 +27,7 @@ export interface DoorbellDeliveryPayload {
   model: string | null;
   codexLaunchMode: CodexLaunchMode;
   sandboxMode?: SandboxMode;
+  reasoningEffort?: string | null;
   workspaceCwd: string;
   throughSeq: number;
   lastPulledSeq: number;
@@ -44,12 +45,14 @@ export interface DoorbellTransport {
     payload: DoorbellDeliveryPayload,
   ): Promise<SpawnResult> | SpawnResult;
   enqueueDoorbell(payload: DoorbellDeliveryPayload): Promise<void> | void;
+  hasActiveTurn?(runId: string): boolean;
 }
 
 export interface SessionLiveState {
   participantKey: string;
   client: ClientKind;
   model?: string;
+  appliedReasoningEffort?: string | null;
   projectName?: string;
   workspaceCwd?: string;
   state: SessionRunState;
@@ -153,6 +156,7 @@ export interface DoorbellManagerOptions {
   now: () => number;
   emit: (event: BoardDeltaEvent) => void;
   onHold?: (record: OutboxRecord, outcome: DoorbellNotifyOutcome) => void;
+  onManualDeliveryFailure?: (record: OutboxRecord, token: string, participantKey: string | null, message: string) => void;
 }
 
 function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
@@ -176,6 +180,7 @@ export class DoorbellManager {
   private readonly inFlight = new Set<Promise<void>>();
   private readonly demoTransport = new InMemoryDoorbellTransport();
   private readonly onHold?: DoorbellManagerOptions['onHold'];
+  private readonly onManualDeliveryFailure?: DoorbellManagerOptions['onManualDeliveryFailure'];
   private timer?: ReturnType<typeof setInterval>;
   private closed = false;
   private readonly hasHostTransport: boolean;
@@ -183,6 +188,7 @@ export class DoorbellManager {
   constructor(options: DoorbellManagerOptions) {
     this.store = options.store;
     this.onHold = options.onHold;
+    this.onManualDeliveryFailure = options.onManualDeliveryFailure;
     this.hasHostTransport = options.transport !== null;
     this.transport = options.transport ?? new InMemoryDoorbellTransport();
     this.platform = options.platform ?? process.platform;
@@ -201,6 +207,17 @@ export class DoorbellManager {
     for (const p of providers) {
       this.providers.set(p.client, p);
     }
+  }
+
+  hasActiveTurn(runId: string): boolean {
+    return this.transport.hasActiveTurn?.(runId) ?? false;
+  }
+
+  private appendRunChange(runId: string, now: number): BoardDeltaEvent | undefined {
+    const run = this.store.getRun(runId);
+    if (!run) return;
+    return this.store.appendChange(runId, { type: 'RunUpdated', runId, run, timestampMs: now,
+      globalRevision: this.store.nextGlobalRevision() }, now);
   }
 
   /**
@@ -248,6 +265,10 @@ export class DoorbellManager {
           patch.currentActivity = state.currentActivity;
           dirty = true;
         }
+        if (state.appliedReasoningEffort !== undefined && current.appliedReasoningEffort !== state.appliedReasoningEffort) {
+          patch.appliedReasoningEffort = state.appliedReasoningEffort;
+          dirty = true;
+        }
         if (!dirty) return;
         const updated = this.store.updateMember(member.runId, member.roleId, {
           ...patch,
@@ -268,6 +289,10 @@ export class DoorbellManager {
     }
 
     return outcomes;
+  }
+
+  registerHostedIdle(state: SessionLiveState): void {
+    this.observedSessions.set(state.participantKey, { ...state, lastActiveAtMs: this.now() });
   }
 
   /**
@@ -323,6 +348,24 @@ export class DoorbellManager {
 
   recover(runId?: string, roleId?: string): DoorbellNotifyOutcome[] {
     if (this.closed) return [];
+    const now = this.now();
+    const hasExpired = this.store.db.prepare(`SELECT 1 FROM board_doorbell_outbox
+      WHERE status='leased' AND COALESCE(lease_until_ms,0)<=?
+      AND (? IS NULL OR run_id=?) AND (? IS NULL OR role_id=?) LIMIT 1`)
+      .get(now, runId ?? null, runId ?? null, roleId ?? null, roleId ?? null);
+    const changes = hasExpired ? this.store.withWriteTransaction(() => {
+      const expired = this.store.db.prepare(`UPDATE board_doorbell_outbox
+        SET status='pending', lease_until_ms=NULL, lease_token=NULL
+        WHERE status='leased' AND COALESCE(lease_until_ms,0)<=?
+        AND (? IS NULL OR run_id=?) AND (? IS NULL OR role_id=?) RETURNING run_id`)
+        .all(now, runId ?? null, runId ?? null, roleId ?? null, roleId ?? null);
+      const runIds = new Set(expired.map(row => String(row.run_id)));
+      return [...runIds].flatMap(id => {
+        const change = this.appendRunChange(id, now);
+        return change ? [change] : [];
+      });
+    }) : [];
+    for (const change of changes) this.emit(change);
     return this.store.listReadyOutbox(this.now(), runId, roleId).map(record => {
       const result = this.dispatchOutboxRecord(record);
       if (result.status === 'hold_confirm' || result.status === 'turn_budget_exceeded') {
@@ -349,20 +392,36 @@ export class DoorbellManager {
       const now = this.now();
       const demo = this.store.isDemoRun(runId);
       if (!demo && !this.hasHostTransport) return { outcome: {status:'deferred',reason:'host_transport_unavailable'} as DoorbellNotifyOutcome };
-      const token = this.store.leaseOutboxRecord(eventId, now + 10000, now);
+      const token = this.store.leaseOutboxRecord(eventId, now + 60000, now);
       if (!token) return { outcome: {status:'skipped',reason:'already_leased_or_delivered'} as DoorbellNotifyOutcome };
       const run = this.store.getRun(runId);
       const member = this.store.getMember(runId,roleId);
       if (!run || !member || run.status === 'completed' || run.status === 'archived' ||
-          (record.kind !== 'manual_retry' && (member.doorbellSeq >= targetSeq || member.lastPulledSeq >= targetSeq || member.pointPulledSeqs.includes(targetSeq)))) {
+          (record.kind !== 'manual_retry' && ((record.kind !== 'edit_redelivery' && member.doorbellSeq >= targetSeq) || member.lastPulledSeq >= targetSeq || member.pointPulledSeqs.includes(targetSeq)))) {
         this.store.markOutboxDelivered(eventId,token,now);
-        return {outcome:{status:'skipped',reason:'already_handled_or_terminal'} as DoorbellNotifyOutcome};
+        return {outcome:{status:'skipped',reason:'already_handled_or_terminal'} as DoorbellNotifyOutcome, change: this.appendRunChange(runId, now)};
+      }
+      if (record.kind !== 'manual_retry' && record.kind !== 'decision_resume') {
+        const post = this.store.getPost(runId, targetSeq);
+        if (post && (post.status === 'retracted' || post.status === 'expired' || post.supersededBySeq !== null ||
+            (post.status === 'edited' && !post.mentions.includes('at-all') && !post.mentions.includes('@all') &&
+             (() => {
+               const roles = new Set(this.store.listMembers(runId).map(m => m.roleId));
+               const explicit = post.mentions.filter(m => m.startsWith('@') && roles.has(m.slice(1).toLowerCase()) && m.slice(1).toLowerCase() !== post.authorRole);
+               return explicit.length > 0 && !explicit.some(m => m.slice(1).toLowerCase() === roleId);
+             })()))) {
+          this.store.markOutboxDelivered(eventId,token,now);
+          return {outcome:{status:'skipped',reason:'no_longer_targeted'} as DoorbellNotifyOutcome, change: this.appendRunChange(runId, now)};
+        }
       }
       const defer = (outcome:DoorbellNotifyOutcome) => {
         this.store.releaseOutboxLease(eventId,token,now);
         return {outcome};
       };
       if (run.status !== 'running') return defer({status:'deferred',reason:run.status});
+      const activeDelivery = this.store.db.prepare("SELECT 1 FROM board_doorbell_outbox WHERE run_id=? AND role_id=? AND event_id<>? AND status='leased' AND lease_until_ms>? LIMIT 1")
+        .get(runId,roleId,eventId,now);
+      if (activeDelivery) return defer({status:'deferred',reason:'delivery_in_flight'});
       const spawn = member.materialization === 'standby' || (member.materialization === 'spawning' && !member.participantKey);
       const observed = member.participantKey ? (demo ? this.observedSessions.get(`${runId}/${member.participantKey}`) : undefined) ??
         this.observedSessions.get(member.participantKey) : undefined;
@@ -382,34 +441,47 @@ export class DoorbellManager {
       ) {
         return defer({status:'hold_confirm',roleId,requestedModel:member.effectiveModel,defaultModel});
       }
-      if (countBudget) {
+      if (countBudget && run.maxAutonomousTurns > 0) {
         const reservations = this.store.db.prepare("SELECT count(*) AS n FROM board_doorbell_outbox WHERE run_id=? AND event_id<>? AND status='leased' AND lease_until_ms>? AND count_toward_autonomous_budget=1")
           .get(runId,eventId,now) as {n:number};
         if (run.autonomousWakesSinceUser >= run.maxAutonomousTurns) return defer({status:'turn_budget_exceeded',roleId});
         if (run.autonomousWakesSinceUser + reservations.n >= run.maxAutonomousTurns) return defer({status:'deferred',reason:'budget_reserved'});
       }
-      const roleProfile = this.store.getRoleProfile(roleId);
+      const roleProfile = this.store.getRoleProfile(member.templateRoleId ?? roleId);
       const sandboxMode: SandboxMode =
-        roleProfile?.sandboxMode ??
+        member.effectiveSandboxMode ?? roleProfile?.sandboxMode ??
         (roleId === 'reviewer' ? 'read-only' : 'workspace-write');
       const payload: DoorbellDeliveryPayload = {
         eventId,runId,roleId,runTitle:run.title,participantKey:member.participantKey,
-        client:member.effectiveClient,model:this.resolveDeliveryModel(member),
+        client:member.effectiveClient,model:this.resolveDeliveryModel(member),reasoningEffort:member.effectiveReasoningEffort ?? null,
         codexLaunchMode:roleProfile?.codexLaunchMode ?? 'auto',
         sandboxMode,
         workspaceCwd:member.workspaceCwd,throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq,
         doorbellText:formatDoorbellText({runId,runTitle:run.title,roleId,throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq}),
         isLazySpawn:spawn,
       };
-      return {token, payload, demo};
+      return {token, payload, demo, change: this.appendRunChange(runId, now)};
     });
+    if (claim.change) this.emit(claim.change);
     if (claim.outcome) return claim.outcome;
     const {token, payload} = claim;
-    const fail = () => {
+    const requeue = () => {
       if (this.closed) return;
-      this.store.withWriteTransaction(() => {
-        this.store.releaseOutboxLease(eventId, token, this.now());
+      const now = this.now();
+      const change = this.store.withWriteTransaction(() => {
+        if (this.store.releaseOutboxLease(eventId, token, now)) return this.appendRunChange(runId, now);
       });
+      if (change) this.emit(change);
+    };
+    const rejected = (error: unknown): DoorbellNotifyOutcome => {
+      if (this.closed) return { status: 'deferred', reason: 'closed' };
+      if (record.kind === 'manual_retry' && this.onManualDeliveryFailure) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.onManualDeliveryFailure(record, token, payload.participantKey, `唤醒失败：${message}`);
+        return { status: 'skipped', reason: 'manual_delivery_failed' };
+      }
+      requeue();
+      return { status: 'deferred', reason: 'transport_or_ack_failed' };
     };
     const acknowledge = (result?: SpawnResult | void) => {
       if (this.closed) return;
@@ -432,19 +504,24 @@ export class DoorbellManager {
       });
       for (const change of changes) this.emit(change);
     };
+    const adapter = claim.demo ? this.demoTransport : this.transport;
+    let delivery: SpawnResult | void | Promise<SpawnResult | void>;
     try {
-      const adapter = claim.demo ? this.demoTransport : this.transport;
-      const delivery = payload.isLazySpawn ? adapter.spawnSession(payload) : adapter.enqueueDoorbell(payload);
-      if (isPromiseLike(delivery)) {
-        const task = Promise.resolve(delivery).then(acknowledge).catch(fail);
-        this.inFlight.add(task);
-        void task.finally(() => this.inFlight.delete(task)).catch(error => process.emitWarning(String(error)));
-        return {status:'deferred',reason:'awaiting_confirmation'};
-      }
+      delivery = payload.isLazySpawn ? adapter.spawnSession(payload) : adapter.enqueueDoorbell(payload);
+    } catch (error) {
+      return rejected(error);
+    }
+    if (isPromiseLike(delivery)) {
+      const task = Promise.resolve(delivery).then(acknowledge, error => { rejected(error); }).catch(requeue);
+      this.inFlight.add(task);
+      void task.finally(() => this.inFlight.delete(task)).catch(error => process.emitWarning(String(error)));
+      return {status:'deferred',reason:'awaiting_confirmation'};
+    }
+    try {
       acknowledge(delivery);
       return {status:'fired',isLazySpawn:payload.isLazySpawn,payload};
     } catch {
-      fail();
+      requeue();
       return {status:'deferred',reason:'transport_or_ack_failed'};
     }
   }

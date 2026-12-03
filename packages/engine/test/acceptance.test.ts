@@ -885,6 +885,8 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     let clock = 1_700_000_000_000;
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-engine-'));
     const dbPath = path.join(tmpDir, 'whiteboard.sqlite');
+    let closeEngine: (() => void) | undefined;
+    let closeReader: (() => void) | undefined;
 
     try {
       const { engine, transport } = createTestEngine({
@@ -892,6 +894,7 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
         platform: 'win32',
         now: () => clock,
       });
+      closeEngine = () => engine.close();
 
       const modeRow = engine.store.db.prepare('PRAGMA journal_mode').get() as {
         journal_mode: string;
@@ -990,16 +993,17 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
       }
 
       // Open a SECOND reader connection on the same WAL SQLite file to confirm cross-process visibility!
-      const reader = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
+      const reader = new BoardEngine({ dbPath, autoSeedIfEmpty: false, transport: null, now: () => clock });
+      closeReader = () => reader.close();
       const crossProcChanges = reader.getChangesSince(watermark);
       assert.equal(crossProcChanges.length, changes.length);
       assert.equal(
         crossProcChanges.at(-1)?.revision,
         changes.at(-1)?.revision,
       );
-      reader.close();
-      engine.close();
     } finally {
+      closeReader?.();
+      closeEngine?.();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

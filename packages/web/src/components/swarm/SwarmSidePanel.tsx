@@ -37,6 +37,7 @@ export interface SwarmSidePanelProps {
   providers: ProviderCapability[];
   userAvatarUrl?: string | null;
   flightEvents: FlightDeltaEvent[];
+  focusSeq?: { seq: number; nonce: number } | null;
   theme: 'dark' | 'light';
   reducedMotion: boolean;
   onClose: () => void;
@@ -58,6 +59,7 @@ export function SwarmSidePanel({
   providers,
   userAvatarUrl,
   flightEvents,
+  focusSeq,
   theme,
   reducedMotion,
   onClose,
@@ -76,6 +78,8 @@ export function SwarmSidePanel({
   );
 
   const prevRunIdRef = useRef<string>(run.runId);
+  const lastFocusNonceRef = useRef<number>(0);
+
   useEffect(() => {
     if (prevRunIdRef.current !== run.runId) {
       prevRunIdRef.current = run.runId;
@@ -83,6 +87,13 @@ export function SwarmSidePanel({
       setActiveTab('overview');
     }
   }, [run.runId]);
+
+  useEffect(() => {
+    if (!focusSeq || focusSeq.nonce === lastFocusNonceRef.current) return;
+    lastFocusNonceRef.current = focusSeq.nonce;
+    setBoardFilter(DEFAULT_BOARD_FILTER);
+    setActiveTab('board');
+  }, [focusSeq]);
 
   useEffect(() => {
     const onResize = () => {
@@ -386,6 +397,7 @@ export function SwarmSidePanel({
           runDetail={runDetail}
           roles={roles}
           userAvatarUrl={userAvatarUrl}
+          focusSeq={focusSeq}
           theme={theme}
           reducedMotion={reducedMotion}
           filter={boardFilter}

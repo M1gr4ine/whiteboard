@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { ProviderCapability } from '@whiteboard/protocol';
+import { attachmentPrompt, selectReasoningEffort } from './types.js';
 import type { AgentDriver, DriverSessionRequest, DriverTurnCompletion, DriverTurnHandle, DriverTurnRequest } from './types.js';
 
 type ClaudeEvent = {
@@ -20,6 +21,8 @@ export class ClaudeStreamDriver implements AgentDriver {
   private readonly processes = new Map<string, ChildProcessWithoutNullStreams>();
   private capability?: Promise<ProviderCapability>;
   private closed = false;
+  private efforts: string[] = [];
+  private supportsAutoMode = false;
 
   constructor(private readonly command = 'claude', private readonly commandArgs: string[] = []) {}
 
@@ -40,6 +43,10 @@ export class ClaudeStreamDriver implements AgentDriver {
         child.once('error', reject);
         child.once('close', code => code === 0 ? resolve(output) : reject(new Error(`Claude --help exited with code ${code}: ${output}`)));
       });
+      const effortLine = help.match(/--effort\s+<[^>]+>[\s\S]*?\(([^)]+)\)/);
+      this.efforts = effortLine ? effortLine[1].split(',').map(value => value.trim()).filter(value => /^[a-z][a-z0-9_-]*$/.test(value)) : [];
+      const modeSection = help.match(/--permission-mode[^\n]*(?:\n\s+[^\n]*){0,4}/)?.[0] ?? '';
+      this.supportsAutoMode = /["'\s,(]auto["'\s,)]/.test(modeSection);
       const required = ['--input-format', '--output-format', 'stream-json', '--session-id', '--resume', '--model', '--strict-mcp-config', '--safe-mode', '--tools', '--permission-mode', '--permission-prompts', 'dontAsk', 'acceptEdits'];
       const missing = required.filter(flag => !help.includes(flag));
       available = missing.length === 0;
@@ -53,9 +60,13 @@ export class ClaudeStreamDriver implements AgentDriver {
       atStart: true,
       perMessage: true,
       defaultModel: '',
-      honestDefaultNotice: '使用 Claude CLI 当前默认模型；CLI 未提供模型列表命令',
+      honestDefaultNotice: this.supportsAutoMode
+        ? '使用 Claude CLI 当前默认模型（可写岗位默认开启自动审核 --permission-mode auto）'
+        : '使用 Claude CLI 当前默认模型；CLI 未提供模型列表命令',
       available,
       availabilityReason,
+      supportedReasoningEfforts: this.efforts.map(id => ({ id, label: id })),
+      reasoningEffortNotice: this.efforts.length ? '通过 Claude CLI --effort 传递，实际支持范围取决于所选模型' : undefined,
       models: [],
     };
   }
@@ -87,10 +98,12 @@ export class ClaudeStreamDriver implements AgentDriver {
     const args = [...this.commandArgs, '-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
       isNew ? '--session-id' : '--resume', request.sessionId, '--strict-mcp-config', '--safe-mode', '--permission-prompts', 'none'];
     if (request.model) args.push('--model', request.model);
+    const effort = selectReasoningEffort(request.reasoningEffort, this.efforts);
+    if (effort) args.push('--effort', effort);
     if (request.sandboxMode === 'read-only') {
       args.push('--tools', 'Read,Glob,Grep', '--permission-mode', 'dontAsk');
     } else {
-      args.push('--permission-mode', 'acceptEdits');
+      args.push('--permission-mode', this.supportsAutoMode ? 'auto' : 'acceptEdits');
     }
 
     const child = spawn(this.command, args, { cwd: request.workspaceCwd, stdio: 'pipe' });
@@ -151,14 +164,17 @@ export class ClaudeStreamDriver implements AgentDriver {
         child.once('error', reject);
         child.stdin.once('error', reject);
         child.once('spawn', () => {
-          child.stdin.end(`${JSON.stringify({ type: 'user', message: { role: 'user', content: request.prompt } })}\n`, resolve);
+          const text = attachmentPrompt(request.prompt, request.attachments);
+          const images = (request.attachments ?? []).filter(item => item.kind === 'image' && item.data && item.mimeType);
+          const content = images.length ? [{ type: 'text', text }, ...images.map(item => ({ type: 'image', source: { type: 'base64', media_type: item.mimeType, data: item.data } }))] : text;
+          child.stdin.end(`${JSON.stringify({ type: 'user', message: { role: 'user', content } })}\n`, resolve);
         });
       });
     } catch (error) {
       child.kill();
       throw error;
     }
-    return { completion };
+    return { completion, appliedReasoningEffort: effort ?? null };
   }
 
   async close(): Promise<void> {

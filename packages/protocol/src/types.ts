@@ -63,6 +63,21 @@ export type WorkspaceMode = 'shared' | 'worktree';
 
 export type SandboxMode = 'workspace-write' | 'read-only';
 
+export type StandardReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ReasoningEffort = StandardReasoningEffort | (string & {});
+
+export interface ReasoningEffortOption {
+  id: ReasoningEffort;
+  label: string;
+  description?: string;
+}
+
+interface ReasoningCapabilities {
+  supportedReasoningEfforts?: ReasoningEffortOption[];
+  defaultReasoningEffort?: ReasoningEffort | null;
+  reasoningEffortNotice?: string;
+}
+
 export type CodexLaunchMode = 'auto' | 'cli_daemon';
 
 export type StageHandoff = 'auto_on_done' | 'user_gate';
@@ -119,6 +134,7 @@ export interface RoleProfile {
   client: ClientKind;
   /** null means defer to the client's active/default model */
   model: string | null;
+  reasoningEffort?: ReasoningEffort | null;
   codexLaunchMode: CodexLaunchMode;
   workspaceMode: WorkspaceMode;
   sandboxMode?: SandboxMode;
@@ -138,7 +154,7 @@ export interface ModelQuotaInfo {
   windowLabel?: string;
 }
 
-export interface ClientModelInfo {
+export interface ClientModelInfo extends ReasoningCapabilities {
   id: string;
   label: string;
   client: ClientKind;
@@ -181,7 +197,7 @@ export interface ProviderUsageSnapshot {
   source?: string;
 }
 
-export interface ProviderCapability {
+export interface ProviderCapability extends ReasoningCapabilities {
   client: ClientKind;
   displayName: string;
   /** Supports locking model when spawning a session (e.g. Claude CLI `--model`) */
@@ -209,6 +225,9 @@ export interface BoardAttachment {
   kind: 'file' | 'snippet' | 'image' | 'diff' | 'link';
   label: string;
   path?: string;
+  relPath?: string;
+  sizeBytes?: number;
+  content?: string;
   lineRange?: [number, number];
   mimeType?: string;
   preview?: string;
@@ -244,6 +263,8 @@ export interface BoardDecisionSpec {
 }
 
 export interface BoardRun {
+  canRecover?: boolean;
+  interruptedReason?: string | null;
   pinned?: boolean;
   unread?: boolean;
   preArchiveStatus?: RunStatus | null;
@@ -284,6 +305,7 @@ export interface BoardPost {
   /** 'user' | 'system' | '<client>:<bare_session_id>' */
   authorKey: string;
   body: string;
+  summary?: string | null;
   /** Normalized mention tokens, e.g. ['@architect', '@user', 'at-all'] */
   mentions: string[];
   kind: PostKind;
@@ -309,6 +331,10 @@ export interface BoardPost {
 }
 
 export interface BoardRunMember {
+  templateRoleId?: string | null;
+  effectiveSandboxMode?: SandboxMode | null;
+  effectiveReasoningEffort?: ReasoningEffort | null;
+  appliedReasoningEffort?: ReasoningEffort | null;
   runId: string;
   roleId: string;
   /** null while 'standby'/'spawning'; '<client>:<bare_id>' once 'bound' */
@@ -387,6 +413,8 @@ export interface RunDetail {
 }
 
 export interface RunSummaryCard {
+  canRecover?: boolean;
+  interruptedReason?: string | null;
   pinned?: boolean;
   unread?: boolean;
   preArchiveStatus?: RunStatus | null;

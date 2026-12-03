@@ -21,6 +21,8 @@ import { AgentBotAvatar } from '../../hud-bots';
 import {
   getEffectiveModelLabel,
   getRoleDisplayName,
+  resolveMemberReasoningDisplay,
+  resolveRoleProfile,
 } from '../../api/format';
 import {
   cleanHumanBriefText,
@@ -199,8 +201,14 @@ export function SwarmOverviewTab({
   const selectedMember = selectedRoleId
     ? memberMap.get(selectedRoleId) ?? null
     : null;
-  const selectedProfile = selectedRoleId
-    ? roleMap.get(selectedRoleId) ?? null
+  const selectedProfile = selectedMember
+    ? resolveRoleProfile(
+        selectedMember.roleId,
+        roles,
+        selectedMember.templateRoleId,
+      ) ??
+      roleMap.get(selectedMember.roleId) ??
+      null
     : null;
   const selectedLatestPost = selectedRoleId
     ? latestPostByRole.get(selectedRoleId) ?? null
@@ -627,6 +635,29 @@ export function SwarmOverviewTab({
                   >
                     {isSwarm ? '主导人' : `@${coordinatorMember.roleId}`}
                   </span>
+                  {(() => {
+                    const coordDisplay = resolveMemberReasoningDisplay(
+                      coordinatorMember,
+                      roleMap.get(coordinatorMember.roleId)?.reasoningEffort,
+                    );
+                    if (!coordDisplay) return null;
+                    return (
+                      <span
+                        className="wb-mono shrink-0 rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium"
+                        style={{
+                          backgroundColor: coordDisplay.degraded
+                            ? 'var(--m3-status-waiting-container)'
+                            : 'var(--md-sys-color-surface-container-high)',
+                          color: coordDisplay.degraded
+                            ? 'var(--m3-status-waiting)'
+                            : 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                        title={coordDisplay.tooltip}
+                      >
+                        {coordDisplay.badgeLabel}
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 <span
@@ -712,7 +743,7 @@ export function SwarmOverviewTab({
           {/* Individual Team Member Tiles */}
           {teamMembers.map((m) => {
             const act = getMemberBotActivity(m, runDetail);
-            const name = getRoleDisplayName(m.roleId, roles);
+            const name = getRoleDisplayName(m.roleId, roles, m.templateRoleId);
             const isSelected = selectedRoleId === m.roleId;
             const isStandby =
               m.materialization === 'standby' && !latestPostByRole.has(m.roleId);
@@ -732,7 +763,11 @@ export function SwarmOverviewTab({
               >
                 <SquareBotAvatar
                   client={m.effectiveClient}
-                  avatarUrl={getRoleAvatarUrl(m.roleId, roles)}
+                  avatarUrl={getRoleAvatarUrl(
+                    m.roleId,
+                    roles,
+                    m.templateRoleId,
+                  )}
                   name={name}
                   size={46}
                   botSize={27}
@@ -779,7 +814,11 @@ export function SwarmOverviewTab({
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <span className="text-[12.5px] font-semibold">
-                        {getRoleDisplayName(selectedMember.roleId, roles)}
+                        {getRoleDisplayName(
+                          selectedMember.roleId,
+                          roles,
+                          selectedMember.templateRoleId,
+                        )}
                       </span>
                       <span
                         className="wb-mono text-[11px]"
@@ -789,7 +828,8 @@ export function SwarmOverviewTab({
                       >
                         @{selectedMember.roleId}
                       </span>
-                      {selectedProfile?.sandboxMode === 'read-only' && (
+                      {(selectedMember.effectiveSandboxMode ??
+                        selectedProfile?.sandboxMode) === 'read-only' && (
                         <span
                           className="rounded-[5px] px-1.5 py-0.5 text-[10px]"
                           style={{
@@ -813,6 +853,28 @@ export function SwarmOverviewTab({
                         selectedMember.effectiveModel,
                         providers,
                       )}
+                      {(() => {
+                        const effDisplay = resolveMemberReasoningDisplay(
+                          selectedMember,
+                          selectedProfile?.reasoningEffort,
+                        );
+                        if (!effDisplay) return null;
+                        return (
+                          <>
+                            {' · '}
+                            <span
+                              title={effDisplay.tooltip}
+                              style={
+                                effDisplay.degraded
+                                  ? { color: 'var(--m3-status-waiting)' }
+                                  : undefined
+                              }
+                            >
+                              {effDisplay.badgeLabel}
+                            </span>
+                          </>
+                        );
+                      })()}
                       {selectedMember.tokensTotal > 0
                         ? ` · ${formatTokensShort(selectedMember.tokensTotal)} tok`
                         : ''}

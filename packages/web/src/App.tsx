@@ -61,6 +61,7 @@ export function App() {
     updateRun,
     deleteRun,
     retryMember,
+    recoverRun,
     updateWorkspace,
     deleteWorkspace,
     refreshModels,
@@ -462,6 +463,9 @@ export function App() {
                     updateRun(state.activeRunDetail!.run.runId, {
                       status: 'running',
                     })
+                  }
+                  onRecoverRun={() =>
+                    recoverRun(state.activeRunDetail!.run.runId)
                   }
                   onPostMessage={(input) =>
                     postMessage(state.activeRunDetail!.run.runId, input)

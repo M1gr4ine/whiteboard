@@ -73,6 +73,72 @@ test('negative acknowledgement releases lease without advancing state and recove
   engine.close();
 });
 
+test('a failed database acknowledgement after host acceptance replays the recovery event without recording driver failure', async () => {
+  const { engine, transport, runId, member, setNow } = fixture();
+  try {
+    engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+    const record = engine.store.enqueueOutbox({ eventId: 'recover_1234567890abcdef', runId, roleId: 'backend',
+      targetSeq: 7, kind: 'manual_retry', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: false });
+    const markDelivered = engine.store.markOutboxDelivered.bind(engine.store);
+    engine.store.markOutboxDelivered = (...args) => {
+      markDelivered(...args);
+      throw new Error('injected database acknowledgement failure');
+    };
+    engine.doorbell.dispatchOutboxRecord(record);
+    transport.pending[0].resolve();
+    await engine.doorbell.drain();
+    engine.store.markOutboxDelivered = markDelivered;
+    const afterFailure = engine.store.getOutboxRecord(record.eventId)!;
+    assert.ok(afterFailure.status === 'leased' || afterFailure.status === 'pending');
+    assert.equal(engine.store.getMember(runId, 'backend')!.doorbellSeq, member.doorbellSeq);
+    assert.equal(engine.store.getMember(runId, 'backend')!.statusReason, null);
+    assert.ok(!engine.store.listPosts(runId).some(post => post.authorRole === 'system'));
+
+    setNow(62_000);
+    engine.doorbell.recover();
+    assert.deepEqual(transport.calls.map(call => call.eventId), [record.eventId, record.eventId]);
+    transport.pending[1].resolve();
+    await engine.doorbell.drain();
+    assert.equal(engine.store.getOutboxRecord(record.eventId)!.status, 'delivered');
+    assert.equal(engine.store.getMember(runId, 'backend')!.doorbellSeq, 7);
+  } finally { engine.close(); }
+});
+
+test('edits queue behind in-flight delivery, do not spend budget, and reassignment retires old pending delivery', async () => {
+  const { engine, transport, runId } = fixture();
+  engine.store.updateMember(runId, 'reviewer', { materialization: 'bound', participantKey: 'reviewer:test' });
+  engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  const post = engine.post({ runId, text: '@backend first' });
+  assert.ok(post.posted);
+  assert.equal(transport.calls.length, 1);
+  assert.equal(engine.edit({ runId, seq: post.post.seq, text: '@backend second' }).ok, true);
+  assert.equal(engine.edit({ runId, seq: post.post.seq, text: '@backend third' }).ok, true);
+  assert.equal(transport.calls.length, 1);
+  let rows = engine.store.listOutboxRecords({ runId }).filter(r => r.targetSeq === post.post.seq && r.roleId === 'backend');
+  assert.equal(rows.filter(r => r.kind === 'edit_redelivery' && r.status === 'pending').length, 1);
+  transport.pending[0].resolve();
+  await engine.doorbell.drain();
+  const budget = engine.store.getRun(runId)!.autonomousWakesSinceUser;
+  engine.doorbell.recover();
+  assert.equal(transport.calls.length, 2);
+  transport.pending[1].resolve();
+  await engine.doorbell.drain();
+  assert.equal(engine.store.getRun(runId)!.autonomousWakesSinceUser, budget);
+
+  assert.equal(engine.edit({ runId, seq: post.post.seq, text: '@backend fourth' }).ok, true);
+  assert.equal(transport.calls.length, 3);
+  assert.equal(engine.edit({ runId, seq: post.post.seq, text: '@backend fifth' }).ok, true);
+  assert.equal(engine.edit({ runId, seq: post.post.seq, text: '@reviewer reassigned' }).ok, true);
+  rows = engine.store.listOutboxRecords({ runId }).filter(r => r.targetSeq === post.post.seq && r.roleId === 'backend');
+  assert.equal(rows.filter(r => r.status === 'pending').length, 0);
+  transport.pending[2].resolve();
+  await engine.doorbell.drain();
+  engine.doorbell.recover();
+  assert.equal(transport.calls.filter(c => c.roleId === 'backend').length, 3);
+  assert.equal(engine.store.getRun(runId)!.autonomousWakesSinceUser, budget);
+  engine.close();
+});
+
 test('expired lease stale success and rejection cannot finalize or release the new lease', async () => {
   const { engine, transport, runId, member, setNow } = fixture();
   engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
@@ -80,7 +146,7 @@ test('expired lease stale success and rejection cannot finalize or release the n
     eventId: 'lease-1', runId, roleId: 'backend', targetSeq: 7, kind: 'doorbell', payloadText: '', nowMs: 1000,
   });
   engine.doorbell.dispatchOutboxRecord(rec);
-  setNow(12_000);
+  setNow(62_000);
   engine.doorbell.recover();
   assert.equal(transport.pending.length, 2);
 
@@ -92,7 +158,7 @@ test('expired lease stale success and rejection cannot finalize or release the n
   assert.equal(engine.store.getMember(runId, 'backend')?.doorbellSeq, member.doorbellSeq);
 
   // Expire lease #2, acquire lease #3, and verify stale reject from lease #2 cannot release lease #3
-  setNow(25_000);
+  setNow(125_000);
   engine.doorbell.recover();
   assert.equal(transport.pending.length, 3);
   transport.pending[1].reject(new Error('stale rejection'));
@@ -110,6 +176,7 @@ test('expired lease stale success and rejection cannot finalize or release the n
 test('decision_resume supersedes earlier pending outbox rows so stale turn_budget rows do not double-fire or charge budget', async () => {
   const { engine, transport, runId } = fixture();
   engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  engine.store.db.prepare('UPDATE board_runs SET max_autonomous_turns = 10 WHERE run_id = ?').run(runId);
   engine.store.updateRun(runId, { autonomousWakesSinceUser: 10 });
   const stale = engine.store.enqueueOutbox({
     eventId: 'stale-budget-row', runId, roleId: 'backend', targetSeq: 2, kind: 'doorbell', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: true,
@@ -177,5 +244,62 @@ test('unavailable provider defers outbox dispatch without invoking host transpor
   ]);
   engine.doorbell.recover();
   assert.equal(transport.calls.length, 1);
+  engine.close();
+});
+
+test('maxAutonomousTurns = 0 (default) does not block autonomous wakes regardless of wake count', async () => {
+  const { engine, transport, runId } = fixture();
+  assert.equal(engine.store.getRun(runId)?.maxAutonomousTurns, 0);
+  engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  engine.store.updateRun(runId, { autonomousWakesSinceUser: 50 });
+  const rec = engine.store.enqueueOutbox({
+    eventId: 'unlimited-1', runId, roleId: 'backend', targetSeq: 4, kind: 'doorbell', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: true,
+  });
+  const outcome = engine.doorbell.dispatchOutboxRecord(rec);
+  assert.notEqual(outcome.status, 'turn_budget_exceeded');
+  assert.equal(transport.calls.length, 1);
+  transport.pending[0].resolve();
+  await engine.doorbell.drain();
+  assert.equal(engine.store.getOutboxRecord('unlimited-1')?.status, 'delivered');
+  engine.close();
+});
+
+test('in-flight Swarm specialist can submit done deliverable while run is waiting_decision, while coordinator remains gated', () => {
+  const engine = new BoardEngine({ dbPath: ':memory:' });
+  const { run } = engine.startRun({ title: 'swarm', requirement: 'parallel work', presetId: 'swarm-auto' });
+  const fe = { participantKey: 'antigravity:fe-1', roleId: 'frontend', client: 'antigravity' as const };
+  const tl = { participantKey: 'antigravity:tl-1', roleId: 'tech-lead', client: 'antigravity' as const };
+  engine.store.updateMember(run.runId, 'frontend', { participantKey: fe.participantKey, materialization: 'bound', sessionState: 'working', lastPulledSeq: 1 });
+  engine.store.updateMember(run.runId, 'tech-lead', { participantKey: tl.participantKey, materialization: 'bound', sessionState: 'working', lastPulledSeq: 1 });
+
+  engine.askUser({
+    runId: run.runId,
+    asRoleId: 'system',
+    question: 'Confirm direction?',
+    whyAsking: 'Need confirmation',
+    options: [{ id: 'ok', label: 'OK' }],
+  });
+  assert.equal(engine.store.getRun(run.runId)?.status, 'waiting_decision');
+  engine.read({ runId: run.runId, since: 1 }, fe);
+
+  const specialistResult = engine.post({
+    runId: run.runId,
+    text: 'Frontend finished',
+    kind: 'deliverable',
+    statusTag: 'done',
+    expectedStageEpoch: run.stageEpoch,
+    callId: 'fe-done-waiting',
+  }, fe);
+  assert.equal(specialistResult.posted, true);
+  assert.equal(engine.store.getRun(run.runId)?.status, 'waiting_decision');
+
+  assert.throws(() => engine.post({
+    runId: run.runId,
+    text: 'Lead done',
+    kind: 'deliverable',
+    statusTag: 'done',
+    expectedStageEpoch: run.stageEpoch,
+    callId: 'tl-done-waiting',
+  }, tl), /Status change requires an active role in the running stage/);
   engine.close();
 });

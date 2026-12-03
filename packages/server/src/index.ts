@@ -60,6 +60,7 @@ export async function startWhiteboardServer(
       ? overrides.transport
       : useHostDrivers
         ? {
+            hasActiveTurn: runId => hostRuntime?.hasActiveTurn(runId) ?? false,
             spawnSession: (payload) => {
               if (!hostRuntime) {
                 throw new Error('Host runtime initializing');
@@ -119,11 +120,6 @@ export async function startWhiteboardServer(
     await Promise.all([modelsPending, refreshUsage()]);
   };
   const reportRefreshFailure = (err: unknown) => process.emitWarning(String(err), 'WhiteboardRefresh');
-  if (shouldDiscoverOnStart) void refreshModels().catch(reportRefreshFailure);
-  else {
-    if (hostRuntime) engine.doorbell.recover();
-    void refreshUsage().catch(reportRefreshFailure);
-  }
   const usageTimer = readUsage && setInterval(() => {
     void refreshUsage().catch(reportRefreshFailure);
   }, 180_000).unref();
@@ -138,6 +134,7 @@ export async function startWhiteboardServer(
     onRefreshModels: refreshModels,
     onRefreshUsage: refreshUsage,
     onStopRun: hostRuntime ? (runId) => hostRuntime!.stopRun(runId) : undefined,
+    onRecoverRun: hostRuntime?.recoverRun.bind(hostRuntime),
     removeRunMirror: hostRuntime?.mirror.removeRun.bind(hostRuntime.mirror),
     onError: (err) => {
       process.stderr.write(`[whiteboard-server] error: ${String(err)}\n`);
@@ -160,6 +157,18 @@ export async function startWhiteboardServer(
     await httpServer.close();
     engine.close();
   };
+
+  try {
+    hostRuntime?.rehydrateIdleSessions();
+    if (shouldDiscoverOnStart) void refreshModels().catch(reportRefreshFailure);
+    else {
+      if (hostRuntime) engine.doorbell.recover();
+      void refreshUsage().catch(reportRefreshFailure);
+    }
+  } catch (error) {
+    await close();
+    throw error;
+  }
 
   return {
     engine,

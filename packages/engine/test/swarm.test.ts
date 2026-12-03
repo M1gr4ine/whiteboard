@@ -198,3 +198,107 @@ test('Pausing (stopping) a running session cancels pending outbox doorbells, res
     engine.close();
   }
 });
+
+test('User follow-up post automatically reopens a completed Swarm run and wakes coordinator or mentioned role', () => {
+  const transport = new InMemoryDoorbellTransport();
+  const engine = new BoardEngine({ dbPath: ':memory:', transport });
+  try {
+    const started = engine.startRun({
+      title: '交付后追问回归',
+      requirement: '完成首轮交付后验证用户追问可重新唤醒',
+      presetId: 'swarm-auto',
+    });
+    const runId = started.run.runId;
+    const leadKey = engine.store.getMember(runId, 'tech-lead')!.participantKey!;
+    const leadCaller = { participantKey: leadKey, roleId: 'tech-lead', client: 'antigravity' as const };
+    engine.read({ runId }, leadCaller);
+    engine.observeSession({
+      participantKey: leadKey,
+      client: 'antigravity',
+      state: 'idle',
+      openRequestCount: 0,
+      activeSubagentCount: 0,
+    });
+
+    const doneRes = engine.post({
+      runId,
+      text: '本轮已完成汇总，请拍板交付。',
+      kind: 'deliverable',
+      statusTag: 'done',
+      expectedStageEpoch: 1,
+      callId: 'reopen-lead-done-1',
+    }, leadCaller);
+    assert.equal(doneRes.posted, true);
+    const waiting = engine.getRunDetail(runId)!;
+    assert.equal(waiting.run.status, 'waiting_decision');
+
+    const approved = engine.answerCard({
+      decisionId: waiting.activeDecisions[0].decisionId,
+      selectedOptionIds: ['approve-complete'],
+      surface: 'hub',
+      callId: 'reopen-approve-1',
+    });
+    assert.equal(approved.ok, true);
+    const completed = engine.getRunDetail(runId)!;
+    assert.equal(completed.run.status, 'completed');
+    assert.equal(completed.run.currentStageId, null);
+
+    // Late agent post must NOT reopen a completed run
+    const lateAgent = engine.post({
+      runId,
+      text: '滞后补充',
+      kind: 'note',
+    }, leadCaller);
+    assert.equal(lateAgent.posted, true);
+    assert.equal(engine.getRunDetail(runId)!.run.status, 'completed');
+
+    // User follow-up question WITHOUT @mention reopens the completed run and wakes coordinator
+    const deliveriesBefore = transport.deliveries.length;
+    const followUp = engine.post({
+      runId,
+      text: '现在的 whiteboard 权限情况是什么样的？全都是无审批吗？',
+      kind: 'note',
+    });
+    assert.equal(followUp.posted, true);
+    if (!followUp.posted) throw new Error('expected posted');
+    assert.deepEqual(followUp.doorbellTargets, ['tech-lead']);
+    const reopened = engine.getRunDetail(runId)!;
+    assert.equal(reopened.run.status, 'running');
+    assert.equal(reopened.run.currentStageId, 'swarm-collab');
+    assert.equal(reopened.run.stageEpoch, completed.run.stageEpoch + 1);
+    assert.equal(reopened.run.stageStartedSeq, followUp.post.seq);
+    assert.equal(transport.deliveries.length, deliveriesBefore + 1);
+    assert.equal(transport.deliveries.at(-1)?.roleId, 'tech-lead');
+
+    // Coordinator can complete the reopened round and trigger user_gate cleanly again
+    engine.read({ runId }, leadCaller);
+    const doneAgain = engine.post({
+      runId,
+      text: '已解答权限问题，可再次确认关闭。',
+      kind: 'deliverable',
+      statusTag: 'done',
+      expectedStageEpoch: reopened.run.stageEpoch,
+      callId: 'reopen-lead-done-2',
+    }, leadCaller);
+    assert.equal(doneAgain.posted, true);
+    const waitingAgain = engine.getRunDetail(runId)!;
+    assert.equal(waitingAgain.run.status, 'waiting_decision');
+    assert.equal(waitingAgain.activeDecisions.length, 1);
+
+    // Approve again, then verify updateRun({ status: 'running' }) also reopens a completed run
+    const approved2 = engine.answerCard({
+      decisionId: waitingAgain.activeDecisions[0].decisionId,
+      selectedOptionIds: ['approve-complete'],
+      surface: 'hub',
+      callId: 'reopen-approve-2',
+    });
+    assert.equal(approved2.ok, true);
+    assert.equal(engine.getRunDetail(runId)!.run.status, 'completed');
+
+    const manualReopen = engine.updateRun(runId, { status: 'running' });
+    assert.equal(manualReopen.run.status, 'running');
+    assert.equal(manualReopen.run.currentStageId, 'swarm-collab');
+  } finally {
+    engine.close();
+  }
+});

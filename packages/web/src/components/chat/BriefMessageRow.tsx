@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,6 +16,7 @@ import type {
   RoleProfile,
   RunDetail,
 } from '@whiteboard/protocol';
+import { AttachmentGallery } from './AttachmentGallery';
 import {
   ChatAvatar,
   computeBriefPullInfo,
@@ -23,6 +25,7 @@ import {
   getRoleAvatarUrl,
   getSpeakerName,
   renderCleanBriefBody,
+  resolveHumanBriefView,
   useNowTick,
 } from './chatUtils';
 import { InlineDecisionCard } from './InlineDecisionCard';
@@ -54,6 +57,7 @@ export interface BriefMessageRowProps {
     selectedOptionIds: string[],
     freeformText?: string,
   ) => Promise<unknown>;
+  onOpenInBoard?: (seq: number) => void;
 }
 
 export function BriefMessageRow({
@@ -72,6 +76,7 @@ export function BriefMessageRow({
   onUndoRetract,
   onRequestSupersede,
   onAnswerDecision,
+  onOpenInBoard,
 }: BriefMessageRowProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(post.body);
@@ -121,7 +126,18 @@ export function BriefMessageRow({
   const isSystemPost = post.authorRole === 'system';
   const authorMember = members.find((m) => m.roleId === post.authorRole);
   const authorClient = authorMember?.effectiveClient ?? 'antigravity';
-  const speakerName = getSpeakerName(post.authorRole, roles);
+  const speakerName = getSpeakerName(
+    post.authorRole,
+    roles,
+    authorMember?.templateRoleId,
+  );
+  const authorAvatarUrl = getRoleAvatarUrl(
+    post.authorRole,
+    roles,
+    authorMember?.templateRoleId,
+  );
+  const briefView = resolveHumanBriefView(post);
+  const hasAttachments = Array.isArray(post.attachments) && post.attachments.length > 0;
   const botActivity = getPostBotActivity(
     post,
     authorMember,
@@ -163,7 +179,7 @@ export function BriefMessageRow({
 
   const handleSaveEdit = async () => {
     const trimmed = editDraft.trim();
-    if (!trimmed || savingEdit) return;
+    if ((!trimmed && !hasAttachments) || savingEdit) return;
     setSavingEdit(true);
     setEditNotice(null);
     try {
@@ -223,8 +239,11 @@ export function BriefMessageRow({
     }
   };
 
-  // System event notices render quietly centered (tinted clearly on driver/turn errors)
-  if (isSystemPost && !isRetracted) {
+  const showDecisionCard = post.kind === 'decision' && Boolean(post.decision);
+
+  // System event notices render quietly centered (tinted clearly on driver/turn errors),
+  // while system decision cards must render InlineDecisionCard so the user can choose an option.
+  if (isSystemPost && !isRetracted && !showDecisionCard) {
     const isErrorNotice =
       post.body.includes('失败') ||
       post.body.includes('异常') ||
@@ -253,7 +272,6 @@ export function BriefMessageRow({
   }
 
   const isFolded = (isSuperseded || isExpired) && !historyExpanded;
-  const showDecisionCard = post.kind === 'decision' && Boolean(post.decision);
   const canShowHoverActions =
     !isEditing &&
     !isSuperseded &&
@@ -341,12 +359,21 @@ export function BriefMessageRow({
                       decision={post.decision}
                       speakerName={speakerName}
                       authorClient={authorClient}
-                      avatarUrl={getRoleAvatarUrl(post.authorRole, roles)}
+                      avatarUrl={authorAvatarUrl}
                       timeLabel={formatQuietRelativeTime(post.createdAtMs)}
                       isLight={isLight}
                       reducedMotion={reducedMotion}
                       onAnswerDecision={onAnswerDecision}
                     />
+                    {hasAttachments && (
+                      <div className="pl-2">
+                        <AttachmentGallery
+                          runId={runDetail.run.runId}
+                          attachments={post.attachments}
+                          reducedMotion={reducedMotion}
+                        />
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div
@@ -370,7 +397,7 @@ export function BriefMessageRow({
                     ) : (
                       <ChatAvatar
                         client={authorClient}
-                        avatarUrl={getRoleAvatarUrl(post.authorRole, roles)}
+                        avatarUrl={authorAvatarUrl}
                         name={speakerName}
                         frameSize={36}
                         botSize={24}
@@ -580,7 +607,10 @@ export function BriefMessageRow({
                               </button>
                               <button
                                 type="button"
-                                disabled={savingEdit || !editDraft.trim()}
+                                disabled={
+                                  savingEdit ||
+                                  (!editDraft.trim() && !hasAttachments)
+                                }
                                 onClick={() => void handleSaveEdit()}
                                 className="inline-flex items-center gap-1 rounded-[14px] px-3 py-1 text-[12px] font-medium disabled:opacity-45"
                                 style={{
@@ -601,10 +631,55 @@ export function BriefMessageRow({
                           </div>
                         ) : (
                           <div className="relative break-words">
-                            {renderCleanBriefBody(
-                              post.body,
-                              roles,
-                              isUserPost,
+                            {briefView.displayBody ? (
+                              <div>
+                                {renderCleanBriefBody(
+                                  briefView.displayBody,
+                                  roles,
+                                  isUserPost,
+                                  onOpenInBoard,
+                                )}
+                              </div>
+                            ) : null}
+
+                            {hasAttachments && (
+                              <div
+                                className={
+                                  briefView.displayBody ? '' : '-mt-2'
+                                }
+                              >
+                                <AttachmentGallery
+                                  runId={runDetail.run.runId}
+                                  attachments={post.attachments}
+                                  isOnPrimaryContainer={isUserPost}
+                                  reducedMotion={reducedMotion}
+                                />
+                              </div>
+                            )}
+
+                            {briefView.hasFullBoardDetail && onOpenInBoard && (
+                              <div
+                                className="mt-2.5 flex items-center justify-between border-t pt-2"
+                                style={{
+                                  borderColor:
+                                    'var(--md-sys-color-outline-variant)',
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  data-testid={`open-in-board-${post.seq}`}
+                                  onClick={() => onOpenInBoard(post.seq)}
+                                  className="m3-interactive -mx-1 inline-flex items-center gap-1 rounded-[8px] px-1.5 py-0.5 text-[12px] font-medium"
+                                  style={{
+                                    color: 'var(--md-sys-color-primary)',
+                                  }}
+                                >
+                                  <span>
+                                    在看板查看完整详情 (#{post.seq})
+                                  </span>
+                                  <ArrowRight size={12} />
+                                </button>
+                              </div>
                             )}
                           </div>
                         )}

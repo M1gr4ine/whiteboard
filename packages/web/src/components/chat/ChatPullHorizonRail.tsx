@@ -102,9 +102,17 @@ export function ChatPullHorizonCell({
       {/* Mini 20×20 circular cursor chips with inset 14px AgentBotAvatar / custom avatar */}
       <div className="relative z-10 flex flex-col items-center gap-1">
         {anchoredMembers.map((member) => {
-          const name = getSpeakerName(member.roleId, roles);
+          const name = getSpeakerName(
+            member.roleId,
+            roles,
+            member.templateRoleId,
+          );
           const activity = getMemberBotActivity(member, runDetail);
-          const avatarUrl = getRoleAvatarUrl(member.roleId, roles);
+          const avatarUrl = getRoleAvatarUrl(
+            member.roleId,
+            roles,
+            member.templateRoleId,
+          );
           const hasUnread = latestSeq > member.lastPulledSeq;
           const justPulled = recentlyPulledRoleIds.has(member.roleId);
 

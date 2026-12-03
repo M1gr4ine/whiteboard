@@ -36,11 +36,17 @@ for (const boundary of ['after-command-commit', 'after-host-ack']) {
     const serverPkgDir = fileURLToPath(new URL('..', import.meta.url));
     const child = spawnSync(process.execPath,['--input-type=module','-e',worker,board,host,boundary],{cwd:serverPkgDir,encoding:'utf8',timeout:20000});
     assert.equal(child.status,boundary==='after-host-ack'?73:72,child.stderr);
+    const crashedBoard = new DatabaseSync(board);
+    const crashedIntent = crashedBoard.prepare('SELECT status, lease_until_ms FROM board_doorbell_outbox WHERE event_id = ?').get('wake')!;
+    assert.equal(crashedIntent.status, boundary === 'after-host-ack' ? 'leased' : 'pending');
+    if (boundary === 'after-host-ack') assert.equal(crashedIntent.lease_until_ms, 61000);
+    crashedBoard.close();
+    assert.equal(receiver.prepare('SELECT count(*) AS n FROM acknowledgements').get()!.n, boundary === 'after-host-ack' ? 1 : 0);
     const transport:DoorbellTransport = {
       spawnSession(){throw Error('unexpected spawn')},
       enqueueDoorbell(payload){receiver.prepare('INSERT OR IGNORE INTO acknowledgements VALUES(?)').run(payload.eventId!);},
     };
-    const engine=new BoardEngine({dbPath:board,now:()=>12000,transport});
+    const engine=new BoardEngine({dbPath:board,now:()=>61001,transport});
     try {
       engine.observeSession({participantKey:'codex:recovery',client:'codex',state:'idle',openRequestCount:0,activeSubagentCount:0});
       engine.doorbell.recover();

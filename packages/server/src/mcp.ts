@@ -1,4 +1,5 @@
 import type { Readable, Writable } from 'node:stream';
+import path from 'node:path';
 import {
   MCP_TOOL_NAMES,
   type BoardAskUserRequest,
@@ -20,8 +21,9 @@ import {
   type RunStatus,
   type StatusTag,
 } from '@whiteboard/protocol';
-import { BoardEngine, BoardEngineError } from '@whiteboard/engine';
+import { BoardEngine, BoardEngineError, validateAttachments } from '@whiteboard/engine';
 import { resolveMcpCallerFromEnv } from './config.js';
+import { validateMcpFileAttachments } from './attachments.js';
 
 export const MCP_SERVER_NAME = 'whiteboard-mcp';
 export const MCP_SERVER_VERSION = '0.1.0';
@@ -223,6 +225,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
         runId: { type: 'string' },
         run_id: { type: 'string' },
         text: { type: 'string', description: 'Concise markdown post body; cite earlier posts as #seq.' },
+        summary: { type: 'string', description: 'Short human-readable brief for the group chat.' },
         kind: {
           type: 'string',
           enum: ['deliverable', 'note', 'status'],
@@ -331,6 +334,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
         run_id: { type: 'string' },
         seq: { type: 'integer', minimum: 1 },
         text: { type: 'string' },
+        summary: { type: ['string', 'null'], description: 'Replacement brief. Editing without a brief clears the previous one.' },
         callId: { type: 'string' },
         call_id: { type: 'string' },
       },
@@ -383,8 +387,8 @@ function asOptionalString(value: unknown): string | undefined {
   return undefined;
 }
 
-function asRequiredString(value: unknown, field: string): string {
-  if (typeof value !== 'string' || value.trim().length === 0) {
+function asRequiredString(value: unknown, field: string, allowBlank = false): string {
+  if (typeof value !== 'string' || (!allowBlank && value.trim().length === 0)) {
     throw new McpInvalidParamsError(`Missing or invalid required string field: ${field}`);
   }
   return value;
@@ -533,7 +537,7 @@ export class WhiteboardMcpServer {
 
         const req: BoardStartRunRequest = {
           title: asRequiredString(rawArgs.title, 'title'),
-          requirement: asRequiredString(rawArgs.requirement, 'requirement'),
+          requirement: asRequiredString(rawArgs.requirement, 'requirement', Array.isArray(rawArgs.attachments) && rawArgs.attachments.length > 0),
           project: asOptionalString(rawArgs.project),
           presetId: asOptionalString(rawArgs.presetId ?? rawArgs.preset_id),
           rolesOverride:
@@ -551,6 +555,26 @@ export class WhiteboardMcpServer {
             : undefined,
           callId,
         };
+        if (req.attachments?.length) {
+          const replay = this.engine.lookupStartRunIdempotency(req, caller);
+          if (replay) return replay;
+          validateAttachments(req.attachments);
+          if (req.attachments.some(item => item.path || item.relPath || item.kind === 'file' || item.kind === 'image')) {
+            const projects = this.engine.store.listWorkspaces();
+            const project = req.project?.trim();
+            const normalize = (value: string) => {
+              const resolved = path.resolve(value);
+              return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+            };
+            const workspace = !project ? projects[0] : projects.find(item =>
+              /[\\/]/.test(project) || /^[a-z]:/i.test(project)
+                ? normalize(item.workspaceCwd) === normalize(project)
+                : item.projectId.toLowerCase() === project.toLowerCase() || item.name.toLowerCase() === project.toLowerCase());
+            if (!workspace) throw new BoardEngineError('INVALID_ARGUMENT', 'File attachments require a registered workspace');
+            try { validateMcpFileAttachments(workspace.workspaceCwd, undefined, req.attachments); }
+            catch (error) { throw new BoardEngineError('INVALID_ARGUMENT', error instanceof Error ? error.message : String(error)); }
+          }
+        }
         return this.engine.startRun(req, caller);
       }
 
@@ -580,7 +604,8 @@ export class WhiteboardMcpServer {
       case 'board_post': {
         const req: BoardPostRequest = {
           runId: asOptionalString(rawArgs.runId ?? rawArgs.run_id),
-          text: asRequiredString(rawArgs.text, 'text'),
+          text: asRequiredString(rawArgs.text, 'text', Array.isArray(rawArgs.attachments) && rawArgs.attachments.length > 0),
+          summary: asOptionalString(rawArgs.summary),
           kind: asOptionalString(rawArgs.kind) as
             | Exclude<PostKind, 'spec' | 'decision'>
             | undefined,
@@ -606,6 +631,23 @@ export class WhiteboardMcpServer {
             : undefined,
           callId,
         };
+        if (req.attachments?.length) {
+          const replay = this.engine.lookupPostIdempotency(req, caller);
+          if (replay) return replay;
+          validateAttachments(req.attachments);
+          if (req.attachments.some(item => item.path || item.relPath || item.kind === 'file' || item.kind === 'image')) {
+            const receiptRun = !req.runId && req.callId && caller.participantKey
+              ? this.engine.store.lookupIdempotentRunId(req.callId, caller.participantKey, 'board_post') : undefined;
+            const active = !req.runId && !receiptRun && caller.participantKey
+              ? [...new Set(this.engine.store.findActiveMembersByParticipant(caller.participantKey).map(member => member.runId))] : [];
+            if (active.length > 1) throw new BoardEngineError('AMBIGUOUS_RUN', `Participant ${caller.participantKey} is bound to multiple active runs (${active.join(', ')}); specify runId explicitly`, { runIds: active });
+            const runId = req.runId ?? receiptRun ?? active[0];
+            const run = runId && this.engine.store.getRun(runId);
+            if (!run) throw new BoardEngineError('RUN_NOT_FOUND', runId ? `Run not found: ${runId}` : `No active run bound for participant ${caller.participantKey}`);
+            try { validateMcpFileAttachments(run.workspaceCwd, run.runId, req.attachments); }
+            catch (error) { throw new BoardEngineError('INVALID_ARGUMENT', error instanceof Error ? error.message : String(error)); }
+          }
+        }
         return this.engine.post(req, caller);
       }
 
@@ -653,6 +695,7 @@ export class WhiteboardMcpServer {
           runId: asOptionalString(rawArgs.runId ?? rawArgs.run_id),
           seq: asRequiredPositiveInt(rawArgs.seq, 'seq'),
           text: asRequiredString(rawArgs.text, 'text'),
+          summary: asOptionalString(rawArgs.summary),
           callId,
         };
         return this.engine.edit(req, caller);

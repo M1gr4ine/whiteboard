@@ -8,8 +8,16 @@ import type {
   SwarmGroupStatus,
 } from '@whiteboard/protocol';
 import { AgentBotAvatar, type AgentBotActivity } from '../../hud-bots';
-import { getClientMeta, getRoleDisplayName } from '../../api/format';
-import { cleanHumanBriefText, getMemberBotActivity } from '../chat/chatUtils';
+import {
+  getClientMeta,
+  getRoleDisplayName,
+  resolveRoleProfile,
+} from '../../api/format';
+import {
+  cleanHumanBriefText,
+  extractHumanBrief,
+  getMemberBotActivity,
+} from '../chat/chatUtils';
 
 export type FlightDeltaEvent = Extract<
   BoardDeltaEvent,
@@ -166,10 +174,16 @@ export function SquareBotAvatar({
 }
 
 export function summarizePostBody(post: BoardPost, maxLen = 96): string {
-  const clean = cleanHumanBriefText(post.body).replace(/\s+/g, ' ').trim();
+  const raw = post.summary?.trim()
+    ? cleanHumanBriefText(post.summary)
+    : extractHumanBrief(post.body, 2, maxLen + 20);
+  const clean = raw.replace(/\s+/g, ' ').trim();
   if (!clean) {
     if (post.kind === 'decision' && post.decision) {
       return post.decision.question;
+    }
+    if (post.attachments?.length > 0) {
+      return `已发送 ${post.attachments.length} 个附件`;
     }
     return post.statusTag ? `状态回执 [${post.statusTag}]` : '已提交更新';
   }
@@ -344,7 +358,7 @@ export function deriveThreadGroups(
   );
 
   return wokenWorkers.map((m) => {
-    const prof = roles.find((r) => r.roleId === m.roleId);
+    const prof = resolveRoleProfile(m.roleId, roles, m.templateRoleId);
     const isDone = doneRoles.has(m.roleId);
     const act = getMemberBotActivity(m, runDetail);
     const status: SwarmGroupStatus = m.statusReason
@@ -356,7 +370,7 @@ export function deriveThreadGroups(
           : 'pending';
     return {
       id: `worker-${m.roleId}`,
-      title: `${getRoleDisplayName(m.roleId, roles)}任务`,
+      title: `${getRoleDisplayName(m.roleId, roles, m.templateRoleId)}任务`,
       summary: m.currentActivity || prof?.responsibilities || '按需协作任务',
       status,
       ownerRoleIds: [m.roleId],

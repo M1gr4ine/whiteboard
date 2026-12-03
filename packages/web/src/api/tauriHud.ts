@@ -110,3 +110,75 @@ export async function startNativeWindowDrag(): Promise<boolean> {
   }
   return false;
 }
+
+export const CLOSE_TO_TRAY_STORAGE_KEY = 'whiteboard.closeToTray';
+
+function readFallbackCloseToTray(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = window.localStorage.getItem(CLOSE_TO_TRAY_STORAGE_KEY);
+    if (raw === 'false') return false;
+    if (raw === 'true') return true;
+  } catch {
+    // Ignore storage errors
+  }
+  return true;
+}
+
+function writeFallbackCloseToTray(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      CLOSE_TO_TRAY_STORAGE_KEY,
+      enabled ? 'true' : 'false',
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function getCloseToTray(): Promise<boolean> {
+  const invoke = getInvoke();
+  if (!invoke) {
+    return readFallbackCloseToTray();
+  }
+  try {
+    const enabled = await invoke<boolean>('get_close_to_tray');
+    const resolved = typeof enabled === 'boolean' ? enabled : true;
+    writeFallbackCloseToTray(resolved);
+    return resolved;
+  } catch {
+    return readFallbackCloseToTray();
+  }
+}
+
+export async function setCloseToTray(enabled: boolean): Promise<boolean> {
+  writeFallbackCloseToTray(enabled);
+  const invoke = getInvoke();
+  if (!invoke) {
+    return enabled;
+  }
+  try {
+    const updated = await invoke<boolean>('set_close_to_tray', { enabled });
+    const resolved = typeof updated === 'boolean' ? updated : enabled;
+    writeFallbackCloseToTray(resolved);
+    return resolved;
+  } catch {
+    return enabled;
+  }
+}
+
+export async function quitDesktopApp(): Promise<boolean> {
+  const invoke = getInvoke();
+  if (!invoke) return false;
+  try {
+    await invoke('quit_app');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const get_close_to_tray = getCloseToTray;
+export const set_close_to_tray = setCloseToTray;
+export const quit_app = quitDesktopApp;

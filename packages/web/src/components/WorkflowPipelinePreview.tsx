@@ -9,6 +9,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  BoardRunMember,
   ProviderCapability,
   RoleProfile,
   StageProgress,
@@ -19,12 +20,14 @@ import {
   getClientMeta,
   getEffectiveModelLabel,
   getRoleDisplayName,
+  resolveMemberReasoningDisplay,
 } from '../api/format';
 
 export interface WorkflowPipelinePreviewProps {
   workflow: WorkflowPreset;
   roles: RoleProfile[];
   providers: ProviderCapability[];
+  members?: readonly BoardRunMember[];
   stagesProgress?: StageProgress[];
   theme: 'dark' | 'light';
   compact?: boolean;
@@ -34,6 +37,7 @@ export function WorkflowPipelinePreview({
   workflow,
   roles,
   providers,
+  members,
   stagesProgress,
   theme,
   compact = false,
@@ -41,6 +45,9 @@ export function WorkflowPipelinePreview({
   const isLight = theme === 'light';
   const progressByStageId = new Map(
     (stagesProgress ?? []).map((sp) => [sp.stage.id, sp]),
+  );
+  const memberByRoleId = new Map(
+    (members ?? []).map((m) => [m.roleId, m]),
   );
 
   if (workflow.mode === 'swarm') {
@@ -121,6 +128,34 @@ export function WorkflowPipelinePreview({
               >
                 {coordinatorModel}
               </span>
+              {(() => {
+                const coordMember = memberByRoleId.get(coordinatorRoleId);
+                const effDisplay = resolveMemberReasoningDisplay(
+                  coordMember ?? {
+                    effectiveReasoningEffort:
+                      coordinatorProfile?.reasoningEffort ?? null,
+                    appliedReasoningEffort: undefined,
+                  },
+                  coordinatorProfile?.reasoningEffort,
+                );
+                if (!effDisplay) return null;
+                return (
+                  <span
+                    className="rounded-[6px] px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: effDisplay.degraded
+                        ? 'var(--m3-status-waiting-container)'
+                        : 'var(--md-sys-color-surface-container-high)',
+                      color: effDisplay.degraded
+                        ? 'var(--m3-status-waiting)'
+                        : 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                    title={effDisplay.tooltip}
+                  >
+                    {effDisplay.badgeLabel}
+                  </span>
+                );
+              })()}
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
@@ -259,6 +294,34 @@ export function WorkflowPipelinePreview({
                   >
                     {modelLabel}
                   </span>
+                  {(() => {
+                    const roleMember = memberByRoleId.get(roleId);
+                    const effDisplay = resolveMemberReasoningDisplay(
+                      roleMember ?? {
+                        effectiveReasoningEffort:
+                          profile?.reasoningEffort ?? null,
+                        appliedReasoningEffort: undefined,
+                      },
+                      profile?.reasoningEffort,
+                    );
+                    if (!effDisplay) return null;
+                    return (
+                      <span
+                        className="rounded-[5px] px-1 py-0 text-[9.5px] font-medium"
+                        style={{
+                          backgroundColor: effDisplay.degraded
+                            ? 'var(--m3-status-waiting-container)'
+                            : 'var(--md-sys-color-surface-container-high)',
+                          color: effDisplay.degraded
+                            ? 'var(--m3-status-waiting)'
+                            : 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                        title={effDisplay.tooltip}
+                      >
+                        {effDisplay.shortText}
+                      </span>
+                    );
+                  })()}
                 </span>
               );
             })}
@@ -271,7 +334,9 @@ export function WorkflowPipelinePreview({
         >
           <span>Swarm 动态编排（含消息流转与工作组看板）</span>
           <span className="wb-tnum">
-            自驱上限 {workflow.maxAutonomousTurns} 轮
+            {workflow.maxAutonomousTurns > 0
+              ? `自驱上限 ${workflow.maxAutonomousTurns} 轮`
+              : '自驱不限轮次'}
           </span>
         </div>
       </div>
@@ -454,6 +519,34 @@ export function WorkflowPipelinePreview({
                         >
                           {modelLabel}
                         </span>
+                        {(() => {
+                          const stageMember = memberByRoleId.get(roleId);
+                          const effDisplay = resolveMemberReasoningDisplay(
+                            stageMember ?? {
+                              effectiveReasoningEffort:
+                                profile?.reasoningEffort ?? null,
+                              appliedReasoningEffort: undefined,
+                            },
+                            profile?.reasoningEffort,
+                          );
+                          if (!effDisplay) return null;
+                          return (
+                            <span
+                              className="rounded-[5px] px-1 py-0 text-[9.5px] font-medium"
+                              style={{
+                                backgroundColor: effDisplay.degraded
+                                  ? 'var(--m3-status-waiting-container)'
+                                  : 'var(--md-sys-color-surface-container-high)',
+                                color: effDisplay.degraded
+                                  ? 'var(--m3-status-waiting)'
+                                  : 'var(--md-sys-color-on-surface-variant)',
+                              }}
+                              title={effDisplay.tooltip}
+                            >
+                              {effDisplay.shortText}
+                            </span>
+                          );
+                        })()}
                         {disabled && (
                           <span
                             className="text-[10px]"
@@ -499,7 +592,9 @@ export function WorkflowPipelinePreview({
       >
         <span>共 {workflow.stages.length} 个阶段</span>
         <span className="wb-tnum">
-          自驱上限 {workflow.maxAutonomousTurns} 轮
+          {workflow.maxAutonomousTurns > 0
+            ? `自驱上限 ${workflow.maxAutonomousTurns} 轮`
+            : '自驱不限轮次'}
         </span>
       </div>
     </div>

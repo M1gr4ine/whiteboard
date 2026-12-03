@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { BoardEngine, BoardEngineError } from '../src/index.js';
+import { hashCallParams } from '../src/store.js';
 
 const backend = { participantKey: 'codex:reader' };
 function fixture(t: { after(fn: () => void): void }) {
@@ -66,6 +67,71 @@ test('attachment changes conflict and an omitted runId replays after completion'
   assert.ok(engine.post({runId,asRoleId:'reviewer',text:'approved',statusTag:'approved',callId:'approve',expectedStageEpoch:2}).posted);
   const replay = engine.post(done,backend);
   assert.ok(replay.posted && replay.idempotentReplay);
+});
+
+test('post and edit replay pre-summary idempotency records while summary changes conflict', t => {
+  const { engine, runId } = fixture(t);
+  const post = { runId, text: 'legacy post', callId: 'legacy-post' };
+  const posted = engine.post(post);
+  assert.ok(posted.posted);
+  const setHash = engine.store.db.prepare('UPDATE board_call_idempotency SET params_hash = ? WHERE call_id = ?');
+  setHash.run(hashCallParams({
+    runId, attachments: [], text: post.text, kind: 'deliverable', statusTag: null,
+    mentions: null, replyTo: null, supersedes: null, ttlMs: null,
+    expireAfterCurrentStage: false, expectedStageEpoch: null, pullAckToken: null,
+    swarmPlan: null, asRoleId: null,
+  }), post.callId);
+  const postReplay = engine.post(post);
+  assert.ok(postReplay.posted && postReplay.idempotentReplay);
+  const postConflict = engine.post({ ...post, summary: 'new summary' });
+  assert.ok(!postConflict.posted && postConflict.code === 'IDEMPOTENCY_CONFLICT');
+
+  const edit = { runId, seq: posted.post.seq, text: 'legacy edit', callId: 'legacy-edit' };
+  const edited = engine.edit(edit);
+  assert.equal(edited.ok, true);
+  setHash.run(hashCallParams({ runId, seq: edit.seq, text: edit.text, asRoleId: null }), edit.callId);
+  const revision = engine.getLatestChangeRevision();
+  assert.deepEqual(engine.edit(edit), edited);
+  assert.equal(engine.getLatestChangeRevision(), revision);
+  assert.throws(() => engine.edit({ ...edit, summary: 'new summary' }), { code: 'IDEMPOTENCY_CONFLICT' });
+});
+
+test('start run idempotency lookup rejects malformed title and requirement', t => {
+  const { engine } = fixture(t);
+  for (const request of [
+    { title: null, requirement: 'valid', callId: 'bad-title' },
+    { title: 'valid', requirement: null, callId: 'bad-requirement' },
+  ]) {
+    assert.throws(() => engine.lookupStartRunIdempotency(request as never), { code: 'INVALID_ARGUMENT' });
+  }
+});
+
+test('post preflight replays the original receipt, checks identity, and never writes on a miss', t => {
+  const { engine, runId } = fixture(t);
+  const request = { runId, text: 'file', callId: 'preflight-file', attachments: [{ id: 'f', kind: 'file' as const, label: 'file', path: 'old.txt' }] };
+  const revision = engine.getLatestChangeRevision();
+  assert.equal(engine.lookupPostIdempotency(request, backend), null);
+  assert.equal(engine.getLatestChangeRevision(), revision);
+  assert.equal(engine.store.db.prepare('SELECT 1 FROM board_call_idempotency WHERE call_id = ?').get(request.callId), undefined);
+  const posted = engine.post(request, backend);
+  assert.ok(posted.posted);
+  const replay = engine.lookupPostIdempotency(request, backend);
+  assert.ok(replay?.posted && replay.idempotentReplay);
+  assert.equal(replay.post.seq, posted.post.seq);
+  const conflict = engine.lookupPostIdempotency({ ...request, text: 'changed' }, backend);
+  assert.ok(conflict && !conflict.posted && conflict.code === 'IDEMPOTENCY_CONFLICT');
+  assert.throws(() => engine.lookupPostIdempotency(request, { participantKey: 'intruder' }), { code: 'NOT_AUTHOR' });
+
+  engine.post({ runId, text: 'unread' });
+  const done = { runId, text: 'done', statusTag: 'done' as const, expectedStageEpoch: 1, callId: 'private-receipt' };
+  const rejected = engine.post(done, backend);
+  assert.ok(!rejected.posted && rejected.code === 'UNREAD_BOARD_UPDATES');
+  const privateReplay = engine.lookupPostIdempotency(done, backend);
+  assert.ok(privateReplay && !privateReplay.posted && privateReplay.code === 'UNREAD_BOARD_UPDATES');
+  assert.equal(privateReplay.pullAckToken, rejected.pullAckToken);
+  const other = engine.lookupPostIdempotency(done, { participantKey: 'user' });
+  assert.ok(other && !other.posted && other.code === 'IDEMPOTENCY_CONFLICT');
+  assert.equal('pullAckToken' in other, false);
 });
 
 test('profile edits, TTL expiry and a noncontiguous point-read have replayable changes', t => {

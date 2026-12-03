@@ -237,6 +237,7 @@ export function hasMemberPulledSeq(
 export function getTargetRoleIds(
   post: Pick<BoardPost, 'authorRole' | 'mentions'>,
   members: BoardRunMember[],
+  replyToAuthorRole?: string | null,
 ): string[] {
   const enrolledRoleSet = new Set(members.map((m) => m.roleId));
   const hasBroadcast = post.mentions.some(
@@ -260,7 +261,7 @@ export function getTargetRoleIds(
     ),
   );
 
-  return explicitTargets;
+  return explicitTargets.length ? explicitTargets : replyToAuthorRole && replyToAuthorRole !== post.authorRole && enrolledRoleSet.has(replyToAuthorRole) ? [replyToAuthorRole] : [];
 }
 
 /**
@@ -269,8 +270,9 @@ export function getTargetRoleIds(
 export function getPulledByTargetRoleIds(
   post: Pick<BoardPost, 'seq' | 'authorRole' | 'mentions'>,
   members: BoardRunMember[],
+  replyToAuthorRole?: string | null,
 ): string[] {
-  const targetRoleIds = new Set(getTargetRoleIds(post, members));
+  const targetRoleIds = new Set(getTargetRoleIds(post, members, replyToAuthorRole));
   return members
     .filter(
       (m) => targetRoleIds.has(m.roleId) && hasMemberPulledSeq(m, post.seq),
@@ -283,7 +285,8 @@ export function canEditOrRetractInPlace(
   members: BoardRunMember[],
   analysis: SupersedeChainAnalysis,
 ): { allowed: boolean; pulledByRoleIds: string[] } {
-  const pulledByRoleIds = getPulledByTargetRoleIds(post, members);
+  const replyAuthor = post.replyToSeq === null ? null : analysis.bySeq.get(post.replyToSeq)?.authorRole;
+  const pulledByRoleIds = getPulledByTargetRoleIds(post, members, replyAuthor);
   const isEditableStatus = post.status === 'active' || post.status === 'edited';
   const isEditableKind = post.kind !== 'spec' && post.kind !== 'decision';
   const isNotDead = !analysis.deadSeqs.has(post.seq);
@@ -333,10 +336,19 @@ export function isRelevantPostForRole(
   roleId: string,
   analysis: SupersedeChainAnalysis,
   swarmCoordinatorRoleId?: string | null,
+  enrolledRoleIds?: ReadonlySet<string>,
 ): boolean {
-  if (!analysis.isLiveLeaf(post)) {
-    return false;
-  }
+  const replyAuthor = post.replyToSeq === null ? null : analysis.bySeq.get(post.replyToSeq)?.authorRole;
+  return analysis.isLiveLeaf(post) && isPostAddressedToRole(post, roleId, swarmCoordinatorRoleId, replyAuthor, enrolledRoleIds);
+}
+
+export function isPostAddressedToRole(
+  post: Pick<BoardPost, 'authorRole' | 'kind' | 'mentions'>,
+  roleId: string,
+  swarmCoordinatorRoleId?: string | null,
+  replyToAuthorRole?: string | null,
+  enrolledRoleIds?: ReadonlySet<string>,
+): boolean {
   if (post.authorRole === roleId) {
     return false;
   }
@@ -349,6 +361,7 @@ export function isRelevantPostForRole(
   if (post.kind === 'spec') {
     return true;
   }
+  if (replyToAuthorRole === roleId && !post.mentions.some(m => m.startsWith('@') && m.slice(1).toLowerCase() !== post.authorRole && enrolledRoleIds?.has(m.slice(1).toLowerCase()))) return true;
   const directMention = `@${roleId.toLowerCase()}`;
   return post.mentions.some((m) => {
     const lower = m.toLowerCase();
@@ -365,6 +378,7 @@ export function collectUnreadRelevantPosts(
 ): BoardPost[] {
   const threshold = member.lastPulledSeq;
   const pointSet = new Set(member.pointPulledSeqs);
+  const enrolledRoleIds = new Set(members.map(m => m.roleId));
   const unread: BoardPost[] = [];
 
   for (const post of posts) {
@@ -374,7 +388,7 @@ export function collectUnreadRelevantPosts(
     if (pointSet.has(post.seq)) {
       continue;
     }
-    if (!isRelevantPostForRole(post, member.roleId, analysis, swarmCoordinatorRoleId)) {
+    if (!isRelevantPostForRole(post, member.roleId, analysis, swarmCoordinatorRoleId, enrolledRoleIds)) {
       continue;
     }
     const supersedesPulledSeq = analysis.findPulledAncestorSeq(

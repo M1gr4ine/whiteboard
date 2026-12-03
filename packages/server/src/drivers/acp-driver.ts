@@ -2,18 +2,40 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, lstat } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { ProviderCapability } from '@whiteboard/protocol';
-import { StdioRpc } from './rpc.js';
+import { RpcError, StdioRpc } from './rpc.js';
+import { attachmentPrompt, selectReasoningEffort } from './types.js';
 import type { AgentDriver, DriverSessionRequest, DriverTurnHandle, DriverTurnRequest } from './types.js';
 
 type ModelState = {
   models?: { currentModelId?: string; availableModels?: { modelId: string }[] };
-  configOptions?: { id: string; category?: string; currentValue?: string; options?: { value?: string; options?: { value: string }[] }[] }[];
+  modes?: { currentModeId?: string; availableModes?: { id: string; name?: string }[] };
+  configOptions?: { id: string; category?: string; currentValue?: string; options?: { value?: string; name?: string; description?: string; options?: { value: string; name?: string; description?: string }[] }[] }[];
 };
-type Session = { cwd: string; sandboxMode: DriverSessionRequest['sandboxMode']; model: string | null; defaultModel: string | null; modelConfigId?: string; legacyModels?: boolean; busy: boolean };
-type InitializeResult = { protocolVersion: number; agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { load?: object; resume?: object; close?: object } } };
+type Session = { cwd: string; sandboxMode: DriverSessionRequest['sandboxMode']; model: string | null; defaultModel: string | null; modelConfigId?: string; legacyModels?: boolean; reasoningOption?: NonNullable<ModelState['configOptions']>[number]; defaultReasoning?: string; nativeAutoMode: boolean; busy: boolean };
+type InitializeResult = { protocolVersion: number; agentCapabilities?: { loadSession?: boolean; promptCapabilities?: { image?: boolean }; sessionCapabilities?: { load?: object; resume?: object; close?: object } } };
 type AcpTool = { title?: string; name?: string; kind?: string; rawInput?: Record<string, unknown> };
-type AcpTurn = { text: string; messageId?: string; denied?: string; tools: Map<string, AcpTool> };
+type AcpTurn = { text: string; messageId?: string; denied?: string; active: boolean; tools: Map<string, AcpTool> };
+
+const modelOption = (state: ModelState) => state.configOptions?.find(option => option.category === 'model' || option.id === 'model');
+const reasoningOption = (state: ModelState) => state.configOptions?.find(option => option.category === 'thought_level' || option.id === 'reasoning_effort' || option.id === 'effort');
+const currentModel = (state: ModelState) => modelOption(state)?.currentValue ?? state.models?.currentModelId ?? null;
+
+const DANGEROUS_SHELL_PATTERNS: RegExp[] = [
+  // Mutating or destructive git operations (commits, pushes, resets, clean, rebase, config/remote edits, branch/tag/stash deletion)
+  /\bgit(?:\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)|--git-dir(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)|--work-tree(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)|-c\s+(?:"[^"]+"|'[^']+'|\S+)))*\s+(?:push|reset|clean|rebase|commit|merge|cherry-pick|revert|am|apply|checkout\s+(?:--|-f\b|--force\b|\.(?:\s|$))|switch\s+(?:-f\b|--force\b|--discard-changes\b)|restore|remote|config|filter-branch|filter-repo|gc|prune|reflog\s+(?:expire|delete)|branch\s+-(?:D|d|f|m|M)|tag\s+-d|stash\s+(?:drop|clear))\b/i,
+  // Destructive database operations
+  /\b(?:drop\s+(?:database|table|schema|index|view)|truncate\s+table|delete\s+from|flushall|flushdb|prisma\s+migrate\s+reset|db:reset|db:drop)\b/i,
+  // Recursive/forced file removal & disk operations
+  /(?:\brm\s+(?:-[a-z]*[rf][a-z]*\s+|--recursive|--force)|\b(?:remove-item|ri|del|erase)\b[^\n]*(?:-recurse|-force|\/s\b|\/q\b)|\b(?:rd|rmdir)\b[^\n]*(?:\/s\b|-r)|\b(?:format(?:\.com)?\s+[a-z]:|format-volume|diskpart|clear-disk|remove-partition|mkfs|dd\s+if=)\b)/i,
+  // Remote pipe-to-shell & privilege escalation
+  /(?:\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(?:sh|bash|zsh|pwsh|powershell|iex|invoke-expression)\b|\b(?:sudo|runas)\b)/i,
+];
+
+function isDangerousShellCommand(command: string): boolean {
+  return DANGEROUS_SHELL_PATTERNS.some(pattern => pattern.test(command));
+}
 
 async function workspaceFile(cwd: string, target: unknown): Promise<boolean> {
   if (typeof target !== 'string' || !target) return false;
@@ -30,12 +52,14 @@ async function workspaceFile(cwd: string, target: unknown): Promise<boolean> {
   return true;
 }
 
-async function mayRunWorkspaceTool(client: 'antigravity' | 'deepseek', cwd: string, tool: AcpTool) {
+async function mayRunWorkspaceTool(client: 'antigravity' | 'deepseek', cwd: string, tool: AcpTool, nativeAutoMode: boolean) {
   const input = tool.rawInput ?? {};
   if (input.BypassSandbox || (input.sandbox_permissions && input.sandbox_permissions !== 'workspace-write')) return false;
   if (client === 'antigravity') {
-    // agy is started with its native terminal sandbox. A request to leave it is separate.
+    // When native ACP `auto` mode is active, safe sandboxed commands are already approved by agy;
+    // any execute request escalated to session/request_permission was flagged as risky and must fail closed.
     if (tool.kind === 'execute' && tool.name === 'run_command' && typeof input.CommandLine === 'string') {
+      if (nativeAutoMode || isDangerousShellCommand(input.CommandLine)) return false;
       return input.Cwd === undefined || (typeof input.Cwd === 'string' &&
         (resolve(cwd, input.Cwd) === cwd || await workspaceFile(cwd, input.Cwd)));
     }
@@ -52,6 +76,7 @@ async function mayRunWorkspaceTool(client: 'antigravity' | 'deepseek', cwd: stri
   }
   if (['read', 'write', 'edit'].includes(tool.title ?? '')) return workspaceFile(cwd, input.file_path);
   if (tool.title !== 'pwsh' && tool.title !== 'bash' || typeof input.command !== 'string') return false;
+  if (isDangerousShellCommand(input.command)) return false;
   if (input.workdir !== undefined && (typeof input.workdir !== 'string' ||
       (resolve(cwd, input.workdir) !== cwd && !await workspaceFile(cwd, input.workdir)))) return false;
   return input.sandbox_permissions === 'workspace-write' || (/^git status(?: --short)?$/.test(input.command.trim())
@@ -80,6 +105,8 @@ export class AcpDriver implements AgentDriver {
   private models: string[] = [];
   private defaultModel = '';
   private modelSelection = false;
+  private imagePrompts = false;
+  private modelEfforts = new Map<string, NonNullable<ModelState['configOptions']>[number]>();
 
   constructor(readonly client: 'antigravity' | 'deepseek') {}
 
@@ -99,6 +126,7 @@ export class AcpDriver implements AgentDriver {
         if (method !== 'session/update') return;
         const turn = this.turns.get(params.sessionId);
         if (!turn) return;
+        turn.active = true;
         const update = params.update;
         if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
           if (update.sessionUpdate === 'tool_call') {
@@ -120,9 +148,10 @@ export class AcpDriver implements AgentDriver {
         if (method !== 'session/request_permission') throw new Error(`Unsupported ACP client request: ${method}`);
         const session = this.sessions.get(params.sessionId);
         const turn = this.turns.get(params.sessionId);
+        if (turn) turn.active = true;
         const tool: AcpTool = { ...turn?.tools.get(params.toolCall?.toolCallId), ...params.toolCall };
         const permitted = turn && session?.busy && session.sandboxMode === 'workspace-write'
-          && await mayRunWorkspaceTool(this.client, session.cwd, tool);
+          && await mayRunWorkspaceTool(this.client, session.cwd, tool, session.nativeAutoMode);
         const allow = permitted && params.options.find((option: { kind: string }) => option.kind === 'allow_once');
         if (!allow && turn) turn.denied = `ACP 工具 ${tool.name ?? tool.kind ?? '调用'} 需要额外授权${tool.rawInput?.BypassSandbox ? '（请求在沙箱外执行）' : ''}`;
         const reject = params.options.find((option: { kind: string }) => option.kind === 'reject_once');
@@ -138,6 +167,7 @@ export class AcpDriver implements AgentDriver {
         ]);
         if (result.protocolVersion !== 1) throw new Error(`Unsupported ACP protocol version: ${result.protocolVersion}`);
         const caps = result.agentCapabilities;
+        this.imagePrompts = caps?.promptCapabilities?.image === true;
         this.resumeMethod = caps?.sessionCapabilities?.resume ? 'session/resume' : caps?.loadSession || caps?.sessionCapabilities?.load ? 'session/load' : undefined;
         this.supportsClose = Boolean(caps?.sessionCapabilities?.close);
         if (this.closed) throw new Error('ACP driver is closed');
@@ -153,11 +183,13 @@ export class AcpDriver implements AgentDriver {
   }
 
   private rememberModels(state: ModelState): void {
-    const modelOption = state.configOptions?.find(option => option.category === 'model' || option.id === 'model');
-    this.modelSelection = Boolean(modelOption || state.models);
-    const values = modelOption?.options?.flatMap(option => option.value ? [option.value] : option.options?.map(item => item.value) ?? []);
+    const model = modelOption(state);
+    this.modelSelection = Boolean(model || state.models);
+    const values = model?.options?.flatMap(option => option.value ? [option.value] : option.options?.map(item => item.value) ?? []);
     this.models = values ?? state.models?.availableModels?.map(model => model.modelId) ?? [];
-    this.defaultModel = modelOption?.currentValue ?? state.models?.currentModelId ?? '';
+    this.defaultModel = currentModel(state) ?? '';
+    const reasoning = reasoningOption(state);
+    if (this.defaultModel && reasoning) this.modelEfforts.set(this.defaultModel, reasoning);
   }
 
   async detectCapabilities(): Promise<ProviderCapability> {
@@ -177,16 +209,65 @@ export class AcpDriver implements AgentDriver {
       defaultModel: this.defaultModel,
       available,
       availabilityReason,
-      models: this.models.map(id => ({ id, label: id, client: this.client, isDefault: id === this.defaultModel })),
+      models: this.models.map(id => {
+        const option = this.modelEfforts.get(id);
+        const values = option?.options?.flatMap(item => item.value !== undefined ? [{ value: item.value, name: item.name, description: item.description }] : item.options ?? []).filter(item => item.value) ?? [];
+        return { id, label: id, client: this.client, isDefault: id === this.defaultModel,
+          supportedReasoningEfforts: values.map(item => ({ id: item.value, label: item.name ?? item.value, description: item.description })),
+          defaultReasoningEffort: option?.currentValue || null };
+      }),
     };
   }
 
   async listModels(): Promise<string[]> {
     await this.connect();
     const result = await this.rpc!.request<ModelState & { sessionId: string }>('session/new', { cwd: process.cwd(), mcpServers: [] });
-    this.rememberModels(result);
-    if (this.supportsClose) await this.rpc!.request('session/close', { sessionId: result.sessionId });
-    return [...this.models];
+    try {
+      this.modelEfforts.clear();
+      this.rememberModels(result);
+      const modelOption = result.configOptions?.find(option => option.category === 'model' || option.id === 'model');
+      const modelIds = [...this.models];
+      const defaultModel = this.defaultModel;
+      if (modelOption) {
+        for (const model of modelIds) {
+          if (model === defaultModel) continue;
+          const state = await this.rpc!.request<ModelState>('session/set_config_option', { sessionId: result.sessionId, configId: modelOption.id, value: model });
+          this.rememberModels(state);
+        }
+        this.models = modelIds;
+        this.defaultModel = defaultModel;
+      }
+      return [...this.models];
+    } finally {
+      if (this.supportsClose) await this.rpc!.request('session/close', { sessionId: result.sessionId });
+    }
+  }
+
+  private async enableNativeAutoMode(sessionId: string, state: ModelState): Promise<boolean> {
+    const modeOption = state.configOptions?.find(option => option.category === 'mode' || option.id === 'mode');
+    if (modeOption) {
+      const values = modeOption.options?.flatMap(item => item.value !== undefined ? [item.value] : item.options?.map(child => child.value) ?? []) ?? [];
+      if (values.includes('auto')) {
+        if (modeOption.currentValue === 'auto') return true;
+        try {
+          const updated = await this.rpc!.request<ModelState>('session/set_config_option', { sessionId, configId: modeOption.id, value: 'auto' });
+          const nextMode = updated.configOptions?.find(option => option.id === modeOption.id || option.category === 'mode');
+          return nextMode ? nextMode.currentValue === 'auto' : true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    if (state.modes?.availableModes?.some(mode => mode.id === 'auto')) {
+      if (state.modes.currentModeId === 'auto') return true;
+      try {
+        await this.rpc!.request('session/set_mode', { sessionId, modeId: 'auto' });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   async startSession(request: DriverSessionRequest): Promise<string> {
@@ -195,7 +276,8 @@ export class AcpDriver implements AgentDriver {
     const cwd = resolve(request.workspaceCwd);
     const result = await this.rpc!.request<ModelState & { sessionId: string }>('session/new', { cwd, mcpServers: [] });
     this.rememberModels(result);
-    this.sessions.set(result.sessionId, { cwd, sandboxMode: request.sandboxMode, model: this.defaultModel || null, defaultModel: this.defaultModel || null, modelConfigId: result.configOptions?.find(option => option.category === 'model' || option.id === 'model')?.id, legacyModels: Boolean(result.models), busy: false });
+    const nativeAutoMode = await this.enableNativeAutoMode(result.sessionId, result);
+    this.sessions.set(result.sessionId, { cwd, sandboxMode: request.sandboxMode, model: currentModel(result), defaultModel: currentModel(result), modelConfigId: modelOption(result)?.id, legacyModels: Boolean(result.models), reasoningOption: reasoningOption(result), defaultReasoning: reasoningOption(result)?.currentValue, nativeAutoMode, busy: false });
     if (request.model) {
       try { await this.setModel(result.sessionId, request.model); } catch (error) {
         this.sessions.delete(result.sessionId);
@@ -211,10 +293,13 @@ export class AcpDriver implements AgentDriver {
     if (session.modelConfigId) {
       const state = await this.rpc!.request<ModelState>('session/set_config_option', { sessionId, configId: session.modelConfigId, value: model });
       this.rememberModels(state);
+      session.model = currentModel(state);
+      session.reasoningOption = reasoningOption(state);
+      session.defaultReasoning = session.reasoningOption?.currentValue;
     } else if (session.legacyModels) {
       await this.rpc!.request('session/set_model', { sessionId, modelId: model });
+      session.model = model;
     } else throw new Error(`${this.client} ACP did not advertise model selection`);
-    session.model = model;
   }
 
   async sendTurn(request: DriverTurnRequest): Promise<DriverTurnHandle> {
@@ -224,15 +309,18 @@ export class AcpDriver implements AgentDriver {
     if (!session) {
       if (!this.resumeMethod) throw new Error(`${this.client} ACP does not advertise session resume or load`);
       const cwd = resolve(request.workspaceCwd);
-      session = { cwd, sandboxMode: request.sandboxMode, model: null, defaultModel: null, busy: true };
+      session = { cwd, sandboxMode: request.sandboxMode, model: null, defaultModel: null, nativeAutoMode: false, busy: true };
       this.sessions.set(request.sessionId, session);
       try {
         const state = await this.rpc!.request<ModelState>(this.resumeMethod, { sessionId: request.sessionId, cwd, mcpServers: [] });
         this.rememberModels(state);
-        session.model = this.defaultModel || null;
-        session.defaultModel = this.defaultModel || null;
-        session.modelConfigId = state.configOptions?.find(option => option.category === 'model' || option.id === 'model')?.id;
+        session.nativeAutoMode = await this.enableNativeAutoMode(request.sessionId, state);
+        session.model = currentModel(state);
+        session.defaultModel = currentModel(state);
+        session.modelConfigId = modelOption(state)?.id;
         session.legacyModels = Boolean(state.models);
+        session.reasoningOption = reasoningOption(state);
+        session.defaultReasoning = session.reasoningOption?.currentValue;
       } catch (error) {
         this.sessions.delete(request.sessionId);
         throw error;
@@ -246,10 +334,32 @@ export class AcpDriver implements AgentDriver {
       const requestedModel = request.model ?? session.defaultModel;
       if (requestedModel && requestedModel !== session.model) await this.setModel(request.sessionId, requestedModel);
       if (!requestedModel && session.model) throw new Error('ACP did not advertise a default model to restore');
-      const turn: AcpTurn = { text: '', tools: new Map() };
+      const option = session.reasoningOption;
+      const values = option?.options?.flatMap(item => item.value !== undefined ? [item.value] : item.options?.map(child => child.value) ?? []) ?? [];
+      const effort = selectReasoningEffort(request.reasoningEffort, values);
+      const desired = effort ?? session.defaultReasoning;
+      if (option && desired !== undefined && desired !== option.currentValue) {
+        const state = await this.rpc!.request<ModelState>('session/set_config_option', { sessionId: request.sessionId, configId: option.id, value: desired });
+        session.reasoningOption = reasoningOption(state);
+      }
+      const turn: AcpTurn = { text: '', active: false, tools: new Map() };
       this.turns.set(request.sessionId, turn);
       const turnId = randomUUID();
-      const completion = this.rpc!.request<{ stopReason: string }>('session/prompt', { sessionId: request.sessionId, prompt: [{ type: 'text', text: request.prompt }] }).then(result => {
+      const prompt = (images: boolean) => [
+        { type: 'text', text: attachmentPrompt(request.prompt, request.attachments) },
+        ...(images ? (request.attachments ?? []).filter(item => item.kind === 'image' && item.data && item.mimeType).map(item => ({ type: 'image', mimeType: item.mimeType, data: item.data })) : []),
+        ...(request.attachments ?? []).filter(item => item.kind !== 'image' || !images || !item.data || !item.mimeType)
+          .map(item => ({ type: 'resource_link', name: item.name, uri: pathToFileURL(item.path).href, ...(item.mimeType ? { mimeType: item.mimeType } : {}) })),
+      ];
+      const initialPrompt = prompt(this.imagePrompts);
+      const send = (content: ReturnType<typeof prompt>) => this.rpc!.request<{ stopReason: string }>('session/prompt', { sessionId: request.sessionId, prompt: content });
+      const completion = send(initialPrompt).catch(error => {
+        // DSH raises this exact admission error before queuing the prompt.
+        if (this.client !== 'deepseek' || turn.active || !initialPrompt.some(item => item.type === 'image') ||
+            !(error instanceof RpcError) || error.code !== -32602 ||
+            !/^Invalid params: model ".+" does not declare image input$/.test(error.message)) throw error;
+        return send(prompt(false));
+      }).then(result => {
         if (turn.denied && !turn.text.trim()) throw new Error(turn.denied);
         if (result.stopReason !== 'end_turn') throw new Error(`ACP turn ended: ${result.stopReason}`);
         return { turnId, text: turn.text };
@@ -258,7 +368,7 @@ export class AcpDriver implements AgentDriver {
         session.busy = false;
       });
       void completion.catch(() => {});
-      return { completion };
+      return { completion, appliedReasoningEffort: effort ? session.reasoningOption?.currentValue ?? null : null };
     } catch (error) {
       session.busy = false;
       throw error;

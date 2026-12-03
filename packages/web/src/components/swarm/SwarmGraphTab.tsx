@@ -877,7 +877,11 @@ export function SwarmGraphTab({
                         isLive && m
                           ? getMemberBotActivity(m, runDetail)
                           : 'idle';
-                      const rName = getRoleDisplayName(rid, roles);
+                      const rName = getRoleDisplayName(
+                        rid,
+                        roles,
+                        m?.templateRoleId,
+                      );
                       return (
                         <div
                           key={rid}
@@ -995,7 +999,11 @@ export function SwarmGraphTab({
               const m = memberMap.get(node.roleId);
               const act =
                 isLive && m ? getMemberBotActivity(m, runDetail) : 'idle';
-              const rName = getRoleDisplayName(node.roleId, roles);
+              const rName = getRoleDisplayName(
+                node.roleId,
+                roles,
+                m?.templateRoleId,
+              );
               const leftPct =
                 ((node.x - mentionsLayout.minX) / mentionsLayout.vbW) * 100;
               const topPct =
@@ -1009,7 +1017,11 @@ export function SwarmGraphTab({
                 >
                   <SquareBotAvatar
                     client={m?.effectiveClient ?? 'antigravity'}
-                    avatarUrl={getRoleAvatarUrl(node.roleId, roles)}
+                    avatarUrl={getRoleAvatarUrl(
+                      node.roleId,
+                      roles,
+                      m?.templateRoleId,
+                    )}
                     name={rName}
                     size={node.isCoord ? 42 : 36}
                     botSize={node.isCoord ? 26 : 22}

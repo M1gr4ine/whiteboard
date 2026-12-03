@@ -3,9 +3,10 @@ import { existsSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import type { ProviderCapability } from '@whiteboard/protocol';
 import { StdioRpc } from './rpc.js';
+import { attachmentPrompt, selectReasoningEffort } from './types.js';
 import type { AgentDriver, DriverSessionRequest, DriverTurnCompletion, DriverTurnHandle, DriverTurnRequest } from './types.js';
 
-type Model = { model: string; displayName: string; isDefault: boolean };
+type Model = { model: string; displayName: string; isDefault: boolean; supportedReasoningEfforts?: (string | { reasoningEffort: string; description?: string })[]; defaultReasoningEffort?: string | null };
 type TurnState = {
   turnId?: string;
   finalText?: string;
@@ -83,7 +84,7 @@ export class CodexAppServerDriver implements AgentDriver {
   readonly client = 'codex' as const;
   private connection?: Promise<StdioRpc>;
   private rpc?: StdioRpc;
-  private readonly loaded = new Map<string, string>();
+  private readonly loaded = new Map<string, { cwd: string; model: string }>();
   private readonly loading = new Map<string, Promise<void>>();
   private readonly turns = new Map<string, TurnState>();
 
@@ -94,7 +95,7 @@ export class CodexAppServerDriver implements AgentDriver {
     const opening = (async () => {
       const effectiveEnv = this.options.env ?? process.env;
       const executable = this.options.command ?? findCodex(effectiveEnv);
-      const baseArgs = [...(this.options.args ?? []), 'app-server', '-c', 'features.plugins=false', '-c', 'features.apps=false'];
+      const baseArgs = [...(this.options.args ?? []), 'app-server', '-c', 'features.plugins=false', '-c', 'features.apps=false', '-c', 'approvals_reviewer=auto_review'];
       let command = executable;
       let args = baseArgs;
       let verbatim = false;
@@ -119,6 +120,16 @@ export class CodexAppServerDriver implements AgentDriver {
           for (const turn of this.turns.values()) turn.reject(error);
           this.turns.clear();
         }
+      }, async (method) => {
+        // Fail-closed handler for any approval request escalated past Codex's native auto_review.
+        if (method === 'item/permissions/requestApproval') return { permissions: {} };
+        if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+          return { decision: 'decline' };
+        }
+        if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+          return { decision: 'denied' };
+        }
+        throw new Error(`Unsupported Codex server request: ${method}`);
       });
       this.rpc = rpc;
       try {
@@ -196,7 +207,11 @@ export class CodexAppServerDriver implements AgentDriver {
       client: this.client, displayName: 'Codex', atStart: true, perMessage: true,
       defaultModel: models.find(model => model.isDefault)?.model ?? '', available: availabilityReason === undefined,
       availabilityReason, requiresHoldConfirmForCustomModel: false,
-      models: models.map(model => ({ id: model.model, label: model.displayName, client: this.client, isDefault: model.isDefault })),
+      models: models.map(model => ({ id: model.model, label: model.displayName, client: this.client, isDefault: model.isDefault,
+        supportedReasoningEfforts: model.supportedReasoningEfforts?.map(option => typeof option === 'string'
+          ? { id: option, label: option }
+          : { id: option.reasoningEffort, label: option.reasoningEffort, description: option.description }),
+        defaultReasoningEffort: model.defaultReasoningEffort })),
     };
   }
 
@@ -219,7 +234,17 @@ export class CodexAppServerDriver implements AgentDriver {
     await this.checkReadiness(rpc);
     const config = await rpc.request<{ config: { mcp_servers?: Record<string, unknown> } }>('config/read', { cwd: request.workspaceCwd });
     const servers = Object.fromEntries(Object.keys(config.config.mcp_servers ?? {}).map(name => [name, { enabled: false }]));
-    return { cwd: request.workspaceCwd, model: request.model, sandbox: request.sandboxMode, approvalPolicy: 'never', config: { mcp_servers: servers } };
+    const readOnly = request.sandboxMode === 'read-only';
+    return {
+      cwd: request.workspaceCwd,
+      model: request.model,
+      sandbox: request.sandboxMode,
+      approvalPolicy: readOnly ? 'never' : 'on-request',
+      config: {
+        mcp_servers: servers,
+        ...(readOnly ? {} : { approvals_reviewer: 'auto_review' }),
+      },
+    };
   }
 
   async startSession(request: DriverSessionRequest): Promise<string> {
@@ -227,7 +252,7 @@ export class CodexAppServerDriver implements AgentDriver {
     const params = await this.threadParams(rpc, request);
     const response = await rpc.request<ThreadResponse>('thread/start', params);
     this.checkThread(request, response);
-    this.loaded.set(response.thread.id, resolve(request.workspaceCwd));
+    this.loaded.set(response.thread.id, { cwd: resolve(request.workspaceCwd), model: response.model });
     return response.thread.id;
   }
 
@@ -240,7 +265,7 @@ export class CodexAppServerDriver implements AgentDriver {
   private async resume(rpc: StdioRpc, request: DriverTurnRequest): Promise<void> {
     const cwd = resolve(request.workspaceCwd);
     if (this.loaded.has(request.sessionId)) {
-      if (this.loaded.get(request.sessionId) !== cwd) throw new Error('Codex session workspace cannot change');
+      if (this.loaded.get(request.sessionId)?.cwd !== cwd) throw new Error('Codex session workspace cannot change');
       return;
     }
     let loading = this.loading.get(request.sessionId);
@@ -249,18 +274,22 @@ export class CodexAppServerDriver implements AgentDriver {
         const params = await this.threadParams(rpc, request);
         const response = await rpc.request<ThreadResponse>('thread/resume', { ...params, threadId: request.sessionId });
         this.checkThread(request, response);
-        this.loaded.set(request.sessionId, cwd);
+        this.loaded.set(request.sessionId, { cwd, model: response.model });
       })();
       this.loading.set(request.sessionId, loading);
       void loading.finally(() => { if (this.loading.get(request.sessionId) === loading) this.loading.delete(request.sessionId); }).catch(() => {});
     }
     await loading;
-    if (this.loaded.get(request.sessionId) !== cwd) throw new Error('Codex session workspace cannot change');
+    if (this.loaded.get(request.sessionId)?.cwd !== cwd) throw new Error('Codex session workspace cannot change');
   }
 
   async sendTurn(request: DriverTurnRequest): Promise<DriverTurnHandle> {
     const rpc = await this.connect();
     await this.resume(rpc, request);
+    if (this.turns.has(request.sessionId)) throw new Error('Codex thread already has an active turn');
+    const models = request.reasoningEffort ? await this.models() : [];
+    const model = models.find(item => item.model === (request.model ?? this.loaded.get(request.sessionId)?.model));
+    const effort = selectReasoningEffort(request.reasoningEffort, model?.supportedReasoningEfforts?.map(item => typeof item === 'string' ? item : item.reasoningEffort) ?? []);
     if (this.turns.has(request.sessionId)) throw new Error('Codex thread already has an active turn');
     let state!: TurnState;
     const completion = new Promise<DriverTurnCompletion>((resolve, reject) => { state = { resolve, reject }; });
@@ -268,14 +297,20 @@ export class CodexAppServerDriver implements AgentDriver {
     this.turns.set(request.sessionId, state);
     try {
       const response = await rpc.request<{ turn: { id: string } }>('turn/start', {
-        threadId: request.sessionId, input: [{ type: 'text', text: request.prompt, text_elements: [] }],
-        cwd: request.workspaceCwd, model: request.model, approvalPolicy: 'never',
+        threadId: request.sessionId, input: [
+          { type: 'text', text: attachmentPrompt(request.prompt, request.attachments), text_elements: [] },
+          ...(request.attachments ?? []).filter(item => item.kind === 'image' && item.data).map(item => ({ type: 'localImage', path: item.path })),
+        ],
+        ...(effort ? { effort } : {}),
+        cwd: request.workspaceCwd, model: request.model,
+        approvalPolicy: request.sandboxMode === 'read-only' ? 'never' : 'on-request',
         sandboxPolicy: request.sandboxMode === 'read-only'
           ? { type: 'readOnly', networkAccess: false }
           : { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
       });
       state.turnId = response.turn.id;
-      return { completion };
+      if (request.model) this.loaded.set(request.sessionId, { cwd: resolve(request.workspaceCwd), model: request.model });
+      return { completion, appliedReasoningEffort: effort ?? null };
     } catch (error) {
       if (this.turns.get(request.sessionId) === state) this.turns.delete(request.sessionId);
       throw error;

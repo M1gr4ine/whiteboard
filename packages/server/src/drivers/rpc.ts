@@ -1,6 +1,13 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
+export class RpcError extends Error {
+  constructor(message: string, readonly code: number, readonly data?: unknown) {
+    super(message);
+    this.name = 'RpcError';
+  }
+}
+
 /** Newline-delimited JSON-RPC over a single owned child process. */
 export class StdioRpc {
   private nextId = 0;
@@ -58,7 +65,7 @@ export class StdioRpc {
         const request = this.pending.get(frame.id);
         if (!request) return;
         this.pending.delete(frame.id);
-        if (frame.error) request.reject(new Error(frame.error.message));
+        if (frame.error) request.reject(new RpcError(frame.error.message, frame.error.code, frame.error.data));
         else request.resolve(frame.result);
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)));

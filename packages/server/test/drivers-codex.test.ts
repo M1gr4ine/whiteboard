@@ -9,22 +9,43 @@ const root = join(os.tmpdir(), 'whiteboard-native-drivers-codex');
 const mock = String.raw`
 const readline = require('node:readline');
 let seq = 0;
+let pendingEscalate = null;
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const note = (method, params) => send({method, params});
 readline.createInterface({input:process.stdin}).on('line', line => {
-  const {id, method, params} = JSON.parse(line); if (id === undefined) return;
+  const {id, method, params, result} = JSON.parse(line);
+  if (id === 777 && result) {
+    const ok = result.decision === 'decline';
+    note('item/completed',{threadId:pendingEscalate.threadId,turnId:pendingEscalate.turnId,item:{id:'e',type:'agentMessage',phase:'final_answer',text:ok ? 'declined-escalated' : 'unexpected-allow'}});
+    note('turn/completed',{threadId:pendingEscalate.threadId,turn:{id:pendingEscalate.turnId,status:'completed',items:[]}});
+    return;
+  }
+  if (id === undefined) return;
   const reply = result => send({id,result});
   if (method === 'initialize' && process.env.MOCK_HANG !== '1') reply({});
-  else if (method === 'model/list') reply(params.cursor ? {data:[{model:'b',displayName:'B',isDefault:false}],nextCursor:null} : {data:[{model:'a',displayName:'A',isDefault:true}],nextCursor:'next'});
+  else if (method === 'model/list') reply(params.cursor ? {data:[{model:'b',displayName:'B',isDefault:false}],nextCursor:null} : {data:[{model:'a',displayName:'A',isDefault:true,supportedReasoningEfforts:['low',{reasoningEffort:'high',description:'Higher effort'}],defaultReasoningEffort:'high'}],nextCursor:'next'});
   else if (method === 'windowsSandbox/readiness') reply({status:process.env.MOCK_READINESS || 'ready'});
   else if (method === 'config/read') reply({config:{mcp_servers:{foreign:{command:'forbidden'}}}});
   else if (method === 'thread/start' || method === 'thread/resume') {
-    if (params.config.mcp_servers.foreign.enabled !== false || params.approvalPolicy !== 'never') return send({id,error:{message:'unsafe config'}});
-    reply({thread:{id:params.threadId || 'thread-' + ++seq},model:params.model,sandbox:{type:params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite'}});
+    const readOnly = params.sandbox === 'read-only';
+    const expectedPolicy = readOnly ? 'never' : 'on-request';
+    const reviewerOk = readOnly ? params.config.approvals_reviewer === undefined : params.config.approvals_reviewer === 'auto_review';
+    if (params.config.mcp_servers.foreign.enabled !== false || params.approvalPolicy !== expectedPolicy || !reviewerOk) return send({id,error:{message:'unsafe config'}});
+    reply({thread:{id:params.threadId || 'thread-' + ++seq},model:params.model,sandbox:{type:readOnly ? 'readOnly' : 'workspaceWrite'}});
   } else if (method === 'turn/start') {
     const threadId=params.threadId, turnId='turn-'+threadId, prompt=params.input[0].text;
+    const expectedPolicy = params.sandboxPolicy.type === 'readOnly' ? 'never' : 'on-request';
+    if (params.approvalPolicy !== expectedPolicy) return send({id,error:{message:'bad approvalPolicy'}});
+    if (prompt.startsWith('attachment')) {
+      if (params.effort !== 'high' || params.input[1]?.type !== 'localImage' || params.input[1]?.path !== 'C:/workspace/image.png' || !prompt.includes('notes.txt')) return send({id,error:{message:'bad attachments or effort'}});
+    }
     if (prompt === 'crash') return process.exit(7);
-    if (params.sandboxPolicy.type !== 'readOnly') return send({id,error:{message:'bad sandbox'}});
+    if (prompt === 'escalate') {
+      pendingEscalate = { threadId, turnId };
+      send({id:777,method:'item/commandExecution/requestApproval',params:{threadId,turnId,command:'git push --force'}});
+      return reply({turn:{id:turnId}});
+    }
+    if (params.sandboxPolicy.type !== 'readOnly' && prompt !== 'write-ok') return send({id,error:{message:'bad sandbox'}});
     note('turn/started',{threadId,turn:{id:turnId}});
     note('item/completed',{threadId,turnId,item:{id:'comment',type:'agentMessage',phase:'commentary',text:'@backend do not route'}});
     if (prompt === 'no-final') {
@@ -52,17 +73,26 @@ test('Codex sessions route early notifications, paginate models and recover afte
     assert.deepEqual(await driver.listModels(), ['a', 'b']);
     const capability = await driver.detectCapabilities();
     assert.equal(capability.defaultModel, 'a');
+    assert.deepEqual(capability.models[0].supportedReasoningEfforts?.map(option => option.id), ['low', 'high']);
+    assert.equal(capability.models[0].supportedReasoningEfforts?.[1].description, 'Higher effort');
     const [a, b] = await Promise.all([driver.startSession(config), driver.startSession(config)]);
     const [turnA, turnB] = await Promise.all([driver.sendTurn({ ...config, sessionId: a, prompt: 'one' }), driver.sendTurn({ ...config, sessionId: b, prompt: 'two' })]);
     assert.deepEqual(await Promise.all([turnA.completion, turnB.completion]), [
       { turnId: `turn-${a}`, text: 'one!', tokensTotal: 9 },
       { turnId: `turn-${b}`, text: 'two!', tokensTotal: 9 },
     ]);
+    const attachment = await driver.sendTurn({ ...config, sessionId: a, prompt: 'attachment', reasoningEffort: 'max', attachments: [{ kind: 'image', name: 'image.png', path: 'C:/workspace/image.png', data: 'YQ==' }, { kind: 'file', name: 'notes.txt', path: 'C:/workspace/notes.txt' }] });
+    assert.equal(attachment.appliedReasoningEffort, 'high');
+    assert.match((await attachment.completion).text, /notes.txt/);
     const noFinal = await driver.sendTurn({ ...config, sessionId: a, prompt: 'no-final' });
     await assert.rejects(noFinal.completion, /without an identifiable final answer/);
     await assert.rejects(driver.sendTurn({ ...config, sessionId: a, prompt: 'crash' }));
     const restored = await driver.sendTurn({ ...config, sessionId: a, prompt: 'restored' });
     assert.equal((await restored.completion).text, 'restored!');
+    const writerConfig = { workspaceCwd: dir, model: 'a', sandboxMode: 'workspace-write' as const };
+    const writerId = await driver.startSession(writerConfig);
+    const escalated = await driver.sendTurn({ ...writerConfig, sessionId: writerId, prompt: 'escalate' });
+    assert.equal((await escalated.completion).text, 'declined-escalated');
   } finally {
     await driver.close();
     await rm(dir, { recursive: true, force: true });

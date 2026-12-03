@@ -500,7 +500,7 @@ export function WorkflowSettingsPanel({
   const [draftMode, setDraftMode] = useState<WorkflowMode>('pipeline');
   const [draftCoordinator, setDraftCoordinator] = useState('tech-lead');
   const [draftIncludeAll, setDraftIncludeAll] = useState(true);
-  const [draftMaxTurns, setDraftMaxTurns] = useState(20);
+  const [draftMaxTurns, setDraftMaxTurns] = useState(0);
   const [draftStages, setDraftStages] = useState<WorkflowStage[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -515,7 +515,7 @@ export function WorkflowSettingsPanel({
       'tech-lead',
   );
   const [newIncludeAll, setNewIncludeAll] = useState(true);
-  const [newMaxTurns, setNewMaxTurns] = useState(24);
+  const [newMaxTurns, setNewMaxTurns] = useState(0);
   const [newStages, setNewStages] = useState<WorkflowStage[]>(() => [
     {
       id: 'swarm-collab',
@@ -534,8 +534,8 @@ export function WorkflowSettingsPanel({
     stages: WorkflowStage[],
   ): string | null => {
     if (!name.trim()) return '请填写流程名称';
-    if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 100) {
-      return '自驱轮次上限需在 1–100 之间';
+    if (!Number.isInteger(maxTurns) || maxTurns < 0 || maxTurns > 100) {
+      return '自驱轮次上限需为 0（不限）或 1–100 之间的整数';
     }
     if (stages.length === 0) return '至少需要保留一个阶段';
     for (let i = 0; i < stages.length; i++) {
@@ -670,7 +670,7 @@ export function WorkflowSettingsPanel({
         setNewName('');
         setNewDesc('');
         setNewMode('swarm');
-        setNewMaxTurns(24);
+        setNewMaxTurns(0);
         setNewStages([
           {
             id: 'swarm-collab',
@@ -777,16 +777,17 @@ export function WorkflowSettingsPanel({
                 className="shrink-0"
                 style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
               >
-                最大轮次
+                最大轮次(0不限)
               </span>
               <input
                 type="number"
-                min={1}
+                min={0}
                 max={100}
                 value={newMaxTurns}
-                onChange={(e) =>
-                  setNewMaxTurns(Number.parseInt(e.target.value, 10) || 1)
-                }
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value, 10);
+                  setNewMaxTurns(Number.isNaN(parsed) ? 0 : Math.max(0, Math.min(100, parsed)));
+                }}
                 className="wb-mono h-10 w-full border px-3 text-[13px]"
                 style={{
                   borderRadius: '10px',
@@ -1036,8 +1037,8 @@ export function WorkflowSettingsPanel({
                         style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                       >
                         {wf.mode === 'swarm'
-                          ? `主导 @${wf.coordinatorRoleId ?? 'tech-lead'} · 上限 ${wf.maxAutonomousTurns} 轮`
-                          : `${wf.stages.length} 个阶段 · 上限 ${wf.maxAutonomousTurns} 轮`}
+                          ? `主导 @${wf.coordinatorRoleId ?? 'tech-lead'} · ${wf.maxAutonomousTurns > 0 ? `上限 ${wf.maxAutonomousTurns} 轮` : '不限轮次'}`
+                          : `${wf.stages.length} 个阶段 · ${wf.maxAutonomousTurns > 0 ? `上限 ${wf.maxAutonomousTurns} 轮` : '不限轮次'}`}
                       </span>
                     </div>
                     {!isExpanded && (
@@ -1142,18 +1143,21 @@ export function WorkflowSettingsPanel({
                                 color: 'var(--md-sys-color-on-surface-variant)',
                               }}
                             >
-                              最大轮次
+                              最大轮次(0不限)
                             </span>
                             <input
                               type="number"
-                              min={1}
+                              min={0}
                               max={100}
                               value={draftMaxTurns}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const parsed = Number.parseInt(e.target.value, 10);
                                 setDraftMaxTurns(
-                                  Number.parseInt(e.target.value, 10) || 1,
-                                )
-                              }
+                                  Number.isNaN(parsed)
+                                    ? 0
+                                    : Math.max(0, Math.min(100, parsed)),
+                                );
+                              }}
                               className="wb-mono h-10 w-full border px-3 text-[13px]"
                               style={{
                                 borderRadius: '10px',
