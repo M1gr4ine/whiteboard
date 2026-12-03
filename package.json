@@ -1,6 +1,7 @@
 {
   "name": "whiteboard",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "白板 (Whiteboard) — Cross-client multi-agent Kanban Board, Group Chat & Super-Workflow Hub",
   "type": "module",

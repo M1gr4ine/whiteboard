@@ -2,28 +2,74 @@
 
 # 白板 · Whiteboard
 
-**跨客户端多智能体协作工作台 · 原生四边悬浮 HUD · 零全局 MCP 超级工作流中枢**
+**跨客户端多智能体 Swarm 协作工作台 · 后台托盘常驻 · 四边悬浮 HUD · 零全局 MCP**
 
 [![Desktop](https://img.shields.io/badge/Desktop-Tauri_v2_%2B_WebView2-24C8DB?style=flat-square)](./apps/desktop)
 [![Runtime](https://img.shields.io/badge/Engine-Node_%3E%3D24_SQLite_WAL-3ddc84?style=flat-square)](./packages/engine)
 [![UI](https://img.shields.io/badge/UI-React_19_%2B_Material_3-8ab4f8?style=flat-square)](./packages/web)
 [![Drivers](https://img.shields.io/badge/Drivers-Codex_App--Server_%7C_ACP_%7C_Stream--JSON-f6aea9?style=flat-square)](./packages/server)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](./LICENSE)
 
-*消息留在白板，Agent 按需取阅；平时后台静默自驱，遇到拿不准的事才发卡片找你拍板。*
+*像带一支真正的研发团队一样指挥多模型 Agent：Swarm 主导人自动拆解并调度专家并行交付，群聊只看简报与拍板卡，细节沉淀在白板。*
 
 </div>
 
 ---
 
+## 实机预览（Screenshots）
+
+### 1. 主工作台 · 群聊简报、内嵌拍板卡与右侧协作总览
+群聊聚焦精炼简报与结构化拍板卡，底部提供支持粘贴截图、拖拽文件与 `@成员/@文件` 补全的输入框；右侧实时呈现阶段/工作组进度与团队成员状态。
+
+![主工作台与内嵌决策卡](./docs/screenshots/workspace-decision.png)
+
+### 2. Swarm 蜂巢协作图谱 · 并行调度与时间线回放
+支持 **蜂巢** 与 **流转** 双图谱视图，实时可视化各专家交接、等待响应与交付汇合，并可拖动时间轴逐条回放整个多智能体协作过程；群聊右侧附带无感取阅游标轨（`Pull-Horizon`）。
+
+![Swarm 蜂巢协作图谱](./docs/screenshots/swarm-graph.png)
+
+### 3. 角色与模型配置 · 跨客户端编排、思考等级与只读沙箱
+按岗位独立绑定客户端、模型、**思考/推理等级（Reasoning Effort）**与沙箱权限（如 `gpt-6.2-astra` 写代码 + `gpt-6.2-sol` 只读沙箱审查找 Bug），未点名的待命岗位零额度消耗。
+
+![角色、模型与思考等级配置](./docs/screenshots/settings-roles.png)
+
+---
+
 ## 为什么做「白板」？
 
-在同时使用 **Codex**、**Claude Code**、**Antigravity**、**DeepSeek Harness** 等多个编码智能体时，传统的「点对点发信 + 强行插话（`steer`）」往往面临三重困境：消息一旦发出便不可撤回、中途插入会打断模型正在进行的推理链、全局挂载大量 MCP 工具还会持续侵占日常单聊上下文。
+在同时使用 **Codex**、**Antigravity**、**Claude Code**、**DeepSeek Harness** 等多个编码智能体时，传统多 Agent 协作常常面临五个痛点：手工来回拷贝上下文、每次唤醒重复塞入整份历史导致 Token 膨胀、群聊被长篇技术日志刷屏、中途关窗口直接中断所有任务、以及全局挂载 MCP 污染日常单聊。
 
-**白板（Whiteboard）** 将多角色研发协作收敛为三条干净的原则：
+**白板（Whiteboard）** 用一套轻量、零全局污染的本地内核解决这些问题：
 
-1. **按需求建群，日常单聊零打扰**：你在任意客户端里的普通单聊完全独立，绝不自动混入白板；只有当你为某个具体需求显式发起工作流（`WorkflowRun`）时，才会拉起专属的工程角色组（如 `@tech-lead`、`@architect`、`@backend`、`@reviewer`、`@qa`）与独立群聊流。
-2. **消息存白板，Agent 按需取阅（Pull-on-Demand）**：你的补充说明、架构定稿与审查结论统一沉淀在白板中。只要目标角色尚未取阅，消息始终支持**就地编辑**与**一键撤回**；已取阅的消息则通过**覆盖更新（Supersede）**自动折叠旧版，彻底告别过期上下文污染。
-3. **平时静默自驱，遇分歧一键拍板**：工程角色之间的常规交接在后台静默流转，不弹窗抢焦点；只有遇到真正的架构分歧、阶段门禁或轮次上限时，才在屏幕边缘的原生悬浮 HUD 上弹出一张结构化**拍板卡片**，点选即落库续跑。
+1. **Swarm 式自动专家调度**：你只需提出目标，由主导人（如 `@tech-lead`）根据角色擅长动态拆解任务组、按需懒拉起专家池（未点名不消耗额度），并支持专家间**去星型横向直连**与**同岗位多实例并发**。
+2. **群聊简报化，细节沉白板**：群聊默认只呈现人类友好的一两句简报与拍板卡片，完整技术方案、源码证据与 Diff 沉淀到右侧看板按需展开，不再被万字长文淹没。
+3. **增量上下文注入 + Pull-on-Demand 时效控制**：首轮交代岗位职责，后续唤醒仅按岗位相关性增量投递未读更新，显著减少上下文膨胀；目标尚未取阅的消息随时支持**原地编辑**与**撤回**，已取阅内容通过**覆盖更新（Supersede）**自动折叠旧版。
+4. **后台托盘常驻 + 断点无缝恢复**：关闭窗口默认隐藏到系统托盘，后台服务与进行中的 Agent 不断线；即便手动停止或意外重启，也能保留原会话上下文（`thread/resume` / `session/resume` / `--resume`），在输入框一键点「恢复进程」交由负责人统筹续跑。
+
+---
+
+## 核心特性
+
+### 1. Swarm 自动专家调度与去星型协作
+- **按需懒拉起专家池**：内置 `@tech-lead`（技术负责人）、`@architect`（架构师）、`@fact-checker`（事实审查员）、`@investigator`（信息调查师）、`@backend`（后端）、`@frontend`（前端）、`@reviewer`（只读代码审查）、`@qa`（测试验收），并支持自由增删自定义岗位。
+- **去星型点对点交接**：专家在需要核查、对齐或返工时可直接 `@对应同事` 或回复指定帖子（`replyTo`）直接唤醒对方，不再事事经负责人中转。
+- **同岗位多实例并发**：Swarm 主导人可按需动态派生同岗位编号实例（如 `@backend-1`、`@backend-2` 至 `-6`）并行处理互不重叠的模块文件。
+- **实时协作可视化**：右侧编排面板提供 **总览 / 看板 / 成员 / 图谱（蜂巢 & 流转 + 时间线回放）** 四视图，并默认不限制自驱轮次（可按流程需要自定义 `1–100` 轮次保护）。
+
+### 2. 主流 Agent 级附件与输入体验
+- **全形态附件支持**：支持 `Ctrl+V` 粘贴截图/图片、拖拽文件上传、文件选择器、超长文本自动折叠为代码片段芯片，以及消息内图片灯箱预览。
+- **IME 安全的 `@` 双模补全**：在输入框键入 `@` 可同时检索团队成员与当前工作区文件（自动尊重 `.gitignore` 并拦截越权路径）。
+- **沙箱安全的多模态透传**：附件按会话隔离存放在工作区 `.whiteboard/attachments/<runId>/`（自动加入 `.git/info/exclude`，兼容 Git linked worktree），各驱动按能力透传原生图像块或安全工作区路径。
+
+### 3. 按岗位思考等级与异构多模型并发
+- **原生宿主直驱**：通过可插拔 `AgentDriver` 直接驱动 `codex app-server`、`agy acp`、`dsh --profile acp`、`claude stream-json`，同一仓库可并发运行不同客户端、不同模型与不同沙箱权限（`workspace-write` / `read-only`）。
+- **思考等级动态探测与诚实展示**：按岗位配置推理/思考档位（如 `low` / `medium` / `high` / `xhigh` / `auto`），动态透传至对应驱动；当模型不支持自定义档位或自动降级时，成员面板如实展示实际生效档位。
+- **零全局 MCP 负担**：日常独立单聊零打扰、无需全局注册 MCP；工作流内通过增量提示 + 工作区只读镜像 + 回合末结构化回执完成闭环（仍保留按需挂载 `<10ms` stdio MCP 的可选入口）。
+
+### 4. 后台托盘常驻、四边透明 HUD 与断点恢复
+- **默认关闭进托盘 & 单实例唤起**：点击关闭默认最小化至 Windows 系统托盘保持后台常驻（左键/双击唤起主窗口，右键菜单可切换 HUD、开关「关闭进托盘」或完全退出）；再次启动自动唤起已有窗口，杜绝多开冲突。
+- **四边吸附透明 HUD**：一键切换顶部/底部/左侧/右侧四向贴边透明悬浮胶囊，悬停查看各客户端模型、配额环（`UsageRing`）与实时工作态，遇待确认事项直接展开一键拍板；严格遵循零 `filter` / `backdrop-filter` GPU 合成层动效规范。
+- **重启自动恢复 & 「恢复进程」按钮**：服务重启后自动重建已绑定会话观测状态并续跑原上下文；对于已有上下文但因手动停止或异常中断的会话，输入框无内容时自动切换为 **「恢复进程」** 按钮，点击即可唤醒负责人检查各岗位状态并统筹续跑。
 
 ---
 
@@ -32,20 +78,20 @@
 ```mermaid
 flowchart TB
     subgraph UI["桌面双形态界面 (Tauri v2 + React 19 M3)"]
-        Main["1360×860 极简双栏主窗口<br/>(按项目归类 · 需求群聊 · 取阅游标轨)"]
-        HUD["四边吸附透明原生 HUD<br/>(动态机器人 · UsageRing · 一键拍板卡)"]
+        Main["1360×860 极简主工作台<br/>(简报群聊 · 附件输入 · 恢复进程 · Swarm 四视图侧栏)"]
+        HUD["四边吸附透明原生 HUD + 系统托盘常驻<br/>(动态机器人 · UsageRing · 单实例唤起 · 一键拍板)"]
     end
 
     subgraph Core["本地零框架内核 (@whiteboard/server + @whiteboard/engine)"]
-        HTTP["node:http REST + SSE 增量流 (:4318)"]
-        Engine["BoardEngine · node:sqlite WAL (<10ms 短事务)<br/>时效覆盖机 · stage_epoch 汇合门禁 · 持久出站箱"]
-        Mirror["工作区只读看板镜像 + 宿主协议回执解析<br/>(日常会话 0 全局 MCP 污染)"]
+        HTTP["node:http REST + SSE 增量流 (:4318)<br/>(附件上传/下载 · 工作区文件检索 · 中断恢复)"]
+        Engine["BoardEngine · node:sqlite WAL (<10ms 短事务)<br/>时效覆盖机 · stage_epoch 门禁 · 持久出站箱 · 重启观测重建"]
+        Mirror["增量上下文注入 + 工作区只读镜像 + 结构化回执解析<br/>(日常会话 0 全局 MCP 污染)"]
     end
 
     subgraph Drivers["可插拔宿主驱动层 (AgentDriver)"]
-        Codex["Codex 原生 app-server<br/>(支持 Astra 写后端 + Sol 只读审查双模型并发)"]
-        ACP["通用 ACP 驱动 (stdio JSON-RPC)<br/>(Antigravity agy acp · DeepSeek dsh --profile acp)"]
-        Claude["Claude Code 原生驱动<br/>(stream-json / session resume)"]
+        Codex["Codex 原生 app-server<br/>(多模型并发 · effort 透传 · localImage · 只读沙箱)"]
+        ACP["通用 ACP 驱动 (stdio JSON-RPC 2.0)<br/>(Antigravity agy acp · DeepSeek dsh --profile acp)"]
+        Claude["Claude Code 原生驱动<br/>(stream-json · effort · session resume)"]
     end
 
     Main <--> HTTP
@@ -56,24 +102,6 @@ flowchart TB
     Engine <--> ACP
     Engine <--> Claude
 ```
-
----
-
-## 核心特性
-
-### 1. 原生绿色便携桌面端（`Whiteboard.exe`）
-- **零命令行黑框、秒开即用**：基于 Tauri v2 + Windows WebView2 构建，`windows_subsystem = "windows"` 配合暗色启动屏，零白屏闪烁直达 `1360×860` 主工作台。
-- **单目录自包含**：`release/Whiteboard/` 内置可执行文件、打包后的本地服务端与便携 `node.exe` 运行时，无需目标机器预装 Node 环境。
-- **零残留进程**：通过 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）托管本地服务，窗口退出即自动回收全部子进程；数据库默认持久化于 `%LOCALAPPDATA%\Whiteboard\whiteboard.sqlite`。
-
-### 2. Material Design 3 双栏工作台与四边透明 HUD
-- **克制的双栏群聊体验**：左侧按项目归类协作会话，右侧呈现左对齐简讯流、右侧按需取阅地平线游标（`Pull-Horizon`）与内嵌拍板卡片；搭载仅在工作态播放动画的 `<AgentBotAvatar>` 动态角色头像（支持上传自定义头像）。
-- **一键切换四边吸附透明 HUD**：支持顶部、底部、左侧竖列、右侧竖列四向贴边与小/标准/大三档尺寸；悬停查看各客户端模型、5h 配额进度与 Token 消耗，遇待决事项定宽手风琴展开一键拍板。
-- **合成器级丝滑动画**：严禁动画修改 `filter`、`backdrop-filter` 或阴影模糊半径，全程仅驱动 `transform`、`opacity`、SVG `stroke-dashoffset` 与 `grid-template-rows`，完整支持 `prefers-reduced-motion`。
-
-### 3. 异构多模型编排与零全局 MCP 负担
-- **同客户端双模型并发**：原生对接 `codex app-server` 与标准 `ACP`（Agent Client Protocol），可在同一仓库内同时运行 **`gpt-6.2-astra` 负责后端实现** 与 **`gpt-6.2-sol`（只读沙箱）负责代码审查找 Bug**，模型锁定互不串味。
-- **零全局 MCP 占用**：由白板宿主直接拉起会话、维护工作区只读看板镜像并解析回合末结构化回执（同时保留按单次工作流会话动态挂载 `<10ms` stdio MCP 的可选能力），不污染日常独立编码对话。
 
 ---
 
@@ -95,12 +123,12 @@ pnpm.cmd install
 # 2. 开发联调模式（后端 :4318 + 前端 Vite :5173 热更新）
 pnpm.cmd run dev
 
-# 3. 全量构建与校验
+# 3. 全量构建、类型检查与自动化测试
 pnpm.cmd run build
 pnpm.cmd run typecheck
 pnpm.cmd run test
 
-# 4. 一键打包独立原生桌面端 -> release/Whiteboard/Whiteboard.exe
+# 4. 一键打包绿色便携桌面端 -> release/Whiteboard/Whiteboard.exe
 pnpm.cmd run build:exe
 ```
 
@@ -113,16 +141,19 @@ whiteboard/
 ├── apps/
 │   └── desktop/
 │       ├── splash/             # 暗色极速启动屏资源
-│       └── src-tauri/          # Tauri v2 原生桌面壳、HUD 贴边窗口控制与 Job Object 托管
+│       └── src-tauri/          # Tauri v2 桌面壳、系统托盘常驻、单实例唤起、HUD 贴边控制与 Job Object 托管
+├── docs/
+│   └── screenshots/            # 实机预览截图
 ├── packages/
-│   ├── protocol/               # @whiteboard/protocol — 领域模型、RPC 契约、SSE Delta 与预设岗位
-│   ├── engine/                 # @whiteboard/engine   — node:sqlite WAL 引擎、时效覆盖机、汇合门禁与出站箱
-│   ├── server/                 # @whiteboard/server   — 本地 REST + SSE 服务 (:4318)、宿主驱动与可选 stdio MCP
-│   └── web/                    # @whiteboard/web      — React 19 + Vite 6 + Tailwind v4 M3 工作台与透明 HUD 视图
+│   ├── protocol/               # @whiteboard/protocol — 领域模型、RPC 契约、思考等级与内置岗位/流程预设
+│   ├── engine/                 # @whiteboard/engine   — node:sqlite WAL 引擎、时效覆盖机、Swarm 调度与出站箱
+│   ├── server/                 # @whiteboard/server   — REST + SSE 服务 (:4318)、附件隔离、宿主驱动与可选 stdio MCP
+│   └── web/                    # @whiteboard/web      — React 19 + Vite 6 + Tailwind v4 M3 工作台、Swarm 侧栏与 HUD
 ├── scripts/
-│   └── build-desktop.mjs       # 全自动前后端打包与桌面端编译脚本
+│   └── build-desktop.mjs       # 全自动前后端打包与独立桌面端编译脚本
 ├── AGENTS.md                   # 面向编码智能体的架构不变量与开发规范
-└── ROADMAP.md                  # 实机待修项与后续演进里程碑（autoloop 自动找活 · 飞书长连接拍板）
+├── ROADMAP.md                  # 演进里程碑规划
+└── LICENSE                     # MIT 开源协议
 ```
 
 > 按单会话挂载可选 stdio MCP 时，可将客户端指向 `packages/server/dist/cli-mcp.js`（开发态）或 `release/Whiteboard/resources/server/whiteboard-mcp.mjs`（桌面打包态），并通过 `WHITEBOARD_DB_PATH` 共享同一 SQLite WAL 库。详细工程约束见 **[AGENTS.md](./AGENTS.md)**，后续演进见 **[ROADMAP.md](./ROADMAP.md)**。
@@ -131,9 +162,17 @@ whiteboard/
 
 ## 致谢与灵感来源（Acknowledgements）
 
-白板的诞生站在两个极其优秀的开源项目肩膀之上，特此致以诚挚感谢：
+白板的设计与演进站在以下极其优秀的工具与开源项目肩膀之上，特此致以诚挚感谢：
 
+- **Antigravity Swarm（AGY Swarm）**  
+  感谢 **Antigravity Swarm** 在多智能体编排、主导人动态拆解工作组、按需并行调度专家池、蜂巢/流转协作视图与共享消息板范式上的深度启发与实践范本，白板的 Swarm 自动专家调度与右侧协作总览/图谱体系深受其影响。
 - **[jazzenchen/agent-hud-open](https://github.com/jazzenchen/agent-hud-open)（Agent HUD）**  
   感谢 Agent HUD 带来的屏幕边缘原生悬浮 HUD 交互范式、严苛的零滤镜 GPU 合成层动效准则、灵动的动态机器人角色（`<AgentBotAvatar>`）与配额环（`UsageRing`）视觉设计，以及跨客户端本机运行态观测的深厚工程积累。
 - **[KKKKhazix/agent-autoloop](https://github.com/KKKKhazix/agent-autoloop)（agent-autoloop）**  
   感谢 `agent-autoloop` 提出的 *「注意力最贵，默认安静；让你的命令行 Agent 在后台自己接活、自己跟进到底，平时不烦你，遇到拿不准的事才发卡片找你拍板」* 核心产品哲学，以及零全局 MCP 污染、宿主直驱子进程（含 ACP 桥接）与结构化回执回收的极简架构启发。
+
+---
+
+## 开源协议（License）
+
+本项目采用 **[MIT License](./LICENSE)** 开源协议，欢迎自由使用、修改与二次分发。
