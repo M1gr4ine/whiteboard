@@ -20,7 +20,6 @@ import {
   GitBranch,
   MoreHorizontal,
   PanelRight,
-  PictureInPicture2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -77,7 +76,6 @@ export interface GroupChatPaneProps {
   lastPulledEvent?: MemberPulledDeltaEvent | null;
   retractedUndoMap?: Record<number, number>;
   busyDemoAction?: DemoAction | null;
-  onEnterHudMode: () => void;
   onStopRun?: () => Promise<unknown> | void;
   onResumeRun?: () => Promise<unknown> | void;
   onRecoverRun?: () => Promise<unknown> | void;
@@ -120,7 +118,6 @@ export function GroupChatPane({
   lastPulledEvent,
   retractedUndoMap,
   busyDemoAction,
-  onEnterHudMode,
   onStopRun,
   onResumeRun,
   onRecoverRun,
@@ -213,7 +210,7 @@ export function GroupChatPane({
   );
 
   const specPost = useMemo(
-    () => sortedPosts.find((p) => p.kind === 'spec' || p.seq === 1) ?? null,
+    () => sortedPosts.find((p) => p.kind === 'spec') ?? null,
     [sortedPosts],
   );
 
@@ -722,22 +719,6 @@ export function GroupChatPane({
                 )}
               </button>
 
-              {/* Compact HUD Mode Toggle Button */}
-              <button
-                type="button"
-                data-testid="enter-hud-mode"
-                onClick={onEnterHudMode}
-                className="m3-interactive inline-flex h-8 items-center gap-1.5 rounded-[16px] px-3 text-[12.5px] font-medium"
-                style={{
-                  backgroundColor: 'var(--md-sys-color-secondary-container)',
-                  color: 'var(--md-sys-color-on-secondary-container)',
-                }}
-                title="切换至悬浮 HUD 模式"
-              >
-                <PictureInPicture2 size={14} />
-                <span>HUD</span>
-              </button>
-
               {/* Quiet Overflow Menu (`⋯`) only visible on explicit demo runs */}
               {onRunDemoAction && runDetail.run.originSurface === 'demo' ? (
                 <div ref={menuRef} className="relative">
@@ -1053,14 +1034,30 @@ export function GroupChatPane({
 
                   {streamPosts.length === 0 ? (
                     <div
-                      className="my-12 rounded-[20px] px-6 py-10 text-center text-[13.5px]"
+                      className="my-12 rounded-[20px] px-6 py-10 text-center"
                       style={{
                         backgroundColor:
                           'var(--md-sys-color-surface-container-low)',
                         color: 'var(--md-sys-color-on-surface-variant)',
                       }}
                     >
-                      会话已创建，等待成员发布第一条简报，或在下方发送消息。
+                      {sortedPosts.length === 0 ? (
+                        <div className="space-y-1.5">
+                          <div
+                            className="text-[15px] font-medium"
+                            style={{ color: 'var(--md-sys-color-on-surface)' }}
+                          >
+                            输入你的需求，开始协作
+                          </div>
+                          <p className="text-[13px] opacity-85">
+                            在下方直接描述目标与约束，成员会按「{preset.name}」流程响应，并自动为你概括会话标题。
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="text-[13.5px]">
+                          会话已创建，等待成员发布第一条简报，或在下方发送消息。
+                        </div>
+                      )}
                     </div>
                   ) : (
                     streamPosts.map((post, idx) => {
@@ -1124,6 +1121,7 @@ export function GroupChatPane({
             <ChatComposer
               runId={run.runId}
               isSwarm={isSwarm}
+              isEmptySession={sortedPosts.length === 0}
               members={members}
               roles={roles}
               supersedeTarget={supersedeTarget}

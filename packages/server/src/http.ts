@@ -39,8 +39,9 @@ import {
 import { excludeBoardDirectory, removeBoardMirror } from './drivers/mirror.js';
 import { AttachmentError, claimInboxAttachments, cleanInbox, cleanOrphanScopes, createAttachmentScope, listWorkspaceFiles, MAX_ATTACHMENT_BYTES, readUploadedAttachment, removeAttachmentScope, removeInboxAttachment, resolveDriverAttachments, storeUpload } from './attachments.js';
 import { parseClientKind, resolveDefaultWebDistDir } from './config.js';
+import { pickNativeFolder, type PickFolderOptions } from './folder-picker.js';
 
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '0.1.1';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const VALID_DEMO_ACTIONS = new Set<DemoAction>([
   'pull',
@@ -83,6 +84,7 @@ export interface HttpServerOptions {
   onRefreshUsage?: () => Promise<void> | void;
   onStopRun?: (runId: string) => Promise<void> | void;
   onRecoverRun?: (runId: string) => RecoverRunResponse;
+  onPickFolder?: (options?: PickFolderOptions) => Promise<string | null>;
   removeRunMirror?: typeof removeBoardMirror;
   onError?: (err: unknown) => void;
 }
@@ -798,6 +800,18 @@ export function createHttpServer(
             sendJson(req, res, 200, engine.deleteWorkflowPreset(presetId));
             return;
           }
+        }
+        if (method === 'POST' && pathname === '/api/workspaces/pick-folder') {
+          const body = await readJsonBody(req);
+          const title = typeof body.title === 'string' ? body.title : undefined;
+          const initialPath = typeof body.initialPath === 'string' ? body.initialPath : undefined;
+          const pickedPath = await (options.onPickFolder ?? pickNativeFolder)({ title, initialPath });
+          sendJson(req, res, 200, {
+            ok: true,
+            path: pickedPath,
+            cancelled: pickedPath === null,
+          });
+          return;
         }
         if (method === 'POST' && pathname === '/api/workspaces') {
           const body = await readJsonBody(req);

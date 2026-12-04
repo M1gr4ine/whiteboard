@@ -272,6 +272,8 @@ export interface BoardRun {
   projectId: string;
   workspaceCwd: string;
   title: string;
+  /** True while the run title is auto-generated and eligible for agent summarization */
+  titleAuto?: boolean;
   presetId: string;
   currentStageId: string | null;
   stageEpoch: number;
@@ -422,6 +424,8 @@ export interface RunSummaryCard {
   projectId: string;
   workspaceCwd: string;
   title: string;
+  /** True while the run title is auto-generated and eligible for agent summarization */
+  titleAuto?: boolean;
   presetId: string;
   presetName: string;
   workflowMode?: WorkflowMode;
@@ -545,7 +549,7 @@ export type BoardDeltaEvent =
       type: 'RunCreated';
       run: BoardRun;
       members: BoardRunMember[];
-      specPost: BoardPost;
+      specPost: BoardPost | null;
     })
   | (BoardDeltaBase & {
       type: 'PostCreated';

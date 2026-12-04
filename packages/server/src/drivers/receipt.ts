@@ -1,8 +1,8 @@
 import type { BoardAskUserRequest, BoardDecisionOption, BoardPostRequest, SwarmWorkGroup } from '@whiteboard/protocol';
 
 export type AgentReceipt =
-  | ({ action: 'post' } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan'>)
-  | ({ action: 'ask_user' } & Pick<BoardAskUserRequest, 'question' | 'whyAsking' | 'options'>);
+  | ({ action: 'post' } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan' | 'sessionTitle'>)
+  | ({ action: 'ask_user' } & Pick<BoardAskUserRequest, 'question' | 'whyAsking' | 'options' | 'sessionTitle'>);
 
 export interface ParsedAgentOutput { body: string; receipt: AgentReceipt }
 
@@ -51,19 +51,36 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
   catch { return fallback; }
   const body = rawText.slice(0, opening.index).trimEnd();
   if (data?.action === 'ask_user') {
-    const { question, whyAsking, options } = data;
+    const { question, whyAsking, options, sessionTitle } = data;
     if (typeof question !== 'string' || !question.trim() || typeof whyAsking !== 'string'
-        || !Array.isArray(options) || !options.length || !options.every(validOption)) return fallback;
-    return { body, receipt: { action: 'ask_user', question, whyAsking, options } };
+        || !Array.isArray(options) || !options.length || !options.every(validOption)
+        || (sessionTitle !== undefined && typeof sessionTitle !== 'string')) return fallback;
+    const cleanTitle = sessionTitle?.trim();
+    return { body, receipt: { action: 'ask_user', question, whyAsking, options, ...(cleanTitle ? { sessionTitle: cleanTitle } : {}) } };
   }
   if (data?.action !== 'post' && !(data?.action === undefined && typeof data?.statusTag === 'string')) return fallback;
-  const { kind = 'deliverable', statusTag, mentions, replyTo, summary, pullAckToken, swarmPlan: rawSwarmPlan } = data;
+  const { kind = 'deliverable', statusTag, mentions, replyTo, summary, pullAckToken, swarmPlan: rawSwarmPlan, sessionTitle } = data;
   if (!['note', 'deliverable', 'status'].includes(kind)
       || (statusTag !== undefined && !['done', 'approved', 'blocked', 'changes-requested'].includes(statusTag))
       || (mentions !== undefined && !(Array.isArray(mentions) && mentions.every(m => typeof m === 'string')))
       || (replyTo !== undefined && !(Number.isSafeInteger(replyTo) && replyTo > 0))
       || (summary != null && typeof summary !== 'string')
+      || (sessionTitle !== undefined && typeof sessionTitle !== 'string')
       || (pullAckToken !== undefined && typeof pullAckToken !== 'string')) return fallback;
   const swarmPlan = parseSwarmPlan(rawSwarmPlan);
-  return { body, receipt: { action: 'post', kind, statusTag, mentions, replyTo, summary: summary?.trim(), pullAckToken, ...(swarmPlan ? { swarmPlan } : {}) } };
+  const cleanTitle = sessionTitle?.trim();
+  return {
+    body,
+    receipt: {
+      action: 'post',
+      kind,
+      statusTag,
+      mentions,
+      replyTo,
+      summary: summary?.trim(),
+      pullAckToken,
+      ...(swarmPlan ? { swarmPlan } : {}),
+      ...(cleanTitle ? { sessionTitle: cleanTitle } : {}),
+    },
+  };
 }

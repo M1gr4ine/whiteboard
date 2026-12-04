@@ -368,6 +368,16 @@ export const whiteboardApi = {
     );
   },
 
+  pickFolder(initialPath?: string): Promise<{ ok: true; path: string | null; cancelled: boolean }> {
+    return requestJson<{ ok: true; path: string | null; cancelled: boolean }>(
+      '/api/workspaces/pick-folder',
+      {
+        method: 'POST',
+        body: JSON.stringify(initialPath ? { initialPath } : {}),
+      },
+    );
+  },
+
   createWorkspace(input: CreateWorkspaceRequest): Promise<WorkspaceMutationResponse> {
     return requestJson<WorkspaceMutationResponse>('/api/workspaces', {
       method: 'POST',

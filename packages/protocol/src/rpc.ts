@@ -112,8 +112,8 @@ export interface RoleOverrideSpec {
 }
 
 export interface BoardStartRunRequest {
-  title: string;
-  requirement: string;
+  title?: string;
+  requirement?: string;
   /** Project ID or workspace directory path */
   project?: string;
   presetId?: string;
@@ -129,7 +129,7 @@ export interface BoardStartRunRequest {
 export interface BoardStartRunResponse {
   ok: true;
   run: BoardRun;
-  specPost: BoardPost;
+  specPost: BoardPost | null;
   members: BoardRunMember[];
   preset: WorkflowPreset;
   idempotentReplay?: boolean;
@@ -212,6 +212,8 @@ export interface BoardPostRequest {
     goal: string;
     groups: SwarmWorkGroup[];
   };
+  /** Optional concise session title proposed by an agent for an auto-titled run */
+  sessionTitle?: string;
   attachments?: BoardAttachment[];
   /** Optional role override for HTTP/UI simulation (defaults to caller role or 'user') */
   asRoleId?: string;
@@ -289,6 +291,8 @@ export interface BoardAskUserRequest {
   freeformAllowed?: boolean;
   category?: BoardDecisionSpec['category'];
   targetRoleIds?: string[];
+  /** Optional concise session title proposed by an agent for an auto-titled run */
+  sessionTitle?: string;
   asRoleId?: string;
   callId?: string;
 }

@@ -88,7 +88,10 @@ export function SwarmOverviewTab({
   );
 
   const specPost = useMemo(
-    () => posts.find((p) => p.kind === 'spec' || p.seq === 1) ?? null,
+    () =>
+      posts.find((p) => p.kind === 'spec') ??
+      posts.find((p) => p.seq === 1 && p.authorRole === 'user') ??
+      null,
     [posts],
   );
   const specText = useMemo(
@@ -333,7 +336,9 @@ export function SwarmOverviewTab({
               <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                 {workingCount > 0
                   ? `${workingCount} 位成员正在拆解并推进任务…`
-                  : '等待主导人派发工作组'}
+                  : posts.length === 0
+                    ? '等待输入需求'
+                    : '等待主导人派发工作组'}
               </span>
             )}
           </span>

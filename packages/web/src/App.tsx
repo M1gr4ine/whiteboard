@@ -453,7 +453,6 @@ export function App() {
                   lastPulledEvent={activeRunLastPulled}
                   retractedUndoMap={state.retractedUndoMap}
                   busyDemoAction={state.busyDemoAction}
-                  onEnterHudMode={handleEnterHudMode}
                   onStopRun={() =>
                     updateRun(state.activeRunDetail!.run.runId, {
                       status: 'paused',

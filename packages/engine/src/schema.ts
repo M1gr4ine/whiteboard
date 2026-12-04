@@ -204,6 +204,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
     if (!runCols.has('pre_archive_status')) db.exec('ALTER TABLE board_runs ADD COLUMN pre_archive_status TEXT');
     if (!runCols.has('workflow_snapshot_json')) db.exec('ALTER TABLE board_runs ADD COLUMN workflow_snapshot_json TEXT');
     if (!runCols.has('swarm_plan_json')) db.exec('ALTER TABLE board_runs ADD COLUMN swarm_plan_json TEXT');
+    if (!runCols.has('title_auto')) db.exec('ALTER TABLE board_runs ADD COLUMN title_auto INTEGER NOT NULL DEFAULT 0');
 
     const presetCols = new Set((db.prepare('PRAGMA table_info(board_workflow_presets)').all() as {name: string}[]).map(c => c.name));
     if (!presetCols.has('mode')) db.exec(`ALTER TABLE board_workflow_presets ADD COLUMN mode TEXT NOT NULL DEFAULT 'pipeline'`);

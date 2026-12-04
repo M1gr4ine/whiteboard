@@ -81,6 +81,7 @@ interface RunRow {
   unread: number;
   pre_archive_status: RunStatus | null;
   swarm_plan_json: string | null;
+  title_auto?: number;
 }
 
 interface PostRow {
@@ -237,6 +238,7 @@ function mapRunRow(row: RunRow): BoardRun {
     projectId: row.project_id,
     workspaceCwd: row.workspace_cwd,
     title: row.title,
+    titleAuto: Boolean(row.title_auto),
     presetId: row.preset_id,
     currentStageId: row.current_stage_id,
     stageEpoch: row.stage_epoch,
@@ -917,17 +919,18 @@ export class BoardStore {
     this.db
       .prepare(
         `INSERT INTO board_runs (
-           run_id, project_id, workspace_cwd, title, preset_id,
+           run_id, project_id, workspace_cwd, title, title_auto, preset_id,
            current_stage_id, stage_epoch, stage_started_seq, status, origin_surface,
            parent_run_id, next_seq, autonomous_wakes_since_user,
            max_autonomous_turns, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         run.runId,
         run.projectId,
         run.workspaceCwd,
         run.title,
+        run.titleAuto ? 1 : 0,
         run.presetId,
         run.currentStageId,
         run.stageEpoch,
@@ -1027,6 +1030,7 @@ export class BoardStore {
       autonomousWakesSinceUser: number;
       updatedAtMs: number;
       title: string;
+      titleAuto: boolean;
       pinned: boolean;
       unread: boolean;
       preArchiveStatus: RunStatus | null;
@@ -1037,6 +1041,7 @@ export class BoardStore {
     const params: SQLInputValue[] = [];
 
     if (patch.title !== undefined) { sets.push('title = ?'); params.push(patch.title); }
+    if (patch.titleAuto !== undefined) { sets.push('title_auto = ?'); params.push(patch.titleAuto ? 1 : 0); }
     if (patch.pinned !== undefined) { sets.push('pinned = ?'); params.push(patch.pinned ? 1 : 0); }
     if (patch.unread !== undefined) { sets.push('unread = ?'); params.push(patch.unread ? 1 : 0); }
     if (patch.preArchiveStatus !== undefined) { sets.push('pre_archive_status = ?'); params.push(patch.preArchiveStatus); }

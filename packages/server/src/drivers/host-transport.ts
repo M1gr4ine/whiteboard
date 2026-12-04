@@ -220,7 +220,11 @@ export class HostAgentTransport implements DoorbellTransport {
     const intro = p.isLazySpawn
       ? initialPrompt(p, snapshot, this.engine.store.listRoleProfiles(true))
       : `继续 @${p.roleId} 的工作。完整看板：${snapshot.file}`;
+    const autoTitleHint = run.titleAuto
+      ? ['当前会话尚未命名，请在末尾 whiteboard-receipt 的 JSON 中额外提供 "sessionTitle" 字段，用 4-16 个字简洁概括用户需求作为会话标题（不要带标点或前缀）。']
+      : [];
     const input = await turnInput(p, [intro, ...(p.isLazySpawn ? ['详细依据写入正文。长帖在末尾的 whiteboard-receipt 围栏中用 summary 写一到两句人类简报（最多 280 字）。回复指定帖子可带 replyTo。'] : []),
+      ...autoTitleHint,
       `当前阶段：${stage?.title ?? run.status}（epoch ${run.stageEpoch}）`,
       sentPosts.length ? '本轮相关看板消息：' : '当前没有新的相关帖子。请接续本岗位已有任务，所需历史可查阅完整看板。'], sentPosts);
     const request = { ...settings, sessionId, ...input };
@@ -304,13 +308,15 @@ export class HostAgentTransport implements DoorbellTransport {
       }
       if (receipt.action === 'ask_user') {
         const whyAsking = [body, receipt.whyAsking].filter(Boolean).join('\n\n');
-        this.engine.askUser({ ...identity, question: receipt.question, whyAsking, options: receipt.options }, caller);
+        this.engine.askUser({ ...identity, question: receipt.question, whyAsking, options: receipt.options,
+          ...(receipt.sessionTitle ? { sessionTitle: receipt.sessionTitle } : {}) }, caller);
         return turn.tokensTotal;
       }
-      const { kind, statusTag, mentions, replyTo, summary, swarmPlan } = receipt;
+      const { kind, statusTag, mentions, replyTo, summary, swarmPlan, sessionTitle } = receipt;
       const text = body.trim() ? body : statusTag ? `已提交 ${statusTag} 回执。` : '已提交回执。';
       const result = this.engine.post({ ...identity, text, kind, statusTag, mentions, replyTo, summary,
         ...(swarmPlan ? { swarmPlan } : {}),
+        ...(sessionTitle ? { sessionTitle } : {}),
         expectedStageEpoch: epoch, pullAckToken: reviewedToken === receipt.pullAckToken ? reviewedToken : undefined }, caller);
       if (result.posted) return turn.tokensTotal;
       if (result.code !== 'UNREAD_BOARD_UPDATES' || attempt > 0) throw new Error(`${result.code}: ${result.message}`);

@@ -94,6 +94,7 @@ function findActiveAtTrigger(
 export interface ChatComposerProps {
   runId: string;
   isSwarm?: boolean;
+  isEmptySession?: boolean;
   members: BoardRunMember[];
   roles: RoleProfile[];
   supersedeTarget: BoardPost | null;
@@ -112,6 +113,7 @@ export interface ChatComposerProps {
 export function ChatComposer({
   runId,
   isSwarm = false,
+  isEmptySession = false,
   members,
   roles,
   supersedeTarget,
@@ -176,6 +178,15 @@ export function ChatComposer({
       setPreviewItem(null);
     }
   }, [runId]);
+
+  // Auto-focus composer when entering a freshly created empty session
+  useEffect(() => {
+    if (!isEmptySession) return;
+    const frame = window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [runId, isEmptySession]);
 
   useEffect(() => {
     if (!pendingMention || pendingMention.nonce === lastMentionNonceRef.current) {
@@ -1222,7 +1233,9 @@ export function ChatComposer({
             placeholder={
               supersedeTarget
                 ? '输入更新后的简报内容…'
-                : '输入消息，@ 提及成员或文件，支持粘贴/拖拽图片…'
+                : isEmptySession
+                  ? '描述你的需求，Enter 发送（支持 @提及成员或文件、粘贴/拖拽图片）…'
+                  : '输入消息，@ 提及成员或文件，支持粘贴/拖拽图片…'
             }
             className="wb-plain-input max-h-34 min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
             style={{

@@ -473,7 +473,10 @@ export function useWhiteboard() {
       if (res.ok) {
         selectedRunIdRef.current = res.run.runId;
         setSelectedRunIdState(res.run.runId);
-        showToast(`已新建「${res.run.title}」`, 'emerald');
+        showToast(
+          res.run.titleAuto ? '已新建会话，直接输入需求即可开始' : `已新建「${res.run.title}」`,
+          'emerald',
+        );
         await refreshAll(res.run.runId);
       }
       return res;

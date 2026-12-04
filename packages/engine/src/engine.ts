@@ -166,13 +166,55 @@ export function validateAttachments(attachments: BoardAttachment[] | undefined):
   }
 }
 
+const DEFAULT_NEW_SESSION_TITLE = '新会话';
+
+function normalizeSessionTitle(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .split(/\r?\n/)[0]
+    .replace(/^[\s"'`“”‘’《》【】「」\[\]#\-*•]+/, '')
+    .replace(/[\s"'`“”‘’《》【】「」\[\]。，、！？!?,.;:：；]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.length > 48 ? `${cleaned.slice(0, 48).trim()}…` : cleaned;
+}
+
+function deriveFallbackSessionTitle(
+  text: string | undefined,
+  attachments?: BoardAttachment[],
+): string {
+  const firstLine = (text ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (firstLine) {
+    const stripped = firstLine
+      .replace(/^(?:@[a-z0-9][a-z0-9_-]*\s+)+/i, '')
+      .replace(/^[#>*\-•\d.)\s]+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const candidate = stripped || firstLine.replace(/\s+/g, ' ').trim();
+    if (candidate) {
+      return candidate.length > 28 ? `${candidate.slice(0, 28).trim()}…` : candidate;
+    }
+  }
+  const firstAttachment = attachments?.[0]?.label?.trim();
+  if (firstAttachment) {
+    return firstAttachment.length > 28
+      ? `${firstAttachment.slice(0, 28).trim()}…`
+      : firstAttachment;
+  }
+  return DEFAULT_NEW_SESSION_TITLE;
+}
+
 function validateStartRun(req: BoardStartRunRequest): void {
-  if (typeof req.title !== 'string' || !req.title.trim()) {
-    throw new BoardEngineError('INVALID_ARGUMENT', 'title is required');
+  if (req.title !== undefined && typeof req.title !== 'string') {
+    throw new BoardEngineError('INVALID_ARGUMENT', 'title must be a string');
   }
   validateAttachments(req.attachments);
-  if (typeof req.requirement !== 'string' || (!req.requirement.trim() && !req.attachments?.length)) {
-    throw new BoardEngineError('INVALID_ARGUMENT', 'requirement or attachments are required');
+  if (req.requirement !== undefined && typeof req.requirement !== 'string') {
+    throw new BoardEngineError('INVALID_ARGUMENT', 'requirement must be a string');
   }
 }
 
@@ -184,7 +226,7 @@ function normalizeReasoningEffort(value: string | null | undefined): string | nu
 
 function startRunParamsHash(req: BoardStartRunRequest): string {
   return hashCallParams({
-    title: req.title.trim(), requirement: req.requirement.trim(), project: req.project ?? null,
+    title: (req.title ?? '').trim(), requirement: (req.requirement ?? '').trim(), project: req.project ?? null,
     presetId: req.presetId ?? 'full-delivery', rolesOverride: req.rolesOverride ?? null,
     bindCallerAs: req.bindCallerAs ?? null, originSurface: req.originSurface ?? null,
     parentRunId: req.parentRunId ?? null, attachments: req.attachments ?? [],
@@ -199,6 +241,9 @@ function validatePost(req: BoardPostRequest): void {
   if (req.summary != null && (typeof req.summary !== 'string' || req.summary.length > 280)) {
     throw new BoardEngineError('INVALID_ARGUMENT', 'summary must be at most 280 characters');
   }
+  if (req.sessionTitle !== undefined && typeof req.sessionTitle !== 'string') {
+    throw new BoardEngineError('INVALID_ARGUMENT', 'sessionTitle must be a string');
+  }
   if ((req.statusTag === 'done' || req.statusTag === 'approved') && !req.callId?.trim()) {
     throw new BoardEngineError('CALL_ID_REQUIRED', 'Completing a stage requires a stable callId');
   }
@@ -208,6 +253,7 @@ function postParamsHash(req: BoardPostRequest, runId: string): string {
   return hashCallParams({
     runId, attachments: req.attachments ?? [], text: req.text.trim(),
     ...(req.summary != null ? { summary: req.summary } : {}),
+    ...(req.sessionTitle !== undefined ? { sessionTitle: req.sessionTitle } : {}),
     kind: req.kind ?? 'deliverable', statusTag: req.statusTag ?? null,
     mentions: req.mentions ?? null, replyTo: req.replyTo ?? null,
     supersedes: req.supersedes ?? null, ttlMs: req.ttlMs ?? null,
@@ -498,7 +544,7 @@ export class BoardEngine {
               stageStartedSeq: Math.max(0, current.nextSeq - 1),
             }
           : {}),
-        ...(req.title !== undefined ? {title: req.title.trim()} : {}),
+        ...(req.title !== undefined ? {title: req.title.trim(), titleAuto: false} : {}),
         ...(req.pinned !== undefined ? {pinned: req.pinned} : {}),
         ...(req.unread !== undefined ? {unread: req.unread} : {})});
       const globalRevision = this.store.nextGlobalRevision();
@@ -710,12 +756,22 @@ export class BoardEngine {
       const runId = allocatedRunId ?? `run_${crypto.randomBytes(6).toString('hex')}`;
       const firstStage = preset.stages[0] ?? null;
       const globalRevision = this.store.nextGlobalRevision();
+      const cleanTitle = (req.title ?? '').trim();
+      const cleanRequirement = (req.requirement ?? '').trim();
+      const hasInitialSpec = Boolean(cleanRequirement || req.attachments?.length);
+      const titleAuto = !cleanTitle;
+      const resolvedTitle =
+        cleanTitle ||
+        (hasInitialSpec
+          ? deriveFallbackSessionTitle(cleanRequirement, req.attachments)
+          : DEFAULT_NEW_SESSION_TITLE);
 
       const run: BoardRun = {
         runId,
         projectId: project.projectId,
         workspaceCwd: project.workspaceCwd,
-        title: req.title.trim(),
+        title: resolvedTitle,
+        titleAuto,
         presetId: preset.presetId,
         currentStageId: firstStage?.id ?? null,
         stageEpoch: 1,
@@ -725,7 +781,7 @@ export class BoardEngine {
           req.originSurface ??
           (caller?.client ? `mcp:${caller.client}` : 'hub_sheet'),
         parentRunId: req.parentRunId ?? null,
-        nextSeq: 2,
+        nextSeq: hasInitialSpec ? 2 : 1,
         autonomousWakesSinceUser: 0,
         maxAutonomousTurns: preset.maxAutonomousTurns,
         createdAtMs: nowMs,
@@ -779,15 +835,15 @@ export class BoardEngine {
           effectiveSandboxMode: override?.sandboxMode ?? profile?.sandboxMode ?? null,
           workspaceCwd: project.workspaceCwd,
           materialization: isBoundCaller ? 'bound' : 'standby',
-          lastPulledSeq: isBoundCaller ? 1 : 0,
+          lastPulledSeq: isBoundCaller && hasInitialSpec ? 1 : 0,
           pointPulledSeqs: [],
-          doorbellSeq: isBoundCaller ? 1 : 0,
+          doorbellSeq: isBoundCaller && hasInitialSpec ? 1 : 0,
           spawnRequestId: null,
           tokensTotal: 0,
           costMicrosUsd: 0,
           statusReason: null,
           sessionState: isBoundCaller ? 'working' : 'offline',
-          currentActivity: isBoundCaller ? '已绑定需求规格 #1' : null,
+          currentActivity: isBoundCaller ? (hasInitialSpec ? '已绑定需求规格 #1' : '已就绪，等待需求') : null,
           contextUsagePct: isBoundCaller ? 12 : 0,
           updatedAtMs: nowMs,
         };
@@ -814,60 +870,66 @@ export class BoardEngine {
         this.store.insertMember(member);
       }
 
-      const specAuthorRole =
-        req.bindCallerAs ??
-        (caller?.roleId && caller.roleId !== 'user' ? caller.roleId : 'user');
-      const specAuthorKey = caller?.participantKey ?? 'user';
+      let specPost: BoardPost | null = null;
+      if (hasInitialSpec) {
+        const specAuthorRole =
+          req.bindCallerAs ??
+          (caller?.roleId && caller.roleId !== 'user' ? caller.roleId : 'user');
+        const specAuthorKey = caller?.participantKey ?? 'user';
 
-      const specStored: StoredBoardPost = {
-        runId,
-        seq: 1,
-        globalRevision,
-        stageEpoch: 1,
-        rootSeq: 1,
-        replyToSeq: null,
-        supersedesSeq: null,
-        supersededBySeq: null,
-        authorRole: specAuthorRole,
-        authorKey: specAuthorKey,
-        body: req.requirement.trim(),
-        mentions: ['at-all'],
-        kind: 'spec',
-        statusTag: null,
-        decision: null,
-        attachments: req.attachments ?? [],
-        status: 'active',
-        priorStatus: null,
-        retractedAtMs: null,
-        expiresAtMs: null,
-        expireAfterStageId: null,
-        expireAfterStageEpoch: null,
-        callId: req.callId ?? null,
-        createdAtMs: nowMs,
-        updatedAtMs: nowMs,
-      };
-      this.store.insertPost(specStored);
-      run.unread = specAuthorRole !== 'user';
-      run.pinned = false;
+        const specStored: StoredBoardPost = {
+          runId,
+          seq: 1,
+          globalRevision,
+          stageEpoch: 1,
+          rootSeq: 1,
+          replyToSeq: null,
+          supersedesSeq: null,
+          supersededBySeq: null,
+          authorRole: specAuthorRole,
+          authorKey: specAuthorKey,
+          body: cleanRequirement,
+          mentions: ['at-all'],
+          kind: 'spec',
+          statusTag: null,
+          decision: null,
+          attachments: req.attachments ?? [],
+          status: 'active',
+          priorStatus: null,
+          retractedAtMs: null,
+          expiresAtMs: null,
+          expireAfterStageId: null,
+          expireAfterStageEpoch: null,
+          callId: req.callId ?? null,
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+        };
+        this.store.insertPost(specStored);
+        run.unread = specAuthorRole !== 'user';
+        run.pinned = false;
 
-      const analysis = analyzeSupersedeChains([specStored]);
-      const specPost = enrichPostForView(specStored, enrolledMembers, analysis);
+        const analysis = analyzeSupersedeChains([specStored]);
+        specPost = enrichPostForView(specStored, enrolledMembers, analysis);
 
-      if (firstStage) {
-        const enrolledSet = new Set(enrolledMembers.map((m) => m.roleId));
-        if (resolvedPreset.mode === 'swarm') {
-          const coordinator = resolveSwarmCoordinatorRoleId(resolvedPreset, enrolledMembers);
-          const targets =
-            coordinator && enrolledSet.has(coordinator) && coordinator !== req.bindCallerAs
-              ? [coordinator]
-              : [];
-          startupRecords = this.queueDoorbells(run, targets, 1, false);
-        } else {
-          const targets = firstStage.roleIds.filter(
-            (r) => enrolledSet.has(r) && r !== req.bindCallerAs,
-          );
-          startupRecords = this.queueDoorbells(run, targets, 1, false);
+        if (firstStage) {
+          const enrolledSet = new Set(enrolledMembers.map((m) => m.roleId));
+          if (resolvedPreset.mode === 'swarm') {
+            const coordinator = resolveSwarmCoordinatorRoleId(resolvedPreset, enrolledMembers);
+            const targets =
+              coordinator && enrolledSet.has(coordinator) && coordinator !== req.bindCallerAs
+                ? [coordinator]
+                : [];
+            startupRecords = this.queueDoorbells(run, targets, 1, false);
+          } else {
+            const targets = firstStage.roleIds.filter(
+              (r) => enrolledSet.has(r) && r !== req.bindCallerAs,
+            );
+            startupRecords = this.queueDoorbells(run, targets, 1, false);
+          }
         }
+      } else {
+        run.unread = false;
+        run.pinned = false;
       }
 
       committedEvents.push(
@@ -913,7 +975,7 @@ export class BoardEngine {
         this.emit(ev);
       }
 
-      if (startupRecords.length > 0) {
+      if (startupRecords.length > 0 && txResult.response.specPost) {
         this.dispatchDoorbells(
           txResult.response.run.runId,
           startupRecords,
@@ -1362,6 +1424,18 @@ export class BoardEngine {
               nowMs,
             )
           : null;
+      const autoTitlePatch = (() => {
+        if (!run.titleAuto) return null;
+        if (authorRole === 'user' && rawPosts.length === 0) {
+          const fallbackTitle = deriveFallbackSessionTitle(req.text, req.attachments);
+          return fallbackTitle !== run.title ? { title: fallbackTitle } : null;
+        }
+        if (authorRole !== 'user' && req.sessionTitle) {
+          const proposed = normalizeSessionTitle(req.sessionTitle);
+          if (proposed) return { title: proposed, titleAuto: false };
+        }
+        return null;
+      })();
       run = this.store.updateRun(runId, {
         nextSeq: seq + 1, unread: authorRole !== 'user',
         ...(authorRole === 'user' ? { autonomousWakesSinceUser: 0 } : {}),
@@ -1374,6 +1448,7 @@ export class BoardEngine {
             }
           : {}),
         ...(nextSwarmPlan ? { swarmPlan: nextSwarmPlan } : {}),
+        ...(autoTitlePatch ?? {}),
         updatedAtMs: nowMs,
       });
 
@@ -1766,7 +1841,7 @@ export class BoardEngine {
           stageEpoch: run.stageEpoch, stageStartedSeq: run.stageStartedSeq, runStatus: run.status,
         }, nowMs));
       }
-      if (previouslyUnread !== run.unread || nextSwarmPlan !== null || reopenedFromCompleted) {
+      if (previouslyUnread !== run.unread || nextSwarmPlan !== null || reopenedFromCompleted || autoTitlePatch !== null) {
         committedEvents.push(this.store.appendChange(runId, { type: 'RunUpdated', runId, run,
           globalRevision: this.store.getGlobalRevision(), timestampMs: nowMs }, nowMs));
       }
@@ -1863,6 +1938,10 @@ export class BoardEngine {
       );
     }
 
+    if (req.sessionTitle !== undefined && typeof req.sessionTitle !== 'string') {
+      throw new BoardEngineError('INVALID_ARGUMENT', 'sessionTitle must be a string');
+    }
+
     const whyAsking = typeof req.whyAsking === 'string' ? req.whyAsking.trim() : '';
     const principal = resolvePrincipal(caller, req.asRoleId);
     const runId = this.resolveMutationRun(req, caller, principal, 'board_ask_user');
@@ -1876,6 +1955,7 @@ export class BoardEngine {
       freeformAllowed: req.freeformAllowed ?? true,
       category: req.category ?? 'ambiguity',
       targetRoleIds: req.targetRoleIds,
+      ...(req.sessionTitle !== undefined ? { sessionTitle: req.sessionTitle } : {}),
       asRoleId: req.asRoleId ?? null,
     });
 
@@ -1937,11 +2017,19 @@ export class BoardEngine {
       };
 
       const nextStatus = 'waiting_decision' as const;
+      const askTitlePatch =
+        run.titleAuto && authorRole !== 'user' && req.sessionTitle
+          ? (() => {
+              const proposed = normalizeSessionTitle(req.sessionTitle);
+              return proposed ? { title: proposed, titleAuto: false } : null;
+            })()
+          : null;
 
       const updatedRun = this.store.updateRun(runId, {
         nextSeq: seq + 1,
         status: nextStatus,
         unread: authorRole !== 'user',
+        ...(askTitlePatch ?? {}),
         updatedAtMs: nowMs,
       });
 
@@ -1981,7 +2069,7 @@ export class BoardEngine {
       const decision: ActiveDecision = {
         decisionId,
         runId,
-        runTitle: run.title,
+        runTitle: updatedRun.title,
         projectId: run.projectId,
         seq,
         authorRole,
@@ -3612,6 +3700,7 @@ export class BoardEngine {
         projectId: run.projectId,
         workspaceCwd: run.workspaceCwd,
         title: run.title,
+        titleAuto: run.titleAuto,
         pinned: run.pinned,
         unread: run.unread,
         preArchiveStatus: run.preArchiveStatus,
