@@ -832,7 +832,7 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
     };
 
     this.callHost('ui/initialize', {
-      appInfo: { name: 'Whiteboard', version: '0.1.1' },
+      appInfo: { name: 'Whiteboard', version: '0.2.0' },
       appCapabilities: {},
       protocolVersion: '2026-01-26',
     })

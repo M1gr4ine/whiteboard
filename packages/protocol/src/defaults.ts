@@ -90,6 +90,32 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
   },
 ];
 
+const swarmPreset: WorkflowPreset = {
+  presetId: 'swarm-auto',
+  name: '主导人智能编排 (Swarm)',
+  description: '你只需维护角色与擅长内容：主导人自动拆解目标、按需并行调度对应专家（含审查与测试验收）、实时更新任务组看板并汇总交付',
+  builtin: true,
+  mode: 'swarm',
+  coordinatorRoleId: 'tech-lead',
+  includeAllEnabledRoles: true,
+  maxAutonomousTurns: 0,
+  stages: [
+    {
+      id: 'swarm-collab',
+      title: 'Swarm 智能编排',
+      description: '主导人根据各角色擅长方向动态拆解工作组、并行派发并收敛验收',
+      roleIds: [
+        'tech-lead',
+        'backend',
+        'frontend',
+        'reviewer',
+        'investigator',
+      ],
+      handoff: 'user_gate',
+    },
+  ],
+};
+
 export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
   {
     presetId: 'full-delivery',
@@ -194,30 +220,13 @@ export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
       },
     ],
   },
+  swarmPreset,
   {
-    presetId: 'swarm-auto',
-    name: '主导人智能编排 (Swarm)',
-    description: '你只需维护角色与擅长内容：主导人自动拆解目标、按需并行调度对应专家（含审查与测试验收）、实时更新任务组看板并汇总交付',
-    builtin: true,
-    mode: 'swarm',
-    coordinatorRoleId: 'tech-lead',
-    includeAllEnabledRoles: true,
-    maxAutonomousTurns: 0,
-    stages: [
-      {
-        id: 'swarm-collab',
-        title: 'Swarm 智能编排',
-        description: '主导人根据各角色擅长方向动态拆解工作组、并行派发并收敛验收',
-        roleIds: [
-          'tech-lead',
-          'backend',
-          'frontend',
-          'reviewer',
-          'investigator',
-        ],
-        handoff: 'user_gate',
-      },
-    ],
+    ...swarmPreset,
+    presetId: 'swarm-budget-12',
+    name: 'Swarm 编排（12 轮预算）',
+    description: '每 12 次自主唤醒由用户决定是否继续。日常协调建议使用 medium，常规审查使用 high，复杂难题可手动提高思考档位。',
+    maxAutonomousTurns: 12,
   },
 ];
 
@@ -462,6 +471,7 @@ export function extractMentions(text: string, explicitMentions?: string[]): stri
     for (const token of explicitMentions) {
       addToken(token);
     }
+    return [...result];
   }
 
   // Examples in Markdown are documentation; only mentions in prose route work.

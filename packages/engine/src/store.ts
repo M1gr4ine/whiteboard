@@ -48,7 +48,8 @@ export interface OutboxRecord {
   runId: string;
   roleId: string;
   targetSeq: number;
-  kind: 'doorbell' | 'spawn' | 'decision_resume' | 'manual_retry' | 'edit_redelivery';
+  triggerSeqs: number[] | null;
+  kind: 'doorbell' | 'spawn' | 'decision_resume' | 'manual_retry' | 'edit_redelivery' | 'stage_handoff';
   payloadText: string;
   status: DoorbellOutboxStatus;
   leaseUntilMs: number | null;
@@ -101,6 +102,7 @@ interface PostRow {
   body: string;
   summary: string | null;
   mentions_json: string;
+  explicit_mentions: number;
   kind: string;
   status_tag: string | null;
   decision_json: string | null;
@@ -190,6 +192,7 @@ interface OutboxRow {
   run_id: string;
   role_id: string;
   target_seq: number;
+  trigger_seqs_json: string | null;
   kind: string;
   payload_text: string;
   status: string;
@@ -279,6 +282,7 @@ function mapPostRow(row: PostRow): StoredBoardPost {
     body: row.body,
     summary: row.summary,
     mentions: safeJsonParse<string[]>(row.mentions_json, []),
+    ...(row.explicit_mentions ? { explicitMentions: true } : {}),
     kind: row.kind as PostKind,
     statusTag: (row.status_tag as StatusTag | null) ?? null,
     decision: safeJsonParse<BoardDecisionSpec | null>(row.decision_json, null),
@@ -305,11 +309,14 @@ const liveNoticePost = `p.status IN ('active', 'edited') AND p.superseded_by_seq
   AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?)
   AND (p.expire_after_stage_id IS NULL OR (r.status NOT IN ('completed', 'archived')
     AND (p.expire_after_stage_epoch IS NULL OR r.stage_epoch <= p.expire_after_stage_epoch)))`;
+// Stage ownership survives expiration of the post that advanced the Pipeline.
+const liveExternalNotice = `CASE WHEN o.kind='stage_handoff' THEN
+  r.stage_started_seq=o.target_seq AND r.status NOT IN ('completed','archived') ELSE ${liveNoticePost} END`;
 const memberColumns = `m.*, (SELECT MAX(o.target_seq) FROM board_doorbell_outbox o
   JOIN board_posts p ON p.run_id=o.run_id AND p.seq=o.target_seq
   JOIN board_runs r ON r.run_id=o.run_id
   WHERE o.run_id=m.run_id AND o.role_id=m.role_id AND o.status='awaiting_external'
-    AND ${liveNoticePost}) AS awaiting_external_seq`;
+    AND (${liveExternalNotice})) AS awaiting_external_seq`;
 
 function mapMemberRow(row: MemberRow): StoredBoardMember {
   return {
@@ -394,6 +401,7 @@ function mapOutboxRow(row: OutboxRow): OutboxRecord {
     runId: row.run_id,
     roleId: row.role_id,
     targetSeq: row.target_seq,
+    triggerSeqs: row.trigger_seqs_json ? JSON.parse(row.trigger_seqs_json) as number[] : null,
     kind: row.kind as OutboxRecord['kind'],
     payloadText: row.payload_text,
     status: row.status as OutboxRecord['status'],
@@ -662,15 +670,29 @@ export class BoardStore {
     payloadText: string;
     nowMs: number;
     countTowardAutonomousBudget?: boolean;
+    batch?: boolean;
   }): OutboxRecord {
+    if (record.batch) {
+      const pending = this.db.prepare(`SELECT * FROM board_doorbell_outbox WHERE run_id=? AND role_id=?
+        AND status='pending' AND batch_sealed=0 AND kind IN ('spawn','doorbell') ORDER BY created_at_ms,rowid LIMIT 1`)
+        .get(record.runId, record.roleId) as unknown as OutboxRow | undefined;
+      if (pending) {
+        const prior = mapOutboxRow(pending);
+        const seqs = [...new Set([...(prior.triggerSeqs ?? [prior.targetSeq]), record.targetSeq])];
+        this.db.prepare(`UPDATE board_doorbell_outbox SET trigger_seqs_json=?, target_seq=MAX(target_seq,?),
+          payload_text=?, count_toward_autonomous_budget=MIN(count_toward_autonomous_budget,?) WHERE event_id=?`)
+          .run(JSON.stringify(seqs), record.targetSeq, record.payloadText, Number(record.countTowardAutonomousBudget !== false), prior.eventId);
+        return this.getOutboxRecord(prior.eventId)!;
+      }
+    }
     const eventId =
       record.eventId ?? `obx_${crypto.randomBytes(8).toString('hex')}`;
     this.db
       .prepare(
         `INSERT INTO board_doorbell_outbox (
            event_id, run_id, role_id, target_seq, kind, payload_text,
-           status, lease_until_ms, created_at_ms, delivered_at_ms, count_toward_autonomous_budget
-         ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, ?)`,
+           status, lease_until_ms, created_at_ms, delivered_at_ms, count_toward_autonomous_budget, trigger_seqs_json
+         ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, ?, ?)`,
       )
       .run(
         eventId,
@@ -681,8 +703,62 @@ export class BoardStore {
         record.payloadText,
         record.nowMs,
         (record.countTowardAutonomousBudget ?? record.kind !== 'decision_resume') ? 1 : 0,
+        record.batch ? JSON.stringify([record.targetSeq]) : null,
       );
     return this.getOutboxRecord(eventId)!;
+  }
+
+  clearSwarmWait(runId: string): boolean {
+    return this.db.prepare('DELETE FROM board_swarm_wait WHERE run_id=?').run(runId).changes > 0;
+  }
+
+  heldCompletionSeqs(runId: string, roleId: string, seqs: number[], now: number): number[] {
+    // An earlier job's report may wait in the inbox without satisfying the current assignment.
+    const rows = this.db.prepare(`SELECT reply.seq FROM board_swarm_wait w
+      JOIN board_posts p ON p.run_id=w.run_id AND p.seq=w.dispatch_seq
+      JOIN board_runs r ON r.run_id=w.run_id AND r.stage_epoch=w.stage_epoch
+      JOIN board_posts reply ON reply.run_id=w.run_id AND reply.author_role=w.role_id
+        AND reply.stage_epoch=w.stage_epoch AND reply.seq>w.dispatch_seq
+      JOIN json_each(?) reason ON reason.value=reply.seq
+      WHERE w.run_id=? AND w.coordinator=? AND ${liveNoticePost}
+        AND reply.status_tag IN ('done','approved')`)
+      .all(JSON.stringify(seqs), runId, roleId, now);
+    return rows.map(row => Number(row.seq));
+  }
+
+  batchCostsTurn(runId: string, seqs: number[]): boolean {
+    // A live user instruction or initial spec makes its combined wake budget-exempt.
+    return !this.db.prepare(`SELECT 1 FROM json_each(?) reason JOIN board_posts p ON p.run_id=? AND p.seq=reason.value
+      WHERE p.author_role='user' OR (p.seq=1 AND p.kind='spec') LIMIT 1`).get(JSON.stringify(seqs), runId);
+  }
+
+  promptStillCurrent(runId: string, member: StoredBoardMember, posts: ReadonlyArray<{ seq: number; globalRevision: number }>, now: number): boolean {
+    const revisions = posts.map(post => [post.seq, post.globalRevision]);
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM json_each(?) item
+      JOIN board_posts p ON p.run_id=? AND p.seq=json_extract(item.value,'$[0]')
+      JOIN board_runs r ON r.run_id=p.run_id
+      WHERE p.global_revision=json_extract(item.value,'$[1]') AND ${liveNoticePost}
+        AND p.seq>? AND p.seq NOT IN (SELECT value FROM json_each(?))`)
+      .get(JSON.stringify(revisions), runId, now, member.lastPulledSeq, JSON.stringify(member.pointPulledSeqs));
+    return row?.n === posts.length;
+  }
+
+  liveTriggerSeqs(record: OutboxRecord, member: StoredBoardMember, now: number,
+    isStillTargeted?: (record: OutboxRecord, seq: number) => boolean): number[] {
+    if (record.kind === 'manual_retry' || (record.kind === 'decision_resume' && member.executionMode !== 'external')) return [record.targetSeq];
+    if (record.kind === 'stage_handoff') {
+      return this.getRun(record.runId)?.stageStartedSeq === record.targetSeq ? [record.targetSeq] : [];
+    }
+    const seqs = record.triggerSeqs ?? [record.targetSeq];
+    const rows = this.db.prepare(`SELECT reason.value AS seq, p.status FROM json_each(?) reason
+      JOIN board_runs r ON r.run_id=?
+      JOIN board_posts p ON p.run_id=r.run_id AND p.seq=reason.value
+      WHERE reason.value>? AND reason.value NOT IN (SELECT value FROM json_each(?))
+        AND ${liveNoticePost}
+      ORDER BY reason.value`).all(JSON.stringify(seqs), record.runId, member.lastPulledSeq,
+        JSON.stringify(member.pointPulledSeqs), now);
+    return rows.filter(row => row.status !== 'edited' || record.kind === 'decision_resume' || isStillTargeted?.(record, Number(row.seq)) !== false)
+      .map(row => Number(row.seq));
   }
 
   getOutboxRecord(eventId: string): OutboxRecord | null {
@@ -768,7 +844,7 @@ export class BoardStore {
   retireDeadExternalNotices(nowMs: number, runId?: string, roleId?: string): BoardDeltaEvent[] {
     const dead = `o.status='awaiting_external' AND (? IS NULL OR o.run_id=?) AND (? IS NULL OR o.role_id=?)
       AND EXISTS (SELECT 1 FROM board_posts p JOIN board_runs r ON r.run_id=p.run_id
-        WHERE p.run_id=o.run_id AND p.seq=o.target_seq AND NOT (${liveNoticePost}))`;
+        WHERE p.run_id=o.run_id AND p.seq=o.target_seq AND NOT (${liveExternalNotice}))`;
     const args = [runId ?? null, runId ?? null, roleId ?? null, roleId ?? null, nowMs];
     if (!this.db.prepare(`SELECT 1 FROM board_doorbell_outbox o WHERE ${dead} LIMIT 1`).get(...args)) return [];
     return this.withWriteTransaction(() => {
@@ -1361,11 +1437,11 @@ export class BoardStore {
         `INSERT INTO board_posts (
            run_id, seq, global_revision, stage_epoch, root_seq, reply_to_seq,
            supersedes_seq, superseded_by_seq, author_role, author_key,
-           body, summary, mentions_json, kind, status_tag, decision_json,
+           body, summary, mentions_json, explicit_mentions, kind, status_tag, decision_json,
            attachments_json, status, prior_status, retracted_at_ms,
            expires_at_ms, expire_after_stage_id, expire_after_stage_epoch,
            call_id, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         post.runId,
@@ -1381,6 +1457,7 @@ export class BoardStore {
         post.body,
         post.summary ?? null,
         JSON.stringify(post.mentions),
+        Number(Boolean(post.explicitMentions)),
         post.kind,
         post.statusTag,
         post.decision ? JSON.stringify(post.decision) : null,
@@ -1487,6 +1564,7 @@ export class BoardStore {
       body: string;
       summary: string | null;
       mentions: string[];
+      explicitMentions: boolean;
       decision: BoardDecisionSpec | null;
       status: PostStatus;
       priorStatus: PostStatus | null;
@@ -1512,6 +1590,10 @@ export class BoardStore {
     if ('summary' in patch) {
       sets.push('summary = ?');
       params.push(patch.summary ?? null);
+    }
+    if (patch.explicitMentions !== undefined) {
+      sets.push('explicit_mentions = ?');
+      params.push(Number(patch.explicitMentions));
     }
     if (patch.mentions !== undefined) {
       sets.push('mentions_json = ?');

@@ -26,7 +26,7 @@ import { resolveMcpCallerFromEnv } from './config.js';
 import { validateMcpFileAttachments } from './attachments.js';
 
 export const MCP_SERVER_NAME = 'whiteboard-mcp';
-export const MCP_SERVER_VERSION = '0.1.1';
+export const MCP_SERVER_VERSION = '0.2.0';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   '2024-11-05',
@@ -248,6 +248,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
           enum: ['done', 'approved', 'changes-requested', 'blocked'],
         },
         mentions: { type: 'array', items: { type: 'string' } },
+        waitFor: { type: 'array', items: { type: 'string' }, description: 'Swarm coordinator: dispatched roles whose completions should wake you together.' },
         replyTo: { type: 'integer', minimum: 1 },
         reply_to: { type: 'integer', minimum: 1 },
         supersedes: {
@@ -342,6 +343,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
         run_id: { type: 'string' },
         seq: { type: 'integer', minimum: 1 },
         text: { type: 'string' },
+        mentions: { type: 'array', items: { type: 'string' } },
         summary: { type: ['string', 'null'], description: 'Replacement brief. Editing without a brief clears the previous one.' },
         callId: { type: 'string' },
         call_id: { type: 'string' },
@@ -631,6 +633,7 @@ export class WhiteboardMcpServer {
             rawArgs.statusTag ?? rawArgs.status_tag,
           ) as StatusTag | undefined,
           mentions: asOptionalStringArray(rawArgs.mentions),
+          waitFor: rawArgs.waitFor as BoardPostRequest['waitFor'],
           replyTo: asOptionalInt(rawArgs.replyTo ?? rawArgs.reply_to),
           supersedes: asOptionalInt(rawArgs.supersedes),
           ttlMs: asOptionalInt(rawArgs.ttlMs ?? rawArgs.ttl_ms),
@@ -714,6 +717,7 @@ export class WhiteboardMcpServer {
           seq: asRequiredPositiveInt(rawArgs.seq, 'seq'),
           text: asRequiredString(rawArgs.text, 'text'),
           summary: asOptionalString(rawArgs.summary),
+          mentions: asOptionalStringArray(rawArgs.mentions),
           callId,
         };
         return this.engine.edit(req, caller);

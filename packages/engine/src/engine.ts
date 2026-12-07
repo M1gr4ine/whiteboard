@@ -109,6 +109,7 @@ import {
   evaluateLazyExpiry,
   formatTombstone,
   getPulledByTargetRoleIds,
+  hasMemberPulledSeq,
   isRelevantPostForRole,
   mergePointPulledSeqs,
 } from './timeliness.js';
@@ -241,6 +242,11 @@ function startRunParamsHash(req: BoardStartRunRequest): string {
 
 function validatePost(req: BoardPostRequest): void {
   validateAttachments(req.attachments);
+  for (const roles of [req.mentions, req.waitFor]) {
+    if (roles !== undefined && (!Array.isArray(roles) || !roles.every(id => typeof id === 'string'))) {
+      throw new BoardEngineError('INVALID_ARGUMENT', 'mentions and waitFor must be arrays of role IDs');
+    }
+  }
   if (typeof req.text !== 'string' || (!req.text.trim() && !req.attachments?.length)) {
     throw new BoardEngineError('INVALID_ARGUMENT', 'text or attachments are required');
   }
@@ -261,6 +267,7 @@ function postParamsHash(req: BoardPostRequest, runId: string): string {
     ...(req.summary != null ? { summary: req.summary } : {}),
     ...(req.sessionTitle !== undefined ? { sessionTitle: req.sessionTitle } : {}),
     kind: req.kind ?? 'deliverable', statusTag: req.statusTag ?? null,
+    ...(req.waitFor !== undefined ? { waitFor: req.waitFor } : {}),
     mentions: req.mentions ?? null, replyTo: req.replyTo ?? null,
     supersedes: req.supersedes ?? null, ttlMs: req.ttlMs ?? null,
     expireAfterCurrentStage: req.expireAfterCurrentStage ?? false,
@@ -416,6 +423,14 @@ export class BoardEngine {
     this.doorbell = new DoorbellManager({
       store: this.store,
       transport: options.transport,
+      isStillTargeted: (record, seq) => {
+        const post = this.store.getPost(record.runId, seq)!;
+        const run = this.requireRun(record.runId);
+        const preset = this.requirePreset(record.runId);
+        if (preset.mode !== 'swarm' && seq === run.stageStartedSeq && preset.stages.find(s => s.id === run.currentStageId)?.roleIds.includes(record.roleId)) return true;
+        return this.computeDoorbellTargetsAfterPost({ run, preset, members: this.store.listMembers(run.runId), ...post,
+          replyToAuthorRole: post.replyToSeq === null ? null : this.store.getPost(run.runId, post.replyToSeq)?.authorRole }).includes(record.roleId);
+      },
       onHold: (record, outcome) => this.createDoorbellDecision(record, outcome),
       onManualDeliveryFailure: (record, token, participantKey, message) =>
         this.recordTurnFailure(record.runId, record.roleId, participantKey, message, { eventId: record.eventId, token }),
@@ -1224,6 +1239,7 @@ export class BoardEngine {
     const paramsHash = postParamsHash(req, runId);
 
     const committedEvents: BoardDeltaEvent[] = [];
+    let releasedCoordinator: string | null = null;
     let doorbellDispatch: {
       records: OutboxRecord[];
       seq: number;
@@ -1320,6 +1336,10 @@ export class BoardEngine {
       }
 
       // Every workflow mutation fences requests generated during earlier visits to this stage.
+      if (req.waitFor && req.expectedStageEpoch !== undefined && req.expectedStageEpoch !== run.stageEpoch) {
+        return { posted: false, code: 'STALE_STAGE', message: 'The dispatch stage has changed',
+          runId, expectedStageEpoch: req.expectedStageEpoch, currentStageEpoch: run.stageEpoch, currentStageId: run.currentStageId };
+      }
       if (req.statusTag) {
         if (req.expectedStageEpoch === undefined) throw new BoardEngineError('INVALID_ARGUMENT', 'expectedStageEpoch is required for status changes');
         if (req.expectedStageEpoch !== run.stageEpoch) {
@@ -1521,6 +1541,7 @@ export class BoardEngine {
         body: req.text.trim(),
         summary: req.summary ?? null,
         mentions,
+        explicitMentions: req.mentions !== undefined,
         kind,
         statusTag: req.statusTag ?? null,
         decision: null,
@@ -1898,13 +1919,17 @@ export class BoardEngine {
         authorRole,
         statusTag: req.statusTag,
         mentions,
+        explicitMentions: req.mentions !== undefined,
         replyToAuthorRole: req.replyTo == null ? null : analysis.bySeq.get(req.replyTo)?.authorRole,
         stageAdvanced,
       });
 
-      if (doorbellTargets.length > 0 && run.status === 'running') {
+      const wait = this.applySwarmWait(run, swarmCoordinator, storedPost, member, doorbellTargets, req.waitFor);
+      if (wait === 'released') releasedCoordinator = swarmCoordinator;
+      if (doorbellTargets.length > 0) {
         doorbellDispatch = {
-          records: this.queueDoorbells(run, doorbellTargets, seq, authorRole !== 'user'),
+          records: this.queueDoorbells(run, doorbellTargets, seq, authorRole !== 'user',
+            preset.mode !== 'swarm' && stageAdvanced?.toStageId ? 'stage_handoff' : undefined),
           seq,
           authorRole,
           badge:
@@ -1924,7 +1949,7 @@ export class BoardEngine {
         post: createdPost,
         ...(stageAdvanced ? { stageAdvanced } : {}),
         joinBarrierState,
-        doorbellTargets,
+        doorbellTargets: wait === 'held' ? doorbellTargets.filter(id => id !== swarmCoordinator) : doorbellTargets,
       };
 
       if (req.callId) {
@@ -1942,7 +1967,7 @@ export class BoardEngine {
       return success;
     });
 
-    if (!isReplay) {
+    if (!isReplay) this.store.afterCommit(() => {
       for (const ev of committedEvents) {
         this.emit(ev);
       }
@@ -1962,7 +1987,8 @@ export class BoardEngine {
           badge: dispatch.badge,
         });
       }
-    }
+      if (releasedCoordinator) this.doorbell.recover(runId, releasedCoordinator);
+    });
 
     return response;
   }
@@ -2201,6 +2227,7 @@ export class BoardEngine {
     nowMs: number;
     committedEvents: BoardDeltaEvent[];
     newMentions?: string[];
+    explicitMentions?: boolean;
   }):
     | { status: 'hit'; response: T }
     | { status: 'pulled'; response: AlreadyPulledError }
@@ -2283,7 +2310,7 @@ export class BoardEngine {
         ...new Set([
           ...custody.pulledByRoleIds,
           ...getPulledByTargetRoleIds(
-            { ...post, mentions: normalizedNewMentions },
+            { ...post, mentions: normalizedNewMentions, explicitMentions: params.explicitMentions },
             members,
             post.replyToSeq === null ? null : analysis.bySeq.get(post.replyToSeq)?.authorRole,
           ),
@@ -2318,6 +2345,9 @@ export class BoardEngine {
   }
 
   edit(req: BoardEditRequest, caller?: CallerContext): BoardEditResponse {
+    if (req.mentions !== undefined && (!Array.isArray(req.mentions) || !req.mentions.every(id => typeof id === 'string'))) {
+      throw new BoardEngineError('INVALID_ARGUMENT', 'mentions must be an array of role IDs');
+    }
     if (typeof req.text !== 'string' || !req.text.trim()) {
       throw new BoardEngineError('INVALID_ARGUMENT', 'text is required');
     }
@@ -2331,6 +2361,7 @@ export class BoardEngine {
     const paramsHash = hashCallParams({
       runId,
       seq: req.seq,
+      ...(req.mentions !== undefined ? { mentions: req.mentions } : {}),
       text: req.text.trim(),
       ...(req.summary != null ? { summary: req.summary } : {}),
       asRoleId: req.asRoleId ?? null,
@@ -2339,7 +2370,9 @@ export class BoardEngine {
     let editRecords: OutboxRecord[] = [];
 
     const response = this.store.withWriteTransaction((): BoardEditResponse => {
-      const newMentions = extractMentions(req.text);
+      const prior = this.store.getPost(runId, req.seq);
+      const explicitMentions = req.mentions !== undefined || Boolean(prior?.explicitMentions);
+      const newMentions = extractMentions(req.text, req.mentions ?? (prior?.explicitMentions ? prior.mentions : undefined));
       const prep = this.preparePostCustodyMutation<BoardEditResponse>({
         toolName: 'board_edit',
         runId,
@@ -2351,7 +2384,7 @@ export class BoardEngine {
         paramsHash,
         nowMs,
         committedEvents,
-        newMentions,
+        newMentions, explicitMentions,
       });
       if (prep.status !== 'ready') return prep.response;
 
@@ -2360,7 +2393,7 @@ export class BoardEngine {
       const updatedStored = this.store.updatePost(runId, req.seq, {
         body: req.text.trim(),
         summary: req.summary ?? null,
-        mentions: effectiveMentions,
+        mentions: effectiveMentions, explicitMentions,
         status: 'edited',
         globalRevision,
         updatedAtMs: nowMs,
@@ -2391,17 +2424,19 @@ export class BoardEngine {
       const run = this.requireRun(runId);
       const preset = this.requirePreset(runId);
       const targets = this.computeDoorbellTargetsAfterPost({ run, preset, members: prep.members,
-        authorRole: updatedStored.authorRole, statusTag: updatedStored.statusTag, mentions: effectiveMentions,
+        authorRole: updatedStored.authorRole, statusTag: updatedStored.statusTag, mentions: effectiveMentions, explicitMentions,
         replyToAuthorRole: updatedStored.replyToSeq === null ? null : analysisAfter.bySeq.get(updatedStored.replyToSeq)?.authorRole });
       const previousTargets = this.computeDoorbellTargetsAfterPost({ run, preset, members: prep.members,
-        authorRole: prep.post.authorRole, statusTag: prep.post.statusTag, mentions: prep.post.mentions,
+        authorRole: prep.post.authorRole, statusTag: prep.post.statusTag, mentions: prep.post.mentions, explicitMentions: prep.post.explicitMentions,
         replyToAuthorRole: prep.post.replyToSeq === null ? null : analysisAfter.bySeq.get(prep.post.replyToSeq)?.authorRole });
       if (targets.length !== previousTargets.length || previousTargets.some(id => !targets.includes(id))) {
         // A decision resume may have explicit recipients beyond the author mentioned in its reply.
         const retired = this.store.db.prepare(`UPDATE board_doorbell_outbox SET status='delivered', lease_until_ms=NULL, lease_token=NULL, delivered_at_ms=?
           WHERE run_id=? AND target_seq=? AND status IN ('pending','awaiting_external')
+            AND (trigger_seqs_json IS NULL OR json_array_length(trigger_seqs_json)=1)
             AND role_id NOT IN (SELECT value FROM json_each(?)) AND kind IN ('spawn','doorbell','edit_redelivery','decision_resume')
           RETURNING role_id`).all(nowMs, runId, req.seq, JSON.stringify(targets));
+        // Multi-trigger batches stay intact. Claim and pre-send checks resolve each edited post's current route.
         for (const member of prep.members) {
           if (member.executionMode === 'external' && retired.some(row => row.role_id === member.roleId))
             committedEvents.push(this.externalNoticeChange(runId, member.roleId, nowMs));
@@ -2487,7 +2522,7 @@ export class BoardEngine {
 
         // The notice was withdrawn, not delivered. A null delivery time lets undo restore exactly those rows.
         const retired = this.store.db.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=NULL
-          WHERE run_id=? AND target_seq=? AND status='awaiting_external' RETURNING role_id`).all(runId, req.seq);
+          WHERE run_id=? AND target_seq=? AND status='awaiting_external' AND kind<>'stage_handoff' RETURNING role_id`).all(runId, req.seq);
         for (const roleId of new Set(retired.map(row => String(row.role_id)))) {
           committedEvents.push(this.externalNoticeChange(runId, roleId, nowMs));
         }
@@ -2874,6 +2909,16 @@ export class BoardEngine {
 
   restoreHostedSessions(bindings: { runId: string; roleId: string; participantKey: string }[]): void {
     const now = this.now();
+    // Only the host calls this startup hook. Other SQLite clients keep an active wave intact.
+    for (const row of this.store.db.prepare('SELECT DISTINCT run_id FROM board_swarm_wait').all()) {
+      const runId = String(row.run_id);
+      const change = this.store.withWriteTransaction(() => {
+        if (!this.releaseSwarmWait(this.requireRun(runId))) return;
+        return this.store.appendChange(runId, { type: 'RunUpdated', runId, run: this.requireRun(runId),
+          globalRevision: this.store.nextGlobalRevision(), timestampMs: now }, now);
+      });
+      if (change) this.emit(change);
+    }
     const groups = new Map<string, typeof bindings>();
     for (const binding of bindings) {
       const group = groups.get(binding.runId) ?? [];
@@ -2946,6 +2991,7 @@ export class BoardEngine {
       const { targets, blocker } = this.recoveryPlan(run, members, posts.length, barrier, preset.mode === 'swarm', now);
       if (blocker) throw new BoardEngineError('INVALID_ARGUMENT', blocker);
       const summary = members.map(member => `@${member.roleId}: ${member.sessionState}${member.statusReason ? ` (${member.statusReason})` : ''}`).join('；');
+      this.store.clearSwarmWait(runId);
       this.store.retireHostedOutbox(runId, now);
       const events: BoardDeltaEvent[] = [];
       const resetMembers: string[] = [];
@@ -3003,10 +3049,10 @@ export class BoardEngine {
       const targetSeq = run.nextSeq - 1;
       this.store.supersedePendingOutbox(runId, roleId, targetSeq, now);
       const pending = this.store.db.prepare(`SELECT event_id FROM board_doorbell_outbox
-        WHERE run_id=? AND role_id=? AND target_seq=? AND status IN ('pending','leased')
+        WHERE run_id=? AND role_id=? AND target_seq=? AND (status='pending' OR (status='leased' AND kind='manual_retry'))
         ORDER BY status LIMIT 1`).get(runId, roleId, targetSeq);
       if (pending) {
-        this.store.db.prepare(`UPDATE board_doorbell_outbox SET kind='manual_retry',count_toward_autonomous_budget=0
+        this.store.db.prepare(`UPDATE board_doorbell_outbox SET kind='manual_retry',count_toward_autonomous_budget=0,trigger_seqs_json=NULL
           WHERE event_id=? AND status='pending'`).run(pending.event_id);
       } else {
         this.store.enqueueOutbox({ runId, roleId, targetSeq, kind: 'manual_retry', nowMs: now,
@@ -3039,6 +3085,7 @@ export class BoardEngine {
 
   private recordTurnFailure(runId: string, roleId: string, participantKey: string | null, message: string,
     delivery?: { eventId: string; token: string }): void {
+    let wake: string | null = null;
     const now = this.now();
     const events = this.store.withWriteTransaction((): BoardDeltaEvent[] => {
       const member = this.store.getMember(runId, roleId);
@@ -3053,21 +3100,27 @@ export class BoardEngine {
       });
       const changes = [this.store.appendChange(runId, { ...base, type: 'MemberUpdated', member: stripStoredMemberMeta(updated) }, now)];
       if (run.status === 'archived') return changes;
+      const coordinator = this.releaseSwarmWait(run);
       const seq = run.nextSeq;
       const post: StoredBoardPost = {
         runId, seq, rootSeq: seq, globalRevision, stageEpoch: run.stageEpoch, authorKey: 'system', authorRole: 'system',
-        kind: 'status', body: `岗位 ${roleId} 的回合失败：${message}`, mentions: ['@user'],
+        kind: 'status', body: `岗位 ${roleId} 的回合失败：${message}`, mentions: coordinator ? ['@user', '@' + coordinator] : ['@user'],
         replyToSeq: null, supersedesSeq: null, supersededBySeq: null, statusTag: null, decision: null,
         attachments: [], status: 'active', priorStatus: null, retractedAtMs: null, expiresAtMs: null,
         expireAfterStageId: null, expireAfterStageEpoch: null, callId: null, createdAtMs: now, updatedAtMs: now,
       };
       this.store.insertPost(post);
+      if (coordinator && run.status === 'running') {
+        this.queueDoorbells(run, [coordinator], seq, true);
+        wake = coordinator;
+      }
       const changedRun = this.store.updateRun(runId, { nextSeq: seq + 1, updatedAtMs: now, unread: true });
       changes.push(this.store.appendChange(runId, { ...base, type: 'PostCreated', post }, now));
       changes.push(this.store.appendChange(runId, { ...base, type: 'RunUpdated', run: changedRun }, now));
       return changes;
     });
     for (const event of events) this.emit(event);
+    this.store.afterCommit(() => { if (wake) this.doorbell.recover(runId, wake); });
   }
 
   createWorkflowPreset(req: CreateWorkflowPresetRequest): WorkflowPresetMutationResponse {
@@ -3503,13 +3556,12 @@ export class BoardEngine {
     authorRole: string;
     statusTag?: StatusTag | null;
     mentions: string[];
+    explicitMentions?: boolean;
     replyToAuthorRole?: string | null;
     stageAdvanced?: BoardPostSuccessResponse['stageAdvanced'];
   }): string[] {
     const { run, preset, members, authorRole, statusTag, mentions, replyToAuthorRole, stageAdvanced } = params;
-    if (run.status !== 'running') {
-      return [];
-    }
+    if (run.status !== 'running' && !(run.status === 'waiting_decision' && authorRole === 'user')) return [];
 
     const enrolledSet = new Set(members.map((m) => m.roleId));
     const hasBroadcast = mentions.some((m) => m === 'at-all' || m === '@all');
@@ -3545,7 +3597,7 @@ export class BoardEngine {
             .filter((r) => r !== authorRole && enrolledSet.has(r)),
         ),
       );
-      if (mentionedRoles.length > 0) {
+      if (mentionedRoles.length > 0 || params.explicitMentions || mentions.includes('@user')) {
         return mentionedRoles;
       }
       if (replyToAuthorRole && replyToAuthorRole !== authorRole && enrolledSet.has(replyToAuthorRole)) return [replyToAuthorRole];
@@ -3608,7 +3660,7 @@ export class BoardEngine {
       ),
     );
 
-    if (mentionedRoles.length > 0) {
+    if (mentionedRoles.length > 0 || params.explicitMentions || mentions.includes('@user')) {
       return mentionedRoles;
     }
 
@@ -3621,12 +3673,75 @@ export class BoardEngine {
     return [];
   }
 
-  private queueDoorbells(run: BoardRun, roleIds: string[], targetSeq: number, countTowardAutonomousBudget: boolean): OutboxRecord[] {
+  private applySwarmWait(run: BoardRun, coordinator: string | null, post: StoredBoardPost, member: StoredBoardMember | null, targets: string[], waitFor?: string[]): 'held' | 'released' | undefined {
+    const { runId, seq, authorRole, statusTag } = post;
+    if (waitFor !== undefined) {
+      const roles = new Set(waitFor.map(id => id.trim().replace(/^@/, '').toLowerCase()));
+      if (!coordinator || authorRole !== coordinator || run.status !== 'running' || !roles.size ||
+          [...roles].some(id => !targets.includes(id))) {
+        throw new BoardEngineError('INVALID_ARGUMENT', 'waitFor must name roles dispatched by the Swarm coordinator in this post');
+      }
+      this.releaseSwarmWait(run);
+      const insert = this.store.db.prepare('INSERT INTO board_swarm_wait(run_id,role_id,coordinator,dispatch_seq,stage_epoch) VALUES(?,?,?,?,?)');
+      for (const id of roles) insert.run(runId, id, coordinator, seq, run.stageEpoch);
+      return;
+    }
+    if (!coordinator) return;
+    const completion = statusTag === 'done' || statusTag === 'approved';
+    if (authorRole === 'user' || statusTag === 'blocked' || statusTag === 'changes-requested' ||
+        ((!completion || post.kind === 'note') && targets.includes(coordinator))) {
+      if (this.releaseSwarmWait(run)) {
+        if ((statusTag === 'blocked' || statusTag === 'changes-requested') && !targets.includes(coordinator)) targets.push(coordinator);
+        return 'released';
+      }
+      return;
+    }
+    if (!completion || !member) return;
+    const wave = this.store.db.prepare('SELECT dispatch_seq FROM board_swarm_wait WHERE run_id=? AND role_id=? AND stage_epoch=?')
+      .get(runId, authorRole, post.stageEpoch);
+    if (!wave) return;
+    const dispatchSeq = Number(wave.dispatch_seq);
+    if (!hasMemberPulledSeq(member, dispatchSeq)) return 'held';
+    if (post.replyToSeq !== null) {
+      if (post.replyToSeq !== dispatchSeq) return 'held';
+    } else {
+      const refs = Array.from(post.body.matchAll(/#([0-9]+)/g), match => Number(match[1]));
+      if (!refs.includes(dispatchSeq) && refs.some(ref => ref > 0 && ref < dispatchSeq)) return 'held';
+    }
+    this.store.db.prepare(`UPDATE board_swarm_wait SET completion_seq=COALESCE(completion_seq,?)
+      WHERE run_id=? AND role_id=? AND dispatch_seq=?`).run(seq, runId, authorRole, dispatchSeq);
+    // Persist the coordinator subscription even on a peer handoff. A transition can clear the wave.
+    if (!targets.includes(coordinator)) targets.push(coordinator);
+    if (this.store.db.prepare('SELECT 1 FROM board_swarm_wait WHERE run_id=? AND completion_seq IS NULL LIMIT 1').get(runId)) return 'held';
+    this.releaseSwarmWait(run, seq);
+    return 'released';
+  }
+
+  private releaseSwarmWait(run: BoardRun, currentSeq?: number): string | null {
+    const results = this.store.db.prepare('DELETE FROM board_swarm_wait WHERE run_id=? RETURNING coordinator,completion_seq').all(run.runId);
+    if (!results.length) return null;
+    const coordinator = String(results[0].coordinator);
+    const member = this.store.getMember(run.runId, coordinator)!;
+    const queued = this.store.db.prepare(`SELECT 1 FROM board_doorbell_outbox WHERE run_id=? AND role_id=?
+      AND status IN ('pending','leased','awaiting_external') AND kind IN ('spawn','doorbell')
+      AND (target_seq=? OR EXISTS (SELECT 1 FROM json_each(trigger_seqs_json) WHERE value=?)) LIMIT 1`);
+    for (const { completion_seq } of results) {
+      if (completion_seq === null) continue;
+      const seq = Number(completion_seq);
+      if (seq !== currentSeq && !hasMemberPulledSeq(member, seq) && !queued.get(run.runId, coordinator, seq, seq)) {
+        this.queueDoorbells(run, [coordinator], seq, true);
+      }
+    }
+    return coordinator;
+  }
+
+  private queueDoorbells(run: BoardRun, roleIds: string[], targetSeq: number, countTowardAutonomousBudget: boolean, kind?: 'stage_handoff'): OutboxRecord[] {
     return roleIds.map(roleId => {
       const member = this.store.getMember(run.runId, roleId)!;
       return this.store.enqueueOutbox({
         runId: run.runId, roleId, targetSeq, countTowardAutonomousBudget,
-        kind: member.materialization === 'standby' ? 'spawn' : 'doorbell',
+        batch: !kind && member.executionMode !== 'external',
+        kind: kind ?? (member.materialization === 'standby' ? 'spawn' : 'doorbell'),
         nowMs: this.now(), payloadText: formatDoorbellText({
           runId: run.runId, runTitle: run.title, roleId, throughSeq: targetSeq, lastPulledSeq: member.lastPulledSeq,
         }),
@@ -3666,6 +3781,8 @@ export class BoardEngine {
         continue;
       }
 
+      if (outcome.status === 'deferred' && outcome.reason === 'swarm_wait') continue;
+      if (outcome.status === 'skipped') continue;
       if (options.emitFlights) {
         const timestampMs = this.now();
         const flight = this.store.withWriteTransaction(() =>

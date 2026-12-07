@@ -28,12 +28,17 @@ function fixture() {
     { participantKey: 'codex:test', roleId: 'backend', client: 'codex' },
   );
   const member = engine.store.getMember(run.runId, 'backend')!;
-  return { engine, transport, runId: run.runId, member, setNow: (n: number) => { now = n; } };
+  const source = () => {
+    const reply = engine.post({ runId: run.runId, text: 'transport fixture', asRoleId: 'reviewer', mentions: [] });
+    assert.ok(reply.posted);
+    return reply.post.seq;
+  };
+  return { engine, transport, source, runId: run.runId, member, setNow: (n: number) => { now = n; } };
 }
 
 test('outbox delivery commits only after positive acknowledgement and requires verified idle', async () => {
-  const { engine, transport, runId, member } = fixture();
-  const target = member.doorbellSeq + 10;
+  const { engine, transport, runId, member, source } = fixture();
+  const target = source();
   const record = engine.store.enqueueOutbox({
     eventId: 'delivery-1', runId, roleId: 'backend', targetSeq: target, kind: 'doorbell', payloadText: '', nowMs: 1000,
   });
@@ -54,10 +59,10 @@ test('outbox delivery commits only after positive acknowledgement and requires v
 });
 
 test('negative acknowledgement releases lease without advancing state and recovery retries with same event id', async () => {
-  const { engine, transport, runId, member } = fixture();
+  const { engine, transport, runId, member, source } = fixture();
   engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
   const rec = engine.store.enqueueOutbox({
-    eventId: 'retry-1', runId, roleId: 'backend', targetSeq: 7, kind: 'doorbell', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: false,
+    eventId: 'retry-1', runId, roleId: 'backend', targetSeq: source(), kind: 'doorbell', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: false,
   });
   engine.doorbell.dispatchOutboxRecord(rec, { countTowardAutonomousBudget: false });
   transport.pending[0].reject(new Error('offline'));
@@ -140,10 +145,10 @@ test('edits queue behind in-flight delivery, do not spend budget, and reassignme
 });
 
 test('expired lease stale success and rejection cannot finalize or release the new lease', async () => {
-  const { engine, transport, runId, member, setNow } = fixture();
+  const { engine, transport, runId, member, setNow, source } = fixture();
   engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
   const rec = engine.store.enqueueOutbox({
-    eventId: 'lease-1', runId, roleId: 'backend', targetSeq: 7, kind: 'doorbell', payloadText: '', nowMs: 1000,
+    eventId: 'lease-1', runId, roleId: 'backend', targetSeq: source(), kind: 'doorbell', payloadText: '', nowMs: 1000,
   });
   engine.doorbell.dispatchOutboxRecord(rec);
   setNow(62_000);
@@ -174,12 +179,12 @@ test('expired lease stale success and rejection cannot finalize or release the n
 });
 
 test('decision_resume supersedes earlier pending outbox rows so stale turn_budget rows do not double-fire or charge budget', async () => {
-  const { engine, transport, runId } = fixture();
+  const { engine, transport, runId, source } = fixture();
   engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
   engine.store.db.prepare('UPDATE board_runs SET max_autonomous_turns = 10 WHERE run_id = ?').run(runId);
   engine.store.updateRun(runId, { autonomousWakesSinceUser: 10 });
   const stale = engine.store.enqueueOutbox({
-    eventId: 'stale-budget-row', runId, roleId: 'backend', targetSeq: 2, kind: 'doorbell', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: true,
+    eventId: 'stale-budget-row', runId, roleId: 'backend', targetSeq: source(), kind: 'doorbell', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: true,
   });
   const outcome = engine.doorbell.dispatchOutboxRecord(stale);
   assert.equal(outcome.status, 'turn_budget_exceeded');
@@ -210,7 +215,7 @@ test('decision_resume supersedes earlier pending outbox rows so stale turn_budge
 });
 
 test('unavailable provider defers outbox dispatch without invoking host transport until provider becomes available', () => {
-  const { engine, transport, runId } = fixture();
+  const { engine, transport, runId, source } = fixture();
   engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
   engine.updateProviderCapabilities([
     {
@@ -225,7 +230,7 @@ test('unavailable provider defers outbox dispatch without invoking host transpor
     },
   ]);
   const rec = engine.store.enqueueOutbox({
-    eventId: 'unavail-1', runId, roleId: 'backend', targetSeq: 9, kind: 'doorbell', payloadText: '', nowMs: 1000,
+    eventId: 'unavail-1', runId, roleId: 'backend', targetSeq: source(), kind: 'doorbell', payloadText: '', nowMs: 1000,
   });
   const deferred = engine.doorbell.dispatchOutboxRecord(rec);
   assert.deepEqual(deferred, { status: 'deferred', reason: 'provider_unavailable' });
@@ -248,12 +253,12 @@ test('unavailable provider defers outbox dispatch without invoking host transpor
 });
 
 test('maxAutonomousTurns = 0 (default) does not block autonomous wakes regardless of wake count', async () => {
-  const { engine, transport, runId } = fixture();
+  const { engine, transport, runId, source } = fixture();
   assert.equal(engine.store.getRun(runId)?.maxAutonomousTurns, 0);
   engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
   engine.store.updateRun(runId, { autonomousWakesSinceUser: 50 });
   const rec = engine.store.enqueueOutbox({
-    eventId: 'unlimited-1', runId, roleId: 'backend', targetSeq: 4, kind: 'doorbell', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: true,
+    eventId: 'unlimited-1', runId, roleId: 'backend', targetSeq: source(), kind: 'doorbell', payloadText: '', nowMs: 1000, countTowardAutonomousBudget: true,
   });
   const outcome = engine.doorbell.dispatchOutboxRecord(rec);
   assert.notEqual(outcome.status, 'turn_budget_exceeded');
@@ -302,4 +307,97 @@ test('in-flight Swarm specialist can submit done deliverable while run is waitin
     callId: 'tl-done-waiting',
   }, tl), /Status change requires an active role in the running stage/);
   engine.close();
+});
+
+test('ordinary wakes freeze at lease and merge the next batch without losing lower live triggers', async t => {
+  const { engine, runId, transport, member, setNow } = fixture();
+  t.after(() => engine.close());
+  const idle = () => engine.observeSession({ participantKey: member.participantKey!, client: 'codex',
+    state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  idle();
+  const add = (text: string, ttlMs?: number) => {
+    const p = engine.post({ runId, text, ttlMs });
+    assert.ok(p.posted);
+    return p.post.seq;
+  };
+  const first = add('@backend already leased');
+  const lower = add('@backend lower must survive');
+  const read = add('@backend point read');
+  const expired = add('@backend expired', 100);
+  const replaced = add('@backend obsolete');
+  const higher = add('@backend withdraw');
+  const retarget = add('@backend reassigned');
+  assert.ok(engine.edit({ runId, seq: retarget, text: '@user reassigned' }).ok);
+  assert.ok(engine.retract({ runId, seq: higher }).ok);
+  assert.ok(engine.post({ runId, text: 'replacement for humans', mentions: ['@user'], supersedes: replaced }).posted);
+  engine.read({ runId, asRoleId: 'backend', seqs: [read] });
+  setNow(1200);
+  const rows = engine.store.listOutboxRecords({runId}).filter(r => r.roleId === 'backend');
+  assert.deepEqual(rows[0].triggerSeqs, [first]);
+  assert.deepEqual(rows[1].triggerSeqs, [lower, read, expired, replaced, higher, retarget]);
+  assert.equal(rows[1].status, 'pending');
+  transport.pending[0].resolve();
+  await engine.doorbell.drain();
+  idle();
+  assert.deepEqual(transport.calls[1].triggerSeqs, [lower]);
+  assert.equal(transport.calls[1].throughSeq, lower);
+  transport.pending[1].resolve();
+  await engine.doorbell.drain();
+  assert.equal(engine.store.getRun(runId)!.autonomousWakesSinceUser, 0);
+});
+
+test('a fully point-read pending batch retires before checking budget or opening a decision', t => {
+  const { engine, runId, transport } = fixture();
+  t.after(() => engine.close());
+  const targets = ['a','b'].map(text => {
+    const reply = engine.post({ runId, asRoleId: 'reviewer', mentions: ['backend'], text });
+    assert.ok(reply.posted);
+    return reply.post.seq;
+  });
+  engine.store.db.prepare('UPDATE board_runs SET max_autonomous_turns=1,autonomous_wakes_since_user=1 WHERE run_id=?').run(runId);
+  engine.read({ runId, asRoleId: 'backend', seqs: targets });
+  engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  assert.equal(transport.calls.length, 0);
+  assert.equal(engine.getRunDetail(runId)!.activeDecisions.length, 0);
+  assert.equal(engine.store.listOutboxRecords({ runId }).at(-1)!.status, 'delivered');
+  assert.equal(engine.store.getRun(runId)!.autonomousWakesSinceUser, 1);
+});
+
+test('a consumed user reason cannot exempt autonomous work, while manual retry of that batch stays free', async t => {
+  const { engine, runId, transport } = fixture();
+  t.after(() => engine.close());
+  const user = engine.post({ runId, text: '@backend input' });
+  assert.ok(user.posted);
+  const work = engine.post({ runId, asRoleId: 'reviewer', text: '@backend follow up' });
+  assert.ok(work.posted);
+  engine.read({ runId, asRoleId: 'backend', seqs: [user.post.seq] });
+  engine.store.db.prepare('UPDATE board_runs SET max_autonomous_turns=1,autonomous_wakes_since_user=1 WHERE run_id=?').run(runId);
+  const pending = engine.store.listOutboxRecords({ runId, status: 'pending' })[0];
+  engine.store.updateMember(runId, 'backend', { sessionState: 'idle' });
+  engine.doorbell.registerHostedIdle({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  assert.equal(engine.doorbell.dispatchOutboxRecord(pending).status, 'turn_budget_exceeded');
+  assert.equal(transport.calls.length, 0);
+  engine.read({ runId, asRoleId: 'backend', seqs: [work.post.seq] });
+  engine.retryRunMember(runId, 'backend');
+  assert.equal(transport.calls.length, 1);
+  transport.pending[0].resolve();
+  await engine.doorbell.drain();
+  assert.equal(engine.store.getRun(runId)!.autonomousWakesSinceUser, 1);
+});
+
+test('a failed lease retains its original trigger set while later work accumulates separately', async t => {
+  const { engine, runId, transport } = fixture();
+  t.after(() => engine.close());
+  const observe = (state: 'idle' | 'working') => engine.observeSession({ participantKey: 'codex:test', client: 'codex',
+    state, openRequestCount: 0, activeSubagentCount: 0 });
+  observe('idle');
+  const first = engine.post({ runId, text: '@backend first' });
+  assert.ok(first.posted);
+  observe('working');
+  transport.pending[0].reject(new Error('try later'));
+  await engine.doorbell.drain();
+  const second = engine.post({ runId, text: '@backend received after failure' });
+  assert.ok(second.posted);
+  assert.deepEqual(engine.store.listOutboxRecords({ runId, status: 'pending' }).map(r => r.triggerSeqs),
+    [[first.post.seq], [second.post.seq]]);
 });

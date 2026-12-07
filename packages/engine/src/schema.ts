@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS board_posts (
     author_key TEXT NOT NULL,
     body TEXT NOT NULL,
     mentions_json TEXT NOT NULL,
+    explicit_mentions INTEGER NOT NULL DEFAULT 0,
     kind TEXT NOT NULL DEFAULT 'deliverable',
     status_tag TEXT,
     decision_json TEXT,
@@ -150,6 +151,8 @@ CREATE TABLE IF NOT EXISTS board_doorbell_outbox (
     run_id TEXT NOT NULL REFERENCES board_runs(run_id) ON DELETE CASCADE,
     role_id TEXT NOT NULL,
     target_seq INTEGER NOT NULL,
+    trigger_seqs_json TEXT,
+    batch_sealed INTEGER NOT NULL DEFAULT 0,
     kind TEXT NOT NULL,
     payload_text TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
@@ -167,6 +170,24 @@ CREATE INDEX IF NOT EXISTS idx_outbox_awaiting_external
 CREATE TABLE IF NOT EXISTS board_demo_runs (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES board_runs(run_id) ON DELETE CASCADE
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS board_swarm_wait (
+    run_id TEXT NOT NULL REFERENCES board_runs(run_id) ON DELETE CASCADE,
+    role_id TEXT NOT NULL,
+    coordinator TEXT NOT NULL,
+    dispatch_seq INTEGER NOT NULL,
+    stage_epoch INTEGER NOT NULL,
+    completion_seq INTEGER,
+    PRIMARY KEY (run_id,role_id)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS clear_swarm_wait_on_transition AFTER UPDATE OF status,stage_epoch ON board_runs
+WHEN OLD.status <> NEW.status OR OLD.stage_epoch <> NEW.stage_epoch
+BEGIN DELETE FROM board_swarm_wait WHERE run_id=NEW.run_id; END;
+CREATE TRIGGER IF NOT EXISTS clear_swarm_wait_on_revision AFTER UPDATE OF status,superseded_by_seq ON board_posts
+WHEN NEW.status IN ('edited','retracted','expired') OR NEW.superseded_by_seq IS NOT NULL
+BEGIN DELETE FROM board_swarm_wait WHERE run_id=NEW.run_id AND EXISTS (
+  SELECT 1 FROM board_swarm_wait w WHERE w.run_id=NEW.run_id AND (w.dispatch_seq=NEW.seq OR w.completion_seq=NEW.seq)
+); END;
 
 CREATE TABLE IF NOT EXISTS board_deferred_decisions (
     run_id TEXT NOT NULL REFERENCES board_runs(run_id) ON DELETE CASCADE,
@@ -260,6 +281,13 @@ export function initDatabase(dbPath: string): DatabaseSync {
     if (!memberCols.has('effective_sandbox_mode')) db.exec('ALTER TABLE board_run_members ADD COLUMN effective_sandbox_mode TEXT');
     if (!memberCols.has('template_role_id')) db.exec('ALTER TABLE board_run_members ADD COLUMN template_role_id TEXT');
     const postCols = new Set((db.prepare('PRAGMA table_info(board_posts)').all() as {name: string}[]).map(c => c.name));
+    if (!postCols.has('explicit_mentions')) db.exec('ALTER TABLE board_posts ADD COLUMN explicit_mentions INTEGER NOT NULL DEFAULT 0');
+    const outboxCols = db.prepare('PRAGMA table_info(board_doorbell_outbox)').all();
+    if (!outboxCols.some(c => c.name === 'trigger_seqs_json')) db.exec('ALTER TABLE board_doorbell_outbox ADD COLUMN trigger_seqs_json TEXT');
+    if (!outboxCols.some(c => c.name === 'batch_sealed')) {
+      db.exec("ALTER TABLE board_doorbell_outbox ADD COLUMN batch_sealed INTEGER NOT NULL DEFAULT 0");
+      db.exec("UPDATE board_doorbell_outbox SET batch_sealed=1 WHERE status='leased'");
+    }
     if (!postCols.has('summary')) db.exec('ALTER TABLE board_posts ADD COLUMN summary TEXT');
 
     db.prepare(

@@ -109,15 +109,26 @@ export class LocalBridge {
       throw new BoardEngineError('NOT_AUTHOR', 'This session is not bound to the requested run');
     }
     if (action === 'pending' || (action === 'rpc' && body.method === 'status')) {
-      const detail = this.engine.store.withReadTransaction(() => this.engine.getRunDetail(member.runId)!);
-      const authors = new Map(detail.posts.map(p => [p.seq, p.authorRole]));
-      const roles = new Set(detail.members.map(m => m.roleId));
-      const unread = detail.posts.filter(p => p.seq > member.lastPulledSeq && !member.pointPulledSeqs.includes(p.seq) &&
-        !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited') &&
-        isPostAddressedToRole(p, member.roleId, detail.preset.coordinatorRoleId, p.replyToSeq == null ? null : authors.get(p.replyToSeq), roles));
-      return { attached: true, runId: member.runId, runStatus: detail.run.status, stageEpoch: detail.run.stageEpoch,
-        unreadCount: unread.length, unreadSummaries: unread.slice(0, 12).map(p => ({ seq: p.seq, summary: (p.summary || p.body).slice(0, 280) })),
-        workingRoles: detail.members.filter(m => m.sessionState === 'working').map(m => m.roleId), activeDecisions: detail.activeDecisions };
+      return this.engine.store.withReadTransaction(() => {
+        const detail = this.engine.getRunDetail(member.runId)!;
+        const current = detail.members.find(m => m.roleId === member.roleId)!;
+        const authors = new Map(detail.posts.map(p => [p.seq, p.authorRole]));
+        const roles = new Set(detail.members.map(m => m.roleId));
+        const notices = this.engine.store.db.prepare(`SELECT target_seq FROM board_doorbell_outbox
+          WHERE run_id=? AND role_id=? AND status='awaiting_external'`).all(member.runId, member.roleId);
+        const targets = new Set(notices.map(row => Number(row.target_seq)));
+        const candidates = detail.posts.filter(p => p.seq > current.lastPulledSeq && !current.pointPulledSeqs.includes(p.seq) &&
+          !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited') &&
+          (targets.has(p.seq) || isPostAddressedToRole(p, member.roleId, detail.preset.coordinatorRoleId,
+            p.replyToSeq == null ? null : authors.get(p.replyToSeq), roles)));
+        const held = new Set(action === 'pending'
+          ? this.engine.store.heldCompletionSeqs(member.runId, member.roleId, candidates.map(p => p.seq), this.engine.getNowMs())
+          : []);
+        const unread = candidates.filter(p => !held.has(p.seq));
+        return { attached: true, runId: member.runId, runStatus: detail.run.status, stageEpoch: detail.run.stageEpoch,
+          unreadCount: unread.length, unreadSummaries: unread.slice(0, 12).map(p => ({ seq: p.seq, summary: (p.summary || p.body).slice(0, 280) })),
+          workingRoles: detail.members.filter(m => m.sessionState === 'working').map(m => m.roleId), activeDecisions: detail.activeDecisions };
+      });
     }
     const tool = methods.get(String(body.method));
     if (action !== 'rpc' || !tool || !runId) invalid('Expected a bound run and supported RPC method');

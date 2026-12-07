@@ -164,8 +164,6 @@ test('subsequent wake sends only unread relevant posts and point-reads exactly t
   assert.ok(unrelated.posted && alreadyRead.posted && mentioned.posted);
   engine.read({ runId, asRoleId: 'backend', seqs: [alreadyRead.post.seq] });
   first.finish('first turn finished');
-  await waitUntil(() => engine.store.getMember(runId, 'backend')!.sessionState === 'idle');
-  await engine.doorbell.drain();
   await waitUntil(() => driver.turns.length === 2);
   const second = driver.turns[1];
   assert.equal(second.request.sessionId, first.request.sessionId);
@@ -427,5 +425,105 @@ test('Swarm initial prompts instruct coordinator to triage/veto review feedback 
   assert.match(reviewerPrompt, /一律直接汇报给主导人 @tech-lead/);
   assert.match(reviewerPrompt, /阻断项/);
   assert.match(reviewerPrompt, /非阻断备注/);
+  assert.deepEqual(errors, []);
+});
+
+test('explicit no_op in an unread review ends the turn, records usage and preserves the private acknowledgement', async t => {
+  const { start, engine, driver, errors } = await fixture(t);
+  const runId = start('quiet review');
+  const member = () => engine.store.getMember(runId, 'backend')!;
+  await waitUntil(() => member().lastPulledSeq === 1);
+  engine.post({ runId, text: 'new instruction' });
+  driver.turns[0].finish(output('first draft', { action: 'post', statusTag: 'done' }));
+  await waitUntil(() => driver.turns.length === 2);
+  const token = member().pendingPullAckToken;
+  assert.ok(token);
+  driver.turns[1].finish(output('', { action: 'no_op' }));
+  await waitUntil(() => member().tokensTotal === 123 && member().sessionState === 'idle');
+  assert.equal(member().pendingPullAckToken, token);
+  assert.equal(engine.store.listPosts(runId).length, 2);
+  assert.equal(driver.turns.length, 2);
+  assert.deepEqual(errors, []);
+});
+
+test('point-read between claim and send silently retires the batch without a driver turn or a budget charge', async t => {
+  const { start, host, engine, driver, errors } = await fixture(t);
+  const runId = start('dispatch race');
+  const member = () => engine.store.getMember(runId, 'backend')!;
+  await waitUntil(() => member().lastPulledSeq === 1);
+  const update = engine.post({ runId, asRoleId: 'reviewer', mentions: ['backend'], text: 'withdrawn reason' });
+  assert.ok(update.posted);
+  const original = host.mirror.syncRun.bind(host.mirror);
+  let interleaved = false;
+  host.mirror.syncRun = async id => {
+    const snapshot = await original(id);
+    if (!interleaved && engine.store.listOutboxRecords({ runId, status: 'leased' }).some(r => r.targetSeq === update.post.seq)) {
+      interleaved = true;
+      engine.read({ runId, asRoleId: 'backend', seqs: [update.post.seq] });
+    }
+    return snapshot;
+  };
+  const watermark = engine.getLatestChangeRevision();
+  driver.turns[0].finish(output('', { action: 'no_op' }));
+  await waitUntil(() => interleaved);
+  await engine.doorbell.drain();
+  assert.equal(driver.turns.length, 1);
+  assert.equal(engine.store.getRun(runId)!.autonomousWakesSinceUser, 0);
+  assert.equal(engine.getChangesSince(watermark).filter(d => d.delta.type === 'DoorbellFired').length, 0);
+  assert.equal(engine.store.listOutboxRecords({runId}).at(-1)!.status, 'delivered');
+  assert.deepEqual(errors, []);
+});
+
+test('a Pipeline handoff wakes the next stage without sending the expired transition post', async t => {
+  const { start, engine, driver, errors } = await fixture(t);
+  const runId = start('Review the staged work');
+  await waitUntil(() => engine.store.getMember(runId, 'backend')!.lastPulledSeq === 1);
+  const transition = engine.post({ runId, asRoleId: 'backend', text: 'private-to-old-stage marker',
+    expireAfterCurrentStage: true, statusTag: 'done', expectedStageEpoch: 1, callId: 'stage-handoff' });
+  assert.ok(transition.posted && transition.stageAdvanced?.toStageId === 'review');
+  await waitUntil(() => driver.turns.length === 2);
+  assert.match(driver.turns[1].request.prompt, /@reviewer/);
+  assert.doesNotMatch(driver.turns[1].request.prompt, /private-to-old-stage marker/);
+  await waitUntil(() => engine.store.getMember(runId, 'reviewer')!.lastPulledSeq === 1);
+  assert.deepEqual(engine.store.getMember(runId, 'reviewer')!.pointPulledSeqs, []);
+
+  driver.turns[0].finish(output('', { action: 'no_op' }));
+  await waitUntil(() => engine.store.getMember(runId, 'backend')!.sessionState === 'idle');
+  const rollback = engine.post({ runId, asRoleId: 'reviewer', text: 'expired-rework-marker',
+    expireAfterCurrentStage: true, statusTag: 'changes-requested', expectedStageEpoch: 2, callId: 'stage-rollback' });
+  assert.ok(rollback.posted && rollback.stageAdvanced?.stageEpoch === 3);
+  await waitUntil(() => driver.turns.length === 3);
+  assert.equal(driver.turns[2].request.sessionId, driver.turns[0].request.sessionId);
+  assert.match(driver.turns[2].request.prompt, /epoch 3/);
+  assert.doesNotMatch(driver.turns[2].request.prompt, /private-to-old-stage marker|expired-rework-marker/);
+  assert.deepEqual(errors, []);
+});
+
+test('one coordinator turn receives both wave results, including an early result with no recipients', async t => {
+  const { cwd, engine, driver, errors } = await fixture(t);
+  const { run: { runId } } = engine.startRun({ project: cwd, presetId: 'swarm-auto', requirement: 'Collect both reports',
+    rolesOverride: { 'tech-lead': { client: 'codex', model: 'mock' }, backend: { client: 'codex', model: 'mock' },
+      frontend: { client: 'codex', model: 'mock' } } });
+  const member = (role: string) => engine.store.getMember(runId, role)!;
+  await waitUntil(() => member('tech-lead').lastPulledSeq === 1);
+  const leadSession = driver.turns[0].request.sessionId;
+  const roles = ['backend', 'frontend'];
+  driver.turns[0].finish(output('Collect results', { action: 'post', kind: 'note', mentions: roles, waitFor: roles }));
+  await waitUntil(() => roles.every(role => member(role).lastPulledSeq === 2));
+  const turn = (role: string) => driver.turns.find(d => 'codex:' + d.request.sessionId === member(role).participantKey)!;
+  turn('backend').finish(output('early-result-marker', { action: 'post', statusTag: 'done', mentions: [], replyTo: 2 }));
+  await waitUntil(() => member('backend').currentActivity === null && engine.store.getRun(runId)!.nextSeq === 4);
+  assert.equal(driver.turns.filter(d => d.request.sessionId === leadSession).length, 1);
+  engine.post({ runId, asRoleId: 'backend', text: 'unrelated-marker', mentions: [] });
+  turn('frontend').finish(output('last-result-marker', { action: 'post', statusTag: 'approved', replyTo: 2 }));
+  await waitUntil(() => driver.turns.some((d,i) => i > 0 && d.request.sessionId === leadSession));
+  const leadTurns = driver.turns.filter(d => d.request.sessionId === leadSession);
+  assert.equal(leadTurns.length, 2);
+  assert.match(leadTurns[1].request.prompt, /early-result-marker/);
+  assert.match(leadTurns[1].request.prompt, /last-result-marker/);
+  assert.doesNotMatch(leadTurns[1].request.prompt, /unrelated-marker/);
+  await waitUntil(() => member('tech-lead').pointPulledSeqs.includes(5));
+  assert.equal(member('tech-lead').lastPulledSeq, 1);
+  assert.deepEqual(member('tech-lead').pointPulledSeqs, [3, 5]);
   assert.deepEqual(errors, []);
 });

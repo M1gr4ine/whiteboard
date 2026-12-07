@@ -19,6 +19,9 @@ import {
 
 export interface DoorbellDeliveryPayload {
   eventId?: string;
+  triggerSeqs?: number[];
+  /** Recheck the lease and prepared post revisions after asynchronous prompt assembly. */
+  checkBeforeSend?: (posts: ReadonlyArray<{ seq: number; globalRevision: number }>) => 'send' | 'skip' | 'retry';
   runId: string;
   runTitle: string;
   roleId: string;
@@ -40,11 +43,13 @@ export interface SpawnResult {
   initialState?: SessionRunState;
 }
 
+export type DeliveryResult = SpawnResult | 'skip' | 'retry';
+
 export interface DoorbellTransport {
   spawnSession(
     payload: DoorbellDeliveryPayload,
-  ): Promise<SpawnResult> | SpawnResult;
-  enqueueDoorbell(payload: DoorbellDeliveryPayload): Promise<void> | void;
+  ): Promise<DeliveryResult> | DeliveryResult;
+  enqueueDoorbell(payload: DoorbellDeliveryPayload): Promise<void | 'skip' | 'retry'> | void | 'skip' | 'retry';
   hasActiveTurn?(runId: string): boolean;
 }
 
@@ -155,6 +160,7 @@ export interface DoorbellManagerOptions {
   providers?: ProviderCapability[];
   now: () => number;
   emit: (event: BoardDeltaEvent) => void;
+  isStillTargeted?: (record: OutboxRecord, seq: number) => boolean;
   onHold?: (record: OutboxRecord, outcome: DoorbellNotifyOutcome) => void;
   onManualDeliveryFailure?: (record: OutboxRecord, token: string, participantKey: string | null, message: string) => void;
 }
@@ -179,6 +185,7 @@ export class DoorbellManager {
   private readonly observedSessions = new Map<string, SessionLiveState>();
   private readonly inFlight = new Set<Promise<void>>();
   private readonly demoTransport = new InMemoryDoorbellTransport();
+  private readonly isStillTargeted: DoorbellManagerOptions['isStillTargeted'];
   private readonly onHold?: DoorbellManagerOptions['onHold'];
   private readonly onManualDeliveryFailure?: DoorbellManagerOptions['onManualDeliveryFailure'];
   private timer?: ReturnType<typeof setInterval>;
@@ -188,6 +195,7 @@ export class DoorbellManager {
   constructor(options: DoorbellManagerOptions) {
     this.store = options.store;
     this.onHold = options.onHold;
+    this.isStillTargeted = options.isStillTargeted;
     this.onManualDeliveryFailure = options.onManualDeliveryFailure;
     this.hasHostTransport = options.transport !== null;
     this.transport = options.transport ?? new InMemoryDoorbellTransport();
@@ -385,10 +393,13 @@ export class DoorbellManager {
     if (this.timer) clearInterval(this.timer);
   }
 
+  private liveTriggers(record: OutboxRecord, member: StoredBoardMember, now: number) {
+    return this.store.liveTriggerSeqs(record, member, now, this.isStillTargeted);
+  }
+
   dispatchOutboxRecord(record: OutboxRecord, options?: {countTowardAutonomousBudget?: boolean}): DoorbellNotifyOutcome {
     if (this.closed) return {status:'deferred',reason:'closed'};
-    const {eventId,runId,roleId,targetSeq} = record;
-    const countBudget = options?.countTowardAutonomousBudget ?? record.countTowardAutonomousBudget;
+    const {eventId,runId,roleId} = record;
     const claim = this.store.withWriteTransaction(() => {
       const now = this.now();
       const demo = this.store.isDemoRun(runId);
@@ -402,22 +413,18 @@ export class DoorbellManager {
         return { outcome: { status: 'skipped', reason } as const, change: this.appendRunChange(runId, now) };
       };
       const run = this.store.getRun(runId);
-      if (!run || !member || run.status === 'completed' || run.status === 'archived' ||
-          (record.kind !== 'manual_retry' && ((record.kind !== 'edit_redelivery' && member.doorbellSeq >= targetSeq) || member.lastPulledSeq >= targetSeq || member.pointPulledSeqs.includes(targetSeq)))) {
-        return retire('already_handled_or_terminal');
+      record = this.store.getOutboxRecord(eventId) ?? record;
+      if (!run || !member || run.status === 'completed' || run.status === 'archived') return retire('terminal');
+      if (member.executionMode !== 'external' && run.status !== 'running') return { outcome: { status: 'deferred', reason: run.status } as const };
+      const triggers = this.liveTriggers(record, member, now);
+      if (!triggers.length) return retire('no_live_triggers');
+      if ((record.kind === 'spawn' || record.kind === 'doorbell') &&
+          this.store.heldCompletionSeqs(runId, roleId, triggers, now).length === triggers.length) {
+        return { outcome: { status: 'deferred', reason: 'swarm_wait' } as const };
       }
-      if (record.kind !== 'manual_retry' && record.kind !== 'decision_resume') {
-        const post = this.store.getPost(runId, targetSeq);
-        if (post && (post.status === 'retracted' || post.status === 'expired' || post.supersededBySeq !== null ||
-            (post.status === 'edited' && !post.mentions.includes('at-all') && !post.mentions.includes('@all') &&
-             (() => {
-               const roles = new Set(this.store.listMembers(runId).map(m => m.roleId));
-               const explicit = post.mentions.filter(m => m.startsWith('@') && roles.has(m.slice(1).toLowerCase()) && m.slice(1).toLowerCase() !== post.authorRole);
-               return explicit.length > 0 && !explicit.some(m => m.slice(1).toLowerCase() === roleId);
-             })()))) {
-          return retire('no_longer_targeted');
-        }
-      }
+      const targetSeq = triggers[triggers.length - 1];
+      const countBudget = record.triggerSeqs ? this.store.batchCostsTurn(runId, triggers)
+        : options?.countTowardAutonomousBudget ?? record.countTowardAutonomousBudget;
       if (member.executionMode === 'external') {
         const token = this.store.leaseOutboxRecord(eventId, now + 60000, now);
         if (!token) return unavailable;
@@ -429,7 +436,6 @@ export class DoorbellManager {
         }, now);
         return { outcome: { status: 'deferred', reason: 'awaiting_external' } as DoorbellNotifyOutcome, change };
       }
-      if (run.status !== 'running') return { outcome: { status: 'deferred', reason: run.status } as const };
       const spawn = member.materialization === 'standby' || (member.materialization === 'spawning' && !member.participantKey);
       const observed = member.participantKey ? (demo ? this.observedSessions.get(`${runId}/${member.participantKey}`) : undefined) ??
         this.observedSessions.get(member.participantKey) : undefined;
@@ -461,6 +467,10 @@ export class DoorbellManager {
         if (run.autonomousWakesSinceUser >= run.maxAutonomousTurns) return defer({status:'turn_budget_exceeded',roleId});
         if (run.autonomousWakesSinceUser + reservations.n >= run.maxAutonomousTurns) return defer({status:'deferred',reason:'budget_reserved'});
       }
+      if (record.kind === 'spawn' || record.kind === 'doorbell') {
+        this.store.db.prepare('UPDATE board_doorbell_outbox SET batch_sealed=1, count_toward_autonomous_budget=? WHERE event_id=?')
+          .run(Number(countBudget), eventId);
+      }
       const roleProfile = this.store.getRoleProfile(member.templateRoleId ?? roleId);
       const sandboxMode: SandboxMode =
         member.effectiveSandboxMode ?? roleProfile?.sandboxMode ??
@@ -473,12 +483,24 @@ export class DoorbellManager {
         workspaceCwd:member.workspaceCwd,throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq,
         doorbellText:formatDoorbellText({runId,runTitle:run.title,roleId,throughSeq:targetSeq,lastPulledSeq:member.lastPulledSeq}),
         isLazySpawn:spawn,
+        triggerSeqs: record.kind === 'manual_retry' ? [] : triggers,
+        checkBeforeSend: posts => this.store.withReadTransaction(() => {
+          const at = this.now();
+          const leased = this.store.getOutboxRecord(eventId);
+          if (leased?.leaseToken !== token || (leased.leaseUntilMs ?? 0) <= at) return 'retry';
+          if (this.store.getRun(runId)?.status !== 'running') return 'retry';
+          const current = this.store.getMember(runId, roleId)!;
+          const live = this.liveTriggers(leased, current, at);
+          if (!live.length) return 'skip';
+          if (live.length !== triggers.length || live.some((seq, i) => seq !== triggers[i])) return 'retry';
+          return this.store.promptStillCurrent(runId, current, posts, at) ? 'send' : 'retry';
+        }),
       };
-      return {token, payload, demo, change: this.appendRunChange(runId, now)};
+      return {token, payload, countBudget, targetSeq, demo, change: this.appendRunChange(runId, now)};
     });
     if ('change' in claim && claim.change) this.emit(claim.change);
     if (claim.outcome) return claim.outcome;
-    const {token, payload} = claim;
+    const {token, payload, countBudget, targetSeq} = claim;
     const requeue = () => {
       if (this.closed) return;
       const now = this.now();
@@ -497,11 +519,16 @@ export class DoorbellManager {
       requeue();
       return { status: 'deferred', reason: 'transport_or_ack_failed' };
     };
-    const acknowledge = (result?: SpawnResult | void) => {
+    const acknowledge = (result?: DeliveryResult | void) => {
+      if (result === 'retry') return requeue();
       if (this.closed) return;
       const now = this.now();
       const changes = this.store.withWriteTransaction(():BoardDeltaEvent[] => {
         if (!this.store.markOutboxDelivered(eventId,token,now)) return [];
+        if (result === 'skip') {
+          const change = this.appendRunChange(runId, now);
+          return change ? [change] : [];
+        }
         const current = this.store.getMember(runId,roleId)!;
         const run = this.store.getRun(runId)!;
         if (countBudget) this.store.updateRun(runId,{autonomousWakesSinceUser:run.autonomousWakesSinceUser+1,updatedAtMs:now});
@@ -519,7 +546,7 @@ export class DoorbellManager {
       for (const change of changes) this.emit(change);
     };
     const adapter = claim.demo ? this.demoTransport : this.transport;
-    let delivery: SpawnResult | void | Promise<SpawnResult | void>;
+    let delivery: DeliveryResult | void | Promise<DeliveryResult | void>;
     try {
       delivery = payload.isLazySpawn ? adapter.spawnSession(payload) : adapter.enqueueDoorbell(payload);
     } catch (error) {
@@ -533,6 +560,8 @@ export class DoorbellManager {
     }
     try {
       acknowledge(delivery);
+      if (delivery === 'skip') return { status: 'skipped', reason: 'no_live_triggers' };
+      if (delivery === 'retry') return { status: 'deferred', reason: 'prompt_changed' };
       return {status:'fired',isLazySpawn:payload.isLazySpawn,payload};
     } catch {
       requeue();

@@ -103,7 +103,9 @@ it('ignores a delivery acknowledgement arriving after archive', async () => {
       {participantKey:'codex:test',roleId:'backend',client:'codex'}).run;
     engine.observeSession({participantKey:'codex:test',client:'codex',state:'idle',openRequestCount:0,activeSubagentCount:0});
     const before = engine.store.getMember(run.runId,'backend')!.doorbellSeq;
-    const record = engine.store.enqueueOutbox({runId:run.runId,roleId:'backend',targetSeq:20,kind:'doorbell',payloadText:'',nowMs:1000});
+    const source = engine.post({ runId: run.runId, text: 'transport fixture', asRoleId: 'reviewer', mentions: [] });
+    assert.ok(source.posted);
+    const record = engine.store.enqueueOutbox({runId:run.runId,roleId:'backend',targetSeq:source.post.seq,kind:'doorbell',payloadText:'',nowMs:1000});
     engine.doorbell.dispatchOutboxRecord(record);
     assert.equal(engine.store.getOutboxRecord(record.eventId)?.status,'leased');
     engine.updateRun(run.runId,{archived:true});

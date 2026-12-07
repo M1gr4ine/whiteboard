@@ -1,6 +1,6 @@
 {
   "name": "@whiteboard/engine",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "description": "SQLite WAL BoardEngine, pull-on-demand timeliness, parallel join barrier, and text-free idle doorbell",
   "main": "./dist/index.js",

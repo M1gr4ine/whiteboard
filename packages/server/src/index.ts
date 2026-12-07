@@ -169,7 +169,8 @@ export async function startWhiteboardServer(
   try {
     if (config.dbPath !== ':memory:') unpublish = publishInstance({ host: bound.host, port: bound.port, dbPath: config.dbPath, webDistDir: config.webDistDir,
       bridgeToken, version: SERVER_VERSION, startedAtMs: httpServer.startedAtMs }, overrides.appDataDir);
-    hostRuntime?.rehydrateIdleSessions();
+    if (hostRuntime) hostRuntime.rehydrateIdleSessions();
+    else engine.restoreHostedSessions([]);
     if (shouldDiscoverOnStart) void refreshModels().catch(reportRefreshFailure);
     else {
       if (hostRuntime) engine.doorbell.recover();

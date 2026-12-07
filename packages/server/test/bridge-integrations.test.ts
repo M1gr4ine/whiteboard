@@ -83,6 +83,15 @@ test('published instance, real HTTP model/human channels and durable restart bin
     swarmPlan: { goal: 'verify', groups: [{ id: 'g', title: 'work', ownerRoleIds: ['backend'], status: 'pending' }] } });
   assert.equal(posted.post.authorRole, 'tech-lead');
   assert.equal((await ui('bootstrap')).activeRunDetail.run.swarmPlan?.goal, 'verify');
+  const dispatch = await rpc('post', { text: 'two reviews', mentions: ['backend', 'frontend'], waitFor: ['backend', 'frontend'] });
+  for (const role of ['backend', 'frontend']) {
+    server.engine.read({ runId, asRoleId: role });
+    const report = server.engine.post({ runId, asRoleId: role, text: 'review complete', statusTag: 'done',
+      expectedStageEpoch: 1, replyTo: dispatch.post.seq, callId: 'wave-' + role });
+    assert.ok(report.posted);
+    assert.equal((await pending(runId)).unreadCount, role === 'backend' ? 0 : 2);
+  }
+  await rpc('read');
   const card = await rpc('askUser', { question: 'Proceed?', whyAsking: 'panel check', options: [{ id: 'yes', label: 'Yes' }] });
   const answer = await ui('answerCard', { seq: card.post.seq, optionLabel: 'Yes', surface: 'hub' });
   assert.equal(answer.resolution.decidedBySurface, 'embed');

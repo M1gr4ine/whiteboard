@@ -29,32 +29,23 @@
 ### 4. [已落地] 实时文件夹底部停靠、向下收拢耳条与 Swarm 图谱真动态流转（`packages/web`）
 
 - **实时工作卡片底部连续停靠（`LiveWorkingFolderStack` + `ChatComposer`）**：将 `LiveWorkingFolderStack` 从滚动消息流内部移出，经 `ChatComposer` 顶边停靠槽（`px-6` 精确对齐 `24px` 圆角切点）零缝贴附在底部输入栏正上方，并结合 `ResizeObserver` 在贴底阅读时自动保持最新消息可见；`@` 自动补全菜单改为输入栏上方独立浮层，不打断停靠层级。
-- **从上向下收拢动效与 M3 细腻强调线**：采用底部锚定的 `grid-template-rows: 1fr -> 0fr` + `translateY` 向下收拢，收缩后移除悬浮展开药丸条，仅保留紧贴输入栏顶边的平底头像标签耳；将原先撑满圆角的粗色条改为平直顶边内缩 `1.75px` 的 M3 `color-mix` 柔和指示细线，消除圆角裁切锯齿与多重高饱和边框冲突。
+- **从上向下收拢动效与 M3 细腻强调线**：采用底部锚定的 `grid-template-rows: 1fr -> 0fr` + `translateY` 向下收拢，收缩后移除悬浮展开药丸条，仅保留紧贴输入栏顶边的可横向滚动平底头像标签耳；将原先撑满圆角的粗色条改为平直顶边内缩 `1.75px` 的 M3 `color-mix` 柔和指示细线，严格遵守零滤镜 GPU 属性白名单并确保双主题对比度达标。
 - **Swarm 图谱（`蜂巢` & `流转`）真动态动画重做**：扩大蜂巢单元步距（`HEX_STEP_R = HEX_R + 24`，相邻六边形可视连线通道由 `5.2` 扩展至 `35+` SVG 单位，彻底解决窄缝连线与箭头挤压）并支持双向并发弧线分道；统一 `userSpaceOnUse` 锐利方向箭头，新增持续流动虚线流（`stroke-dashoffset`）、活跃六边形/节点周界巡航光轨、常态巡航方向箭头及实时/回放双脉冲方向穿梭信标 + 到达波纹环，严守零 `filter` / `backdrop-filter` GPU 合成器定律并完整兼容 `reducedMotion`。
+
+### 5. [已落地] Swarm 编排机制与 Token 消耗优化（P0-1 ~ P2）
+
+- **P0-1 · 正文提及与回执唤醒解耦**：显式 `mentions`（含 `[]`）严格覆盖正文 `@role` 解析，仅手写用户帖或未传 `mentions` 时回退正文解析；同步收紧宿主专家系统提示词。
+- **P0-2 · 门铃合批、发送前空批跳过与 `stage_handoff` 独立保护**：普通宿主门铃按 `(runId, roleId)` 合批保存精确触发帖号并冻结已租出批次；领取与 `driver.sendTurn()` 前同快照过滤失效帖号，空批静默退休（不计预算、不发 `DoorbellFired`、不启回合）；Pipeline 阶段推进/返工使用独立 `stage_handoff` 门铃避免被 `expireAfterCurrentStage` 误吞。
+- **P0-3 · 收窄用户/系统帖完成前未读拦截**：定向用户帖仅作用于目标岗位，系统单岗位失败通知（`mentions: ['@user']`）不再阻塞任何 worker，同时完整保留 `getTargetRoleIds()` 原地编辑锁。
+- **P1 · 主导人显式 `waitFor` 波次等待 + `no_op` 兜底**：`waitFor` 绑定派工帖号、`stageEpoch`、本轮派工岗位实例与拉取记录，波次齐集或异常打破时一次归集全部有效完成帖并精确点读；支持显式 `action: "no_op"` 兜底记录用量且不发空确认帖、不清未确认 `pullAckToken`。
+- **P2 · 可选预算上限预设与档位建议**：保留内建 `0 = unlimited`，新增幂等迁移的可选预算预设 `swarm-budget-12` 及思考档位分层建议。
 
 ---
 
-## 近期优先待办（编排 Token 优化）
+## 近期优先待办
 
-### A. Swarm 编排机制与 Token 消耗优化（联合 Astra 评审方案）
-
-针对长时 Swarm 会话实测暴露的三大开销源（主导人约 57% 空确认唤醒、过时门铃二次重唤醒、无关用户/系统帖拦全员），按优先级分阶段落地：
-
-- **P0-1 · 拆分「正文提及」与「回执唤醒收件人」**：
-  - 宿主回执显式提供 `mentions`（含空数组 `[]`）时，引擎严格以该列表作为动作收件人，不再把正文里的 `@role` 自动并入唤醒目标（仅手写用户帖或未传 `mentions` 的调用沿用正文解析），彻底消除“汇报/确认帖误二次唤醒在岗成员”的问题。
-  - 收紧专家提示词：`@` 只点下一步需要动作的角色，进展引用 `#帖号`，不顺手抄送主导人触发空转。
-- **P0-2 · 按 `(runId, roleId)` 合并积压普通门铃 + 发送前空批跳过**：
-  - 普通宿主门铃入队时按 `(runId, roleId)` 合批并保留**精确触发帖号集合**（不单用 `MAX(target_seq)`，避免高序号撤回误丢低序号）；已租出批次冻结，新到达进入下一批。
-  - 领取和 `driver.sendTurn()` 前用同一时间快照剔除已点读、撤回、过期、被覆盖或改派的帖号；若剩余有效原因为 0 则静默退休（不计预算、不发 `DoorbellFired`、不发起模型回合），同时保持 `manual_retry`、`decision_resume`、免预算 `edit_redelivery`、Pipeline 阶段交接、`awaiting_external` 以及中途追加需求零漏送。
-- **P0-3 · 收窄 `@user` / `@system` 完成前未读拦截（保留既有编辑锁）**：
-  - 用户帖明确 `@<role>` 时，仅在目标岗位的完成前守卫与增量投递中生效，不再拦截其他无关 worker；无明确收件人、`at-all` 与全局 `spec` 保持全员有效。
-  - `@system` 单岗位失败通知（`mentions: ['@user']`）将 `@user` 识别为明确人类收件人，不再阻塞任何 worker。
-  - 保持 `getTargetRoleIds()` 的用户帖原地编辑锁不变，不破坏既有 custody 契约。
-- **P1 · 主导人显式 `waitFor` 波次等待 + `no_op` 兜底**：
-  - 主导人并行派工时可在回执可选声明 `waitFor: string[]`（绑定本次派工帖号与 `stageEpoch`，仅接受本轮实际派工的岗位实例）：仅暂缓普通 `done/approved` 直到波次齐集后单次唤醒主导人；遇 `blocked`、`changes-requested`、直接向主导人提问、用户新指令或 `recordHostedTurnFailure`（独立失败出口）立即打破等待；暂停/恢复/拍板答复/重启时自动清理，杜绝死锁。
-  - 补充显式 `action: "no_op"` 回执作为兜底（结束回合、记录用量、不发空确认帖、不清未确认 `pullAckToken`，同时保留空输出报错逻辑）。
-- **P2 · 思考档位分层与可选预算上限预设**：
-  - 岗位日常协调与常规审查优先配置 `medium`/`high` 思考档位，复杂难题再手动提档；长任务可采用带 `maxAutonomousTurns`（如 `12`）的 Swarm 预设配合现有决策卡续期（保留内建 `0 = unlimited`）；暂不做自动轮换线程。
+- **外部主协调会话事件驱动静默待机/唤醒**：对齐原版 Swarm 主协调待机体验，由插件通过 Whiteboard SSE / 侧边看板在命中 `awaiting_external` 或有人呼唤主导人时再事件驱动唤醒主会话，彻底告别 timer 轮询与等待期 Token 浪费。
+- **`AcpDriver` 暂停/取消强中止保障**：修复运行暂停发出 `session/cancel` 后 `agy acp --process-per-session` 子进程未及时中断导致后台继续执行回合的问题。
 
 ---
 

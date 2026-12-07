@@ -29,6 +29,7 @@ for (const boundary of ['after-command-commit', 'after-host-ack']) {
         }
       }});
       const {run} = engine.startRun({title:'recover',requirement:'deliver',presetId:'quick-fix',bindCallerAs:'backend'},{participantKey:'codex:recovery'});
+      engine.post({runId:run.runId,text:'persisted trigger',asRoleId:'reviewer',mentions:[]});
       engine.store.withWriteTransaction(()=>engine.store.enqueueOutbox({eventId:'wake',runId:run.runId,roleId:'backend',kind:'doorbell',targetSeq:2,payloadText:'',nowMs:1000}));
       if(boundary==='after-command-commit') process.exit(72);
       engine.observeSession({participantKey:'codex:recovery',client:'codex',state:'idle',openRequestCount:0,activeSubagentCount:0});

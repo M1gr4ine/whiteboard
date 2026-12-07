@@ -148,7 +148,9 @@ test('hooks update exactly one binding, preserve unspecified fields, and never d
   const role = 'tech-lead';
   assert.equal(engine.store.getMember(first, role)!.effectiveModel, 'initial-model');
   assert.equal(engine.store.getMember(first, role)!.effectiveReasoningEffort, 'medium');
-  const pending = engine.store.enqueueOutbox({ runId: first, roleId: role, targetSeq: 2, kind: 'doorbell', payloadText: '', nowMs: Date.now() });
+  const source = engine.post({ runId: first, asRoleId: 'backend', text: 'pending', mentions: [] });
+  assert.ok(source.posted);
+  const pending = engine.store.enqueueOutbox({ runId: first, roleId: role, targetSeq: source.post.seq, kind: 'doorbell', payloadText: '', nowMs: Date.now() });
   const before = engine.getLatestChangeRevision();
   assert.ok(engine.updateExternalMemberState(first, role, { sessionState: 'working', model: 'model-A',
     modelSource: 'host_hook', reasoningEffort: 'high', activitySummary: 'reviewing' }));
@@ -250,4 +252,20 @@ test('legacy start receipts replay with explicit host mode but cannot be reused 
   assert.equal(engine.lookupStartRunIdempotency(external, caller)?.run.runId, started.run.runId);
   assert.throws(() => engine.startRun({ ...external, bindCallerModelSource: 'explicit' }, caller),
     { code: 'IDEMPOTENCY_CONFLICT' });
+});
+
+test('a Pipeline stage handoff remains visible to an external owner until the transition is pulled', t => {
+  const engine = new BoardEngine({ transport: null });
+  t.after(() => engine.close());
+  const { run: { runId } } = engine.startRun({ ...externalStart, presetId: 'quick-fix', bindCallerAs: 'reviewer' }, caller);
+  engine.read({ runId, asRoleId: 'backend' });
+  const done = engine.post({ runId, asRoleId: 'backend', statusTag: 'done', expectedStageEpoch: 1,
+    callId: 'handoff', text: 'previous stage only', expireAfterCurrentStage: true });
+  assert.ok(done.posted);
+  engine.doorbell.recover(runId);
+  assert.equal(engine.store.getMember(runId, 'reviewer')!.awaitingExternalSeq, done.post.seq);
+  const read = engine.read({ runId, seqs: [done.post.seq] }, caller);
+  assert.equal(read.posts.length, 0);
+  assert.equal(read.tombstones[0].seq, done.post.seq);
+  assert.equal(engine.store.getMember(runId, 'reviewer')!.awaitingExternalSeq, null);
 });

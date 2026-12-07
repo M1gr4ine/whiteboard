@@ -221,6 +221,7 @@ export interface BoardPostRequest {
   kind?: Exclude<PostKind, 'spec' | 'decision'>;
   statusTag?: StatusTag;
   mentions?: string[];
+  waitFor?: string[];
   replyTo?: number;
   supersedes?: number;
   ttlMs?: number;
@@ -343,6 +344,7 @@ export interface AlreadyPulledError {
 }
 
 export interface BoardEditRequest {
+  mentions?: string[];
   summary?: string | null;
   runId?: string;
   seq: number;

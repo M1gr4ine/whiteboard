@@ -347,6 +347,8 @@ export interface BoardPost {
   summary?: string | null;
   /** Normalized mention tokens, e.g. ['@architect', '@user', 'at-all'] */
   mentions: string[];
+  /** Explicit recipients override implicit reply and coordinator routing. */
+  explicitMentions?: boolean;
   kind: PostKind;
   statusTag: StatusTag | null;
   decision: BoardDecisionSpec | null;

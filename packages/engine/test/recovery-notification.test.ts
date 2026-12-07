@@ -13,6 +13,7 @@ test('expired persisted lease wakes other processes once even when the run is pa
   const initial = new BoardEngine({ dbPath, now: () => now, transport: null });
   const { run } = initial.startRun({ title: 'paused', requirement: 'lease', presetId: 'quick-fix',
     bindCallerAs: 'backend' }, { participantKey: 'codex:external' });
+  initial.post({ runId: run.runId, text: 'persisted trigger', asRoleId: 'reviewer', mentions: [] });
   initial.store.updateRun(run.runId, { status: 'paused' });
   initial.store.enqueueOutbox({ eventId: 'expired-lease', runId: run.runId, roleId: 'backend', targetSeq: 2,
     kind: 'doorbell', payloadText: '', nowMs: now });
@@ -57,6 +58,7 @@ test('lease acquisition and failed delivery publish refreshes', async () => {
   try {
     const { run } = engine.startRun({ title: 'claim', requirement: 'lease', presetId: 'quick-fix',
       bindCallerAs: 'backend' }, { participantKey: 'codex:bound' });
+    engine.post({ runId: run.runId, text: 'persisted trigger', asRoleId: 'reviewer', mentions: [] });
     engine.store.enqueueOutbox({ eventId: 'claim-lease', runId: run.runId, roleId: 'backend', targetSeq: 2,
       kind: 'doorbell', payloadText: '', nowMs: 1000 });
     const writeCount = () => engine.store.db.prepare('SELECT total_changes() AS n').get()!.n;

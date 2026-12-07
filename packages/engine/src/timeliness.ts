@@ -236,7 +236,7 @@ export function hasMemberPulledSeq(
  * Human GUI views NEVER lock a seq.
  */
 export function getTargetRoleIds(
-  post: Pick<BoardPost, 'authorRole' | 'mentions'>,
+  post: Pick<BoardPost, 'authorRole' | 'mentions' | 'explicitMentions'>,
   members: BoardRunMember[],
   replyToAuthorRole?: string | null,
 ): string[] {
@@ -262,14 +262,15 @@ export function getTargetRoleIds(
     ),
   );
 
-  return explicitTargets.length ? explicitTargets : replyToAuthorRole && replyToAuthorRole !== post.authorRole && enrolledRoleSet.has(replyToAuthorRole) ? [replyToAuthorRole] : [];
+  if (explicitTargets.length || post.explicitMentions || post.mentions.includes('@user')) return explicitTargets;
+  return replyToAuthorRole && replyToAuthorRole !== post.authorRole && enrolledRoleSet.has(replyToAuthorRole) ? [replyToAuthorRole] : [];
 }
 
 /**
  * Returns the subset of targeted enrolled roles that have already pulled `post.seq`.
  */
 export function getPulledByTargetRoleIds(
-  post: Pick<BoardPost, 'seq' | 'authorRole' | 'mentions'>,
+  post: Pick<BoardPost, 'seq' | 'authorRole' | 'mentions' | 'explicitMentions'>,
   members: BoardRunMember[],
   replyToAuthorRole?: string | null,
 ): string[] {
@@ -322,15 +323,8 @@ export function enrichPostForView(
 }
 
 /**
- * Exact relevance predicate:
- * Live visible terminal leaf with `author_role != role_id` where:
- *   - `author_role IN ('user', 'system')`, OR
- *   - `kind === 'spec'`, OR
- *   - `mentions` includes `@<role_id>`, OR
- *   - `mentions` includes `at-all` / `@all`.
- *
- * CRITICAL: Parallel peer `[done]` posts targeting `@qa` or untargeted MUST NOT
- * block another parallel role from posting `[done]`.
+ * The unread guard and incremental host delivery use the same recipient policy.
+ * Custody of user and system posts is intentionally broader (see getTargetRoleIds).
  */
 export function isRelevantPostForRole(
   post: StoredBoardPost,
@@ -355,7 +349,7 @@ export function isRelevantPostForRole(
 }
 
 export function isPostAddressedToRole(
-  post: Pick<BoardPost, 'authorRole' | 'kind' | 'mentions'> & Partial<Pick<BoardPost, 'statusTag'>>,
+  post: Pick<BoardPost, 'authorRole' | 'kind' | 'mentions' | 'explicitMentions'> & Partial<Pick<BoardPost, 'statusTag'>>,
   roleId: string,
   swarmCoordinatorRoleId?: string | null,
   replyToAuthorRole?: string | null,
@@ -365,6 +359,7 @@ export function isPostAddressedToRole(
   if (post.authorRole === roleId) {
     return false;
   }
+  if (post.kind === 'spec') return true;
   if (
     swarmCoordinatorRoleId &&
     isSwarmCoordinatorGatedPost({
@@ -376,21 +371,15 @@ export function isPostAddressedToRole(
   ) {
     return roleId === swarmCoordinatorRoleId;
   }
-  if (swarmCoordinatorRoleId && roleId === swarmCoordinatorRoleId) {
-    return true;
+  if (post.mentions.includes('at-all') || post.mentions.includes('@all')) return true;
+  if (post.mentions.includes('@' + roleId)) return true;
+  const addressed = post.mentions.some(m => m === '@user' || (m !== '@' + post.authorRole && enrolledRoleIds?.has(m.slice(1))));
+  if (addressed) return false;
+  if (!post.explicitMentions && replyToAuthorRole !== post.authorRole && replyToAuthorRole && enrolledRoleIds?.has(replyToAuthorRole)) {
+    return replyToAuthorRole === roleId;
   }
-  if (post.authorRole === 'user' || post.authorRole === 'system') {
-    return true;
-  }
-  if (post.kind === 'spec') {
-    return true;
-  }
-  if (replyToAuthorRole === roleId && !post.mentions.some(m => m.startsWith('@') && m.slice(1).toLowerCase() !== post.authorRole && enrolledRoleIds?.has(m.slice(1).toLowerCase()))) return true;
-  const directMention = `@${roleId.toLowerCase()}`;
-  return post.mentions.some((m) => {
-    const lower = m.toLowerCase();
-    return lower === directMention || lower === 'at-all' || lower === '@all';
-  });
+  if (post.authorRole === 'user' || post.authorRole === 'system') return true;
+  return !post.explicitMentions && roleId === swarmCoordinatorRoleId;
 }
 
 export function collectUnreadRelevantPosts(

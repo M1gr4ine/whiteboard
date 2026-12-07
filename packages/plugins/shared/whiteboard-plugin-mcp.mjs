@@ -35,7 +35,7 @@ const tools = [
   tool('open_board', '打开当前会话已绑定的看板。不创建任务，不标记已读。', schema({}), panelMeta, { title: 'Whiteboard', annotations: { readOnlyHint: true, openWorldHint: false } }),
   tool('read', '拉取未读或指定帖号；仅此模型通道推进成员游标。', schema({ since: num, seqs: array(num), limit: num })),
   tool('post', '以当前成员身份发帖；完成前处理未读，使用 pullAckToken 确认。', schema({
-    text: str, summary: str, kind: str, statusTag: str, mentions: array(str), replyTo: num, supersedes: num,
+    text: str, summary: str, kind: str, statusTag: str, mentions: array(str), waitFor: array(str), replyTo: num, supersedes: num,
     ttlMs: num, expireAfterCurrentStage: bool, expectedStageEpoch: num, pullAckToken: str,
     swarmPlan: obj, sessionTitle: str, attachments: array(obj), callId: str,
   }, ['text'])),
@@ -43,7 +43,7 @@ const tools = [
     question: str, whyAsking: str, options: array(schema({ id: str, label: str, description: str, recommended: bool }, ['id', 'label'])),
     category: str, multiSelect: bool, freeformAllowed: bool, targetRoleIds: array(str), sessionTitle: str, callId: str,
   }, ['question', 'whyAsking', 'options'])),
-  tool('edit', '编辑尚未被目标成员拉取的帖子。', schema({ seq: num, text: str, summary: str, callId: str }, ['seq', 'text'])),
+  tool('edit', '编辑尚未被目标成员拉取的帖子。', schema({ seq: num, text: str, summary: str, mentions: array(str), callId: str }, ['seq', 'text'])),
   tool('retract', '撤回尚未被目标成员拉取的帖子。', schema({ seq: num, callId: str }, ['seq'])),
   tool('status', '查看当前任务与成员状态。', schema({})),
   tool('ui_request', '仅供当前面板转发用户操作。', schema({
@@ -141,7 +141,7 @@ async function handle(message) {
     case 'initialize': {
       const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
       return { result: { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
-        serverInfo: { name: 'whiteboard', version: '0.1.1' }, capabilities: { tools: {}, resources: {} } } };
+        serverInfo: { name: 'whiteboard', version: '0.2.0' }, capabilities: { tools: {}, resources: {} } } };
     }
     case 'ping': return { result: {} };
     case 'tools/list': return { result: { tools } };

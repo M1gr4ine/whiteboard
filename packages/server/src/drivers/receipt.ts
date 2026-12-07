@@ -1,7 +1,8 @@
 import type { BoardAskUserRequest, BoardDecisionOption, BoardPostRequest, SwarmWorkGroup } from '@whiteboard/protocol';
 
 export type AgentReceipt =
-  | ({ action: 'post' } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan' | 'sessionTitle'>)
+  | { action: 'no_op' }
+  | ({ action: 'post' } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'waitFor' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan' | 'sessionTitle'>)
   | ({ action: 'ask_user' } & Pick<BoardAskUserRequest, 'question' | 'whyAsking' | 'options' | 'sessionTitle'>);
 
 export interface ParsedAgentOutput { body: string; receipt: AgentReceipt }
@@ -50,6 +51,7 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
   try { data = JSON.parse(block[1]); }
   catch { return fallback; }
   const body = rawText.slice(0, opening.index).trimEnd();
+  if (data?.action === 'no_op') return { body, receipt: { action: 'no_op' } };
   if (data?.action === 'ask_user') {
     const { question, whyAsking, options, sessionTitle } = data;
     if (typeof question !== 'string' || !question.trim() || typeof whyAsking !== 'string'
@@ -59,10 +61,11 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
     return { body, receipt: { action: 'ask_user', question, whyAsking, options, ...(cleanTitle ? { sessionTitle: cleanTitle } : {}) } };
   }
   if (data?.action !== 'post' && !(data?.action === undefined && typeof data?.statusTag === 'string')) return fallback;
-  const { kind = 'deliverable', statusTag, mentions, replyTo, summary, pullAckToken, swarmPlan: rawSwarmPlan, sessionTitle } = data;
+  const { kind = 'deliverable', statusTag, mentions, waitFor, replyTo, summary, pullAckToken, swarmPlan: rawSwarmPlan, sessionTitle } = data;
   if (!['note', 'deliverable', 'status'].includes(kind)
       || (statusTag !== undefined && !['done', 'approved', 'blocked', 'changes-requested'].includes(statusTag))
       || (mentions !== undefined && !(Array.isArray(mentions) && mentions.every(m => typeof m === 'string')))
+      || (waitFor !== undefined && !(Array.isArray(waitFor) && waitFor.every(r => typeof r === 'string')))
       || (replyTo !== undefined && !(Number.isSafeInteger(replyTo) && replyTo > 0))
       || (summary != null && typeof summary !== 'string')
       || (sessionTitle !== undefined && typeof sessionTitle !== 'string')
@@ -76,6 +79,7 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
       kind,
       statusTag,
       mentions,
+      waitFor,
       replyTo,
       summary: summary?.trim(),
       pullAckToken,

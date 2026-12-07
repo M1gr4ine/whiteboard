@@ -2,6 +2,6 @@
   "name": "whiteboard",
   "displayName": "Whiteboard · 协作看板",
   "logo": "assets/icon.png",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "在当前会话启动 Swarm 并打开协作看板。"
 }

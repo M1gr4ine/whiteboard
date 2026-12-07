@@ -18,6 +18,7 @@ export {
   DoorbellManager,
   InMemoryDoorbellTransport,
   type DoorbellDeliveryPayload,
+  type DeliveryResult,
   type DoorbellNotifyOutcome,
   type DoorbellTransport,
   type SessionLiveState,
