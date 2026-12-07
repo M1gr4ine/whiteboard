@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import type { AgentIntegrationStatus, ClientKind, InstallIntegrationClientResult, IntegrationSupportTier } from '@whiteboard/protocol';
 import { normalizedPath, resolveAppDataDir, resolveEmbedHtmlPath, resolvePluginAssetsDir } from '../config.js';
 import { findCodex } from '../drivers/codex-app-server.js';
-import { dshEntry } from '../drivers/acp-driver.js';
+import { dshEntry, findAgy } from '../drivers/acp-driver.js';
 
 const clients: ClientKind[] = ['antigravity', 'codex', 'deepseek', 'claude', 'pi', 'opencode'];
 const names = { antigravity: 'Antigravity', codex: 'Codex', deepseek: 'DeepSeek Harness', claude: 'Claude Code', pi: 'Pi', opencode: 'OpenCode' };
@@ -70,9 +70,11 @@ async function probe(client: ClientKind): Promise<Probe | null> {
   let args: string[] = [];
   if (client === 'codex') {
     try { command = findCodex(); } catch { command = fromPath('codex'); }
+  } else if (client === 'antigravity') {
+    try { command = findAgy(); } catch { command = fromPath('agy'); }
   } else if (client === 'deepseek') {
     try { args = [await dshEntry()]; command = process.execPath; } catch { command = fromPath('dsh'); }
-  } else command = fromPath(client === 'antigravity' ? 'agy' : client);
+  } else command = fromPath(client);
   if (!command) return null;
   const detectedPath = args[0] ?? command;
   const result: Probe = { command, args, path: detectedPath, version: null, canAdd: false };
@@ -195,7 +197,7 @@ export class AgentIntegrations {
       requiresHostRestart: full, requiresUserTrustConfirm: client === 'codex', loadedInSession: null, hooksTrusted: null,
       notice: [p?.error, inspectionError, notice].filter(Boolean).join(' '),
       postInstallSteps: client === 'codex' ? [...(manual ? ['使用支持 plugin add 的 Codex CLI：', 'codex plugin marketplace add "' + target + '"', 'codex plugin add ' + pluginId] : []),
-        '重开主会话，按 Codex 提示审阅并信任 Hook。'] : full ? ['重启宿主，调用 whiteboard 技能。'] : [] };
+        '重开主会话并按提示信任 Hook；用 $whiteboard:whiteboard（或 @Whiteboard）发起协作，也可在右上角 Open -> Whiteboard 打开侧边看板。'] : full ? ['重启宿主，调用 /whiteboard 技能。'] : [] };
   }
   private desktopProbe?: Promise<string>;
   private desktopVersion(file: string) {

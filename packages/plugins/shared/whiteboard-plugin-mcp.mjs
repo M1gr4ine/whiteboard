@@ -1,12 +1,18 @@
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { agentRequest, bridgeRequest, discoverInstance, ensureInstance } from './bridge-client.mjs';
 import { loadBinding, loadSession, saveBinding } from './session-store.mjs';
 
 const client = process.argv[2];
 if (!['antigravity', 'codex'].includes(client)) throw new Error('Specify antigravity or codex as the host.');
+const envEmbedHtml = process.env.WHITEBOARD_EMBED_HTML_PATH ? path.resolve(process.env.WHITEBOARD_EMBED_HTML_PATH) : null;
+// Release the Windows CWD handle on Codex's plugin cache directory so plugin upgrades/removals do not hit os error 32.
+if (process.platform === 'win32' && client === 'codex') {
+  try { process.chdir(tmpdir()); } catch { /* Best-effort lock release. */ }
+}
 const uri = 'ui://whiteboard/board.html';
 const resourceMeta = {
   ui: { csp: { resourceDomains: [], connectDomains: [] } },
@@ -15,18 +21,18 @@ const resourceMeta = {
 const resource = { uri, name: 'Whiteboard', mimeType: 'text/html;profile=mcp-app', _meta: resourceMeta };
 const panelMeta = {
   ui: { resourceUri: uri }, 'openai/ui': { entrypoints: [{ type: 'thread' }] },
-  'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane' }] },
+  'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Whiteboard' }] },
 };
 const uiActions = ['bootstrap', 'changes', 'answerCard', 'postNote', 'pauseRun', 'recoverRun', 'retryMember', 'attachment'];
 const str = { type: 'string' }, num = { type: 'integer' }, bool = { type: 'boolean' }, obj = { type: 'object' };
 const array = items => ({ type: 'array', items });
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
-function tool(name, description, inputSchema, meta) {
-  return { name: 'whiteboard_' + name, description, inputSchema, ...(meta && { _meta: meta }) };
+function tool(name, description, inputSchema, meta, extra = {}) {
+  return { name: 'whiteboard_' + name, description, inputSchema, ...extra, ...(meta && { _meta: meta }) };
 }
 const tools = [
-  tool('start_swarm', '显式启动或复用当前会话的 Swarm，由调用界面的主模型负责。', schema({ requirement: str, title: str, forceNew: bool, callId: str }, ['requirement']), panelMeta),
-  tool('open_board', '打开当前会话已绑定的看板。不创建任务，不标记已读。', schema({}), panelMeta),
+  tool('start_swarm', '显式启动或复用当前会话的 Swarm，由调用界面的主模型负责。', schema({ requirement: str, title: str, forceNew: bool, callId: str }, ['requirement'])),
+  tool('open_board', '打开当前会话已绑定的看板。不创建任务，不标记已读。', schema({}), panelMeta, { title: 'Whiteboard', annotations: { readOnlyHint: true, openWorldHint: false } }),
   tool('read', '拉取未读或指定帖号；仅此模型通道推进成员游标。', schema({ since: num, seqs: array(num), limit: num })),
   tool('post', '以当前成员身份发帖；完成前处理未读，使用 pullAckToken 确认。', schema({
     text: str, summary: str, kind: str, statusTag: str, mentions: array(str), replyTo: num, supersedes: num,
@@ -42,22 +48,35 @@ const tools = [
   tool('status', '查看当前任务与成员状态。', schema({})),
   tool('ui_request', '仅供当前面板转发用户操作。', schema({
     token: { type: 'string', pattern: '^[a-f0-9]{64}$' }, action: { enum: uiActions, type: 'string' }, payload: obj,
-  }, ['token', 'action']), { ui: { resourceUri: uri, visibility: ['app'] } }),
+  }, ['token', 'action']), { ui: { resourceUri: uri, visibility: ['app'] } }, { title: 'Whiteboard 面板操作' }),
 ];
 const panels = new Map();
 const content = text => ({ content: [{ type: 'text', text }] });
 const uiResult = (status, body) => ({ content: [], structuredContent: { status, body } });
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+function resolveSessionId(meta) {
+  if (client === 'codex') {
+    return typeof meta?.threadId === 'string' && meta.threadId ? meta.threadId : null;
+  }
+  const conv = meta?.['antigravity.google/conversation_id'] ?? meta?.conversationId;
+  const root = meta?.['antigravity.google/root_conversation_id'];
+  if (typeof conv !== 'string' || !conv) return null;
+  if (typeof root === 'string' && root && root !== conv) return null;
+  return conv;
+}
+
 async function callTool({ name, arguments: args = {}, _meta }) {
   const definition = tools.find(t => t.name === name);
   if (!definition || !isObject(args) || Object.keys(args).some(k => !Object.hasOwn(definition.inputSchema.properties, k))) {
     throw new Error('未知的白板工具或参数。');
   }
-  const sessionId = client === 'codex' ? _meta?.threadId : _meta?.conversationId;
+  const sessionId = resolveSessionId(_meta);
   if (name === 'whiteboard_ui_request') {
     const panel = panels.get(args.token);
-    if (!panel || panel.sessionId !== sessionId) return uiResult(403, { error: '面板凭证无效或不属于当前会话。' });
+    if (!panel || (sessionId !== null && panel.sessionId !== sessionId)) {
+      return uiResult(403, { error: '面板凭证无效或不属于当前会话。' });
+    }
     if (!uiActions.includes(args.action) || (args.payload !== undefined && !isObject(args.payload)) ||
         (args.payload?.runId != null && args.payload.runId !== panel.runId)) {
       return uiResult(400, { error: '无效的面板操作或任务。' });
@@ -68,33 +87,47 @@ async function callTool({ name, arguments: args = {}, _meta }) {
     const { status, body } = await bridgeRequest(instance, 'ui/rpc', { runId: panel.runId, action: args.action, payload });
     return uiResult(status, body);
   }
-  if (typeof sessionId !== 'string' || !sessionId) throw new Error('宿主未提供当前主会话身份，不能代选最近会话。');
+  if (!sessionId) {
+    const msg = '宿主未提供当前主会话身份，不能代选最近会话。';
+    if (name === 'whiteboard_open_board') return content(msg);
+    throw new Error(msg);
+  }
   const session = await loadSession(client, sessionId);
-  if (!session) throw new Error('未收到当前会话的 Whiteboard Hook。请确认插件已加载、Hook 已受信任，再从该会话调用。');
+  if (!session) {
+    const msg = '未收到当前会话的 Whiteboard Hook。请确认插件已加载、Hook 已受信任，并在当前会话发送消息后重试。';
+    if (name === 'whiteboard_open_board') return content(msg);
+    throw new Error(msg);
+  }
   const identity = { client, externalSessionId: sessionId };
   let binding = await loadBinding(session);
-  let message;
-  // Hosts also invoke entrypoints from their panel menu with {}. That is never a start request.
-  if (name === 'whiteboard_start_swarm' && args.requirement?.trim()) {
+  if (name === 'whiteboard_start_swarm') {
+    if (!args.requirement?.trim()) throw new Error('启动 Swarm 需要提供具体需求。');
     const result = await agentRequest(await ensureInstance(), 'attach', {
       ...args, ...identity, workspaceCwd: session.workspaceCwd, model: session.model, modelSource: session.modelSource,
     });
     binding = { runId: result.run.runId };
     await saveBinding(session, binding.runId);
-    message = `${result.created ? '已启动' : '已连接'} Swarm ${binding.runId}。只读镜像：${result.mirrorPath}`;
-  } else {
-    if (!binding) throw new Error('当前会话尚未绑定白板。需要协作时用 whiteboard_start_swarm 明确启动。');
-    const instance = await discoverInstance();
-    if (!instance) throw new Error('Whiteboard 服务未就绪。');
-    if (name !== 'whiteboard_open_board' && name !== 'whiteboard_start_swarm') {
-      const method = name === 'whiteboard_ask_user' ? 'askUser' : name.slice('whiteboard_'.length);
-      const result = await agentRequest(instance, 'rpc', { ...identity, runId: binding.runId, method, params: args });
-      return content(JSON.stringify(result));
-    }
-    const pending = await agentRequest(instance, 'pending', { ...identity, runId: binding.runId });
-    if (!pending.attached || pending.runId !== binding.runId) throw new Error('原任务不再绑定当前会话。');
-    message = `看板 ${binding.runId}：${pending.unreadCount} 条未读。只读镜像：${path.join(session.workspaceCwd, '.whiteboard', 'run-' + binding.runId + '.md')}`;
+    return content(`${result.created ? '已启动' : '已连接'} Swarm ${binding.runId}。只读镜像：${result.mirrorPath}`);
   }
+  if (!binding) {
+    const msg = '当前会话尚未绑定白板。请先用斜杠命令或 whiteboard_start_swarm 启动协作。';
+    if (name === 'whiteboard_open_board') return content(msg);
+    throw new Error(msg);
+  }
+  const instance = await discoverInstance();
+  if (!instance) {
+    const msg = 'Whiteboard 服务未就绪，请先启动 Whiteboard 或用斜杠命令发起协作。';
+    if (name === 'whiteboard_open_board') return content(msg);
+    throw new Error('Whiteboard 服务未就绪。');
+  }
+  if (name !== 'whiteboard_open_board') {
+    const method = name === 'whiteboard_ask_user' ? 'askUser' : name.slice('whiteboard_'.length);
+    const result = await agentRequest(instance, 'rpc', { ...identity, runId: binding.runId, method, params: args });
+    return content(JSON.stringify(result));
+  }
+  const pending = await agentRequest(instance, 'pending', { ...identity, runId: binding.runId });
+  if (!pending.attached || pending.runId !== binding.runId) return content('原任务不再绑定当前会话，可用斜杠命令重新启动协作。');
+  const message = `看板 ${binding.runId}：${pending.unreadCount} 条未读。只读镜像：${path.join(session.workspaceCwd, '.whiteboard', 'run-' + binding.runId + '.md')}`;
   const token = randomBytes(32).toString('hex');
   const panel = { token, runId: binding.runId, client, sessionId, workspaceCwd: session.workspaceCwd };
   if (panels.size >= 128) panels.delete(panels.keys().next().value);
@@ -116,7 +149,7 @@ async function handle(message) {
     case 'resources/templates/list': return { result: { resourceTemplates: [] } };
     case 'resources/read': {
       if (params.uri !== uri) return { error: { code: -32602, message: '未知的看板资源。' } };
-      const candidates = process.env.WHITEBOARD_EMBED_HTML_PATH ? [process.env.WHITEBOARD_EMBED_HTML_PATH]
+      const candidates = envEmbedHtml ? [envEmbedHtml]
         : ['./whiteboard-embed.html', '../whiteboard-embed.html'].map(file => new URL(file, import.meta.url));
       let html = '<!doctype html><html lang="zh"><meta charset="utf-8"><title>Whiteboard</title><p>尚未构建嵌入式看板。可使用白板工具或查看当前工作区的只读镜像。</p></html>';
       for (const file of candidates) {

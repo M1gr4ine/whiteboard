@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { access, lstat } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -134,6 +135,33 @@ async function mayRunWorkspaceTool(client: 'antigravity' | 'deepseek', cwd: stri
     && Object.keys(input).every(key => ['command', 'workdir', 'description', 'timeoutMs'].includes(key)));
 }
 
+export function findAgy(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.WHITEBOARD_AGY_BIN?.trim();
+  if (explicit && existsSync(explicit)) return explicit;
+  const names = process.platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy.bat'] : ['agy'];
+  for (const directory of (env.PATH ?? env.Path ?? '').split(delimiter)) {
+    if (!directory) continue;
+    for (const name of names) {
+      const candidate = join(directory, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  if (process.platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      const installed = join(localAppData, 'agy', 'bin', 'agy.exe');
+      if (existsSync(installed)) return installed;
+    }
+  } else {
+    const home = env.HOME?.trim();
+    if (home) {
+      const installed = join(home, '.local', 'bin', 'agy');
+      if (existsSync(installed)) return installed;
+    }
+  }
+  throw new Error('spawn agy ENOENT');
+}
+
 export async function dshEntry(): Promise<string> {
   const paths = process.env.WHITEBOARD_DSH_ENTRY ? [process.env.WHITEBOARD_DSH_ENTRY] : [...(process.env.PATH ?? '').split(delimiter).flatMap(dir => [
     join(dir, '..', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
@@ -167,7 +195,7 @@ export class AcpDriver implements AgentDriver {
     if (this.rpc) return;
     this.starting = (async () => {
       const entry = this.client === 'deepseek' ? await dshEntry() : undefined;
-      const command = entry ? process.execPath : 'agy';
+      const command = entry ? process.execPath : findAgy();
       const args = this.client === 'antigravity'
         ? ['acp', '--sandbox', '--process-per-session']
         : [entry!, '--profile', 'acp'];

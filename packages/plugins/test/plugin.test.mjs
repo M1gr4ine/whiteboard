@@ -156,7 +156,13 @@ test('each installed hook works from the host command, and pending is only peeke
     assert.match(output, host === 'codex' ? /additionalContext/ : /injectSteps/);
     assert.deepEqual(calls.slice(before).map(c => c.url), ['/api/health', '/api/bridge/agent/state', '/api/bridge/agent/pending']);
     assert.deepEqual(await evaluateHook(host, 'Stop', { ...payload, continuationActive: true, stop_hook_active: true }), {});
+    if (host === 'antigravity') {
+      assert.deepEqual(await evaluateHook(host, 'Stop', { ...payload, terminationReason: 'USER_CANCELED' }), {});
+      assert.deepEqual(await evaluateHook(host, 'Stop', { ...payload, terminationReason: 'ERROR' }), {});
+    }
   }
+  await rm(instancePath(), { force: true });
+  assert.deepEqual(await evaluateHook('antigravity', 'PreInvocation', { conversationId: 's', cwd, modelName: 'a' }), {});
 });
 
 test('MCP stdio handshakes, resource metadata, opt-in start and session/run isolation', async t => {
@@ -186,41 +192,64 @@ test('MCP stdio handshakes, resource metadata, opt-in start and session/run isol
         assert.equal(response.error, undefined);
         return response.result;
       };
-      const call = (name, args = {}, session = 'a') => rpc('tools/call', { name: 'whiteboard_' + name, arguments: args,
-        _meta: client === 'codex' ? { threadId: session, sessionId: 'parent-family' } : { conversationId: session } });
+      const call = (name, args = {}, session = 'a', metaOverride) => rpc('tools/call', { name: 'whiteboard_' + name, arguments: args,
+        _meta: metaOverride !== undefined ? metaOverride : client === 'codex'
+          ? { threadId: session, sessionId: 'parent-family' }
+          : { 'antigravity.google/conversation_id': session, 'antigravity.google/root_conversation_id': session } });
       assert.equal((await rpc('initialize', { protocolVersion: '2025-06-18' })).protocolVersion, '2025-06-18');
       proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
       const { tools } = await rpc('tools/list', {});
       assert.equal(tools.length, 9);
-      const meta = tools.find(tool => tool.name === 'whiteboard_open_board')._meta;
+      const openTool = tools.find(tool => tool.name === 'whiteboard_open_board');
+      const startTool = tools.find(tool => tool.name === 'whiteboard_start_swarm');
+      const meta = openTool._meta;
+      assert.equal(openTool.title, 'Whiteboard');
       assert.equal(meta['openai/ui'].entrypoints[0].type, 'thread');
       assert.equal(meta['com.google.antigravity/ui'].entrypoints[0].type, 'aux_pane');
+      assert.equal(meta['com.google.antigravity/ui'].entrypoints[0].title, 'Whiteboard');
+      assert.equal(startTool._meta, undefined);
+      assert.deepEqual(
+        tools.filter(tool => tool._meta?.['openai/ui']?.entrypoints || tool._meta?.['com.google.antigravity/ui']?.entrypoints).map(tool => tool.name),
+        ['whiteboard_open_board'],
+      );
       assert.deepEqual(tools.find(tool => tool.name === 'whiteboard_ui_request')._meta.ui.visibility, ['app']);
       const { contents: [resource] } = await rpc('resources/read', { uri: meta.ui.resourceUri });
       assert.equal(resource.mimeType, 'text/html;profile=mcp-app');
       assert.deepEqual(resource._meta.ui.csp.connectDomains, []);
       assert.match(resource.text, client === 'codex' ? /尚未构建/ : /embedded fixture/);
       const before = calls.length;
-      assert.equal((await call('open_board')).isError, true);
+      const unboundOpen = await call('open_board');
+      assert.notEqual(unboundOpen.isError, true);
+      assert.equal(unboundOpen._meta, undefined);
+      assert.match(unboundOpen.content[0].text, /尚未绑定白板/);
       assert.equal((await call('start_swarm', {})).isError, true);
       assert.equal((await call('start_swarm', { requirement: 'test', externalSessionId: 'fake' })).isError, true);
+      if (client === 'antigravity') {
+        assert.equal((await call('start_swarm', { requirement: 'subagent' }, 'a', {
+          'antigravity.google/conversation_id': 'sub-1',
+          'antigravity.google/root_conversation_id': 'a',
+        })).isError, true);
+      }
       assert.equal(calls.length, before);
-      const opened = await call('start_swarm', { requirement: 'test' });
-      const { token } = opened._meta.whiteboardPanel;
-      assert.match(token, /^[0-9a-f]{64}$/);
-      assert.ok(!JSON.stringify(opened.content).includes(token));
+      const started = await call('start_swarm', { requirement: 'test' });
+      assert.equal(started.isError, undefined);
+      assert.equal(started._meta, undefined);
       const attach = calls.at(-1);
       assert.equal(attach.data.model, 'current');
       assert.equal(attach.data.workspaceCwd, cwd);
       assert.equal(attach.data.externalSessionId, 'a');
       assert.equal(attach.headers['x-whiteboard-bridge-token'], 'test-secret');
-      assert.ok((await call('open_board'))._meta.whiteboardPanel);
+      const opened = await call('open_board');
+      const { token } = opened._meta.whiteboardPanel;
+      assert.match(token, /^[0-9a-f]{64}$/);
+      assert.ok(!JSON.stringify(opened.content).includes(token));
       assert.ok(calls.at(-1).url.endsWith('/pending'));
       const ui = { action: 'bootstrap', token, payload: {} };
       assert.equal((await call('ui_request', ui, 'other')).structuredContent.status, 403);
       assert.equal((await call('ui_request', { ...ui, token: 'f'.repeat(64) })).structuredContent.status, 403);
       assert.equal((await call('ui_request', { ...ui, payload: { runId: 'other' } })).structuredContent.status, 400);
       assert.equal((await call('ui_request', ui)).structuredContent.status, 200);
+      assert.equal((await call('ui_request', ui, 'a', {})).structuredContent.status, 200);
       assert.deepEqual(calls.at(-1).data, { runId: 'r1', action: 'bootstrap', payload: { runId: 'r1' } });
       assert.ok((await call('post', { text: 'ok', participantKey: 'fake' })).isError);
       await call('read', { seqs: [2] });

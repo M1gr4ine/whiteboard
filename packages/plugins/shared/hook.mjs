@@ -7,7 +7,7 @@ export async function evaluateHook(host, event, payload) {
   const binding = await loadBinding(session);
   if (!binding) return {}; // No network call or server startup for unrelated sessions.
   const instance = await discoverInstance();
-  if (!instance) throw new Error('已绑定会话的 Whiteboard 服务未就绪。');
+  if (!instance) return {};
   const identity = { client: host, externalSessionId: session.sessionId, runId: binding.runId };
   await agentRequest(instance, 'state', {
     ...identity, workspaceCwd: session.workspaceCwd, model: session.model, modelSource: session.modelSource,
@@ -21,6 +21,7 @@ export async function evaluateHook(host, event, payload) {
   const summary = `Whiteboard 有 ${pending.unreadCount} 条未读，请调用 whiteboard_read 核对。\n${items.join('\n').slice(0, 640)}`;
   if (event === 'Stop') {
     if (payload.stop_hook_active || payload.continuationActive) return {};
+    if (host === 'antigravity' && payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') return {};
     return { decision: host === 'codex' ? 'block' : 'continue', reason: summary };
   }
   return host === 'codex'

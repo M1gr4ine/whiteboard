@@ -8,6 +8,7 @@
       ],
       "cwd": ".",
       "env_vars": [
+        "LOCALAPPDATA",
         "WHITEBOARD_APP_DATA_DIR",
         "WHITEBOARD_DB_PATH"
       ]

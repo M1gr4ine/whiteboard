@@ -7,8 +7,12 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Whiteboard · 协作看板",
+    "shortDescription": "在当前会话启动 Swarm 并打开实时协作看板",
     "defaultPrompt": [
+      "用 Whiteboard 启动团队 Swarm 协作",
       "打开当前会话的 Whiteboard 看板"
-    ]
+    ],
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/icon.png"
   }
 }

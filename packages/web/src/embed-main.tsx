@@ -117,6 +117,11 @@ export function EmbedRootApp() {
             roles={state.roles}
             providers={state.providers}
             flightEvents={state.flightEvents}
+            liveActivities={
+              state.activeRunDetail
+                ? state.liveActivitiesByRun[state.activeRunDetail.run.runId]
+                : undefined
+            }
             theme={theme}
             reducedMotion={reducedMotion}
             onRefresh={refreshAll}

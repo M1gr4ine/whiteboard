@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { ProviderUsageSnapshot, QuotaWindowInfo } from '@whiteboard/protocol';
+import { findAgy } from '../drivers/acp-driver.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -47,7 +48,7 @@ export function parseAntigravityUsage(body: UsageResponse, observedAtMs = Date.n
 
 export async function readAntigravityUsage(): Promise<ProviderUsageSnapshot> {
   try {
-    const { stdout } = await execFileAsync(process.platform === 'win32' ? 'agy.exe' : 'agy',
+    const { stdout } = await execFileAsync(findAgy(),
       ['-p', '/usage', '--output-format', 'json'],
       { env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }, timeout: 30000, maxBuffer: 1024 * 1024, windowsHide: true });
     return parseAntigravityUsage(JSON.parse(stdout));
