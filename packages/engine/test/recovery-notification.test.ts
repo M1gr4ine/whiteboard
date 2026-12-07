@@ -59,6 +59,10 @@ test('lease acquisition and failed delivery publish refreshes', async () => {
       bindCallerAs: 'backend' }, { participantKey: 'codex:bound' });
     engine.store.enqueueOutbox({ eventId: 'claim-lease', runId: run.runId, roleId: 'backend', targetSeq: 2,
       kind: 'doorbell', payloadText: '', nowMs: 1000 });
+    const writeCount = () => engine.store.db.prepare('SELECT total_changes() AS n').get()!.n;
+    const beforeIdle = writeCount();
+    engine.doorbell.recover(run.runId, 'backend');
+    assert.equal(writeCount(), beforeIdle, 'polling an unverified session must not write temporary leases');
     const beforeClaim = engine.getLatestChangeRevision();
     engine.observeSession({ participantKey: 'codex:bound', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
     assert.equal(engine.store.getOutboxRecord('claim-lease')!.status, 'leased');

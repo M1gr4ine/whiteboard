@@ -71,7 +71,7 @@ for (const failurePoint of ['spawn', 'send'] as const) {
         spawnRequestId: 'owned-session', sessionState: 'idle', currentActivity: null });
     }
     before.close();
-    const server = await startWhiteboardServer({ dbPath, port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
+    const server = await startWhiteboardServer({ dbPath, appDataDir: path.join(path.dirname(dbPath), 'app-data'), port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
     try {
       const revision = server.engine.getLatestChangeRevision();
       const doorbellSeq = server.engine.store.getMember(run.runId, 'backend')!.doorbellSeq;
@@ -140,7 +140,7 @@ test('restart restores owned sessions and recovery wakes only the stage owner', 
     spawnRequestId: 'host-auto', sessionState: 'working', currentActivity: 'interrupted activity' });
   before.close();
 
-  const server = await startWhiteboardServer({ dbPath, port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
+  const server = await startWhiteboardServer({ dbPath, appDataDir: path.join(path.dirname(dbPath), 'app-data'), port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
   const { engine, url } = server;
   try {
     const cleanPosts = engine.store.listPosts(clean.runId).length;
@@ -208,7 +208,7 @@ test('stopping a hosted turn does not allow recovery until its cancellation sett
   before.store.updateMember(run.runId, 'backend', { participantKey: 'codex:stopping', materialization: 'bound',
     spawnRequestId: 'host-stopping', sessionState: 'idle', currentActivity: null });
   before.close();
-  const server = await startWhiteboardServer({ dbPath, port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
+  const server = await startWhiteboardServer({ dbPath, appDataDir: path.join(path.dirname(dbPath), 'app-data'), port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
   const observer = new BoardEngine({ dbPath, transport: null, autoSeedIfEmpty: false });
   try {
     server.engine.post({ runId: run.runId, text: '@backend work' });
@@ -258,7 +258,7 @@ test('expired lease refreshes paused recovery through HTTP SSE without another m
   before.updateRun(run.runId, { status: 'paused' });
   before.close();
   const driver = new RecoveryDriver();
-  const server = await startWhiteboardServer({ dbPath, port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
+  const server = await startWhiteboardServer({ dbPath, appDataDir: path.join(path.dirname(dbPath), 'app-data'), port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
   try {

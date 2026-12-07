@@ -1,17 +1,30 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { BoardEngine, InMemoryDoorbellTransport } from '../src/index.js';
 
-test('Swarm preset enrolls fact-checker and custom roles, wakes only coordinator, supports dynamic parallel dispatch, swarmPlan, auto-return, and coordinator user_gate', () => {
+test('Swarm preset enrolls merged default roles and custom roles, wakes only coordinator, supports dynamic parallel dispatch, swarmPlan, auto-return, and coordinator user_gate', () => {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport });
   try {
-    // Default roles include fact-checker (read-only Codex)
+    // Default roles merge architect into tech-lead (gemini-4-neon + xhigh) and fact-checker/qa into reviewer (read-only Codex)
     const wf = engine.listWorkflows({ includeDisabledRoles: true });
-    const factChecker = wf.roles.find(r => r.roleId === 'fact-checker');
-    assert.ok(factChecker, 'fact-checker should be a built-in default role');
-    assert.equal(factChecker.client, 'codex');
-    assert.equal(factChecker.sandboxMode, 'read-only');
+    assert.deepEqual(
+      wf.roles.map(r => r.roleId),
+      ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator'],
+    );
+    const lead = wf.roles.find(r => r.roleId === 'tech-lead');
+    assert.ok(lead, 'tech-lead should be a built-in default role');
+    assert.equal(lead.client, 'antigravity');
+    assert.equal(lead.model, 'gemini-4-neon');
+    assert.equal(lead.reasoningEffort, 'xhigh');
+
+    const reviewer = wf.roles.find(r => r.roleId === 'reviewer');
+    assert.ok(reviewer, 'reviewer should be a built-in default role');
+    assert.equal(reviewer.client, 'codex');
+    assert.equal(reviewer.sandboxMode, 'read-only');
 
     // Adding a custom enabled role is automatically picked up by swarm-auto (includeAllEnabledRoles: true)
     engine.createRoleProfile({
@@ -29,7 +42,7 @@ test('Swarm preset enrolls fact-checker and custom roles, wakes only coordinator
     });
     assert.equal(started.preset.mode, 'swarm');
     assert.equal(started.preset.coordinatorRoleId, 'tech-lead');
-    assert.ok(started.members.some(m => m.roleId === 'fact-checker'));
+    assert.ok(started.members.some(m => m.roleId === 'reviewer'));
     assert.ok(started.members.some(m => m.roleId === 'perf-eng'));
 
     // Only coordinator (@tech-lead) wakes at start; all others remain standby
@@ -39,15 +52,15 @@ test('Swarm preset enrolls fact-checker and custom roles, wakes only coordinator
     engine.read({ runId: started.run.runId }, leadCaller);
     engine.observeSession({ participantKey: leadKey, client: 'antigravity', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
 
-    // Coordinator publishes swarmPlan and dynamically dispatches @fact-checker + @perf-eng in parallel
+    // Coordinator publishes swarmPlan and dynamically dispatches @reviewer + @perf-eng in parallel
     const dispatchRes = engine.post({
       runId: started.run.runId,
-      text: '@fact-checker 请核查仓库代码事实；@perf-eng 请同步评估性能瓶颈。',
+      text: '@reviewer 请核查仓库代码事实；@perf-eng 请同步评估性能瓶颈。',
       kind: 'deliverable',
       swarmPlan: {
         goal: '核查代码事实并评估性能',
         groups: [
-          { id: 'fact', title: '源码事实核查', ownerRoleIds: ['fact-checker'], status: 'in_progress', summary: '核对 schema 与引擎逻辑' },
+          { id: 'fact', title: '源码事实核查', ownerRoleIds: ['reviewer'], status: 'in_progress', summary: '核对 schema 与引擎逻辑' },
           { id: 'perf', title: '性能热点评估', ownerRoleIds: ['perf-eng'], status: 'in_progress', summary: '排查渲染与 WAL 开销' },
         ],
       },
@@ -55,15 +68,15 @@ test('Swarm preset enrolls fact-checker and custom roles, wakes only coordinator
     }, leadCaller);
     assert.equal(dispatchRes.posted, true);
     if (!dispatchRes.posted) throw new Error('expected posted');
-    assert.deepEqual(dispatchRes.doorbellTargets.sort(), ['fact-checker', 'perf-eng']);
+    assert.deepEqual(dispatchRes.doorbellTargets.sort(), ['perf-eng', 'reviewer']);
 
     const afterDispatch = engine.getRunDetail(started.run.runId)!;
     assert.equal(afterDispatch.run.swarmPlan?.groups.length, 2);
     assert.equal(afterDispatch.run.swarmPlan?.groups[0].summary, '核对 schema 与引擎逻辑');
 
-    // Worker (@fact-checker) posts [done] WITHOUT mentioning @tech-lead -> does NOT close the run, auto-returns to coordinator!
-    const fcKey = engine.store.getMember(started.run.runId, 'fact-checker')!.participantKey!;
-    const fcCaller = { participantKey: fcKey, roleId: 'fact-checker', client: 'codex' as const };
+    // Worker (@reviewer) posts [done] WITHOUT mentioning @tech-lead -> does NOT close the run, auto-returns to coordinator!
+    const fcKey = engine.store.getMember(started.run.runId, 'reviewer')!.participantKey!;
+    const fcCaller = { participantKey: fcKey, roleId: 'reviewer', client: 'codex' as const };
     engine.read({ runId: started.run.runId }, fcCaller);
     const fcPost = engine.post({
       runId: started.run.runId,
@@ -102,7 +115,7 @@ test('Swarm preset enrolls fact-checker and custom roles, wakes only coordinator
       swarmPlan: {
         goal: '核查代码事实并评估性能',
         groups: [
-          { id: 'fact', title: '源码事实核查', ownerRoleIds: ['fact-checker'], status: 'done', summary: '核查通过' },
+          { id: 'fact', title: '源码事实核查', ownerRoleIds: ['reviewer'], status: 'done', summary: '核查通过' },
           { id: 'perf', title: '性能热点评估', ownerRoleIds: ['perf-eng'], status: 'done', summary: '无明显瓶颈' },
         ],
       },
@@ -298,6 +311,229 @@ test('User follow-up post automatically reopens a completed Swarm run and wakes 
     const manualReopen = engine.updateRun(runId, { status: 'running' });
     assert.equal(manualReopen.run.status, 'running');
     assert.equal(manualReopen.run.currentStageId, 'swarm-collab');
+  } finally {
+    engine.close();
+  }
+});
+
+test('Legacy SQLite database migrates merged default roles once while preserving custom roles and existing run history', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-merge-roles-'));
+  const dbPath = path.join(dir, 'board.sqlite');
+  let engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
+  try {
+    // Simulate a legacy DB that still had the 8 pre-merge builtin roles + custom role + old presets
+    const db = engine.store.db;
+    db.prepare(`DELETE FROM board_meta WHERE key = 'migrated_merged_default_roles_v1'`).run();
+    db.prepare(`
+      INSERT OR REPLACE INTO board_role_profiles (
+        role_id, title, responsibilities, client, model, reasoning_effort,
+        codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, accent_color, avatar_url, builtin
+      ) VALUES
+        ('tech-lead', '技术负责人 / PM', '旧负责人职责', 'claude', 'claude-opus-4-6', null, 'auto', 'shared', 'workspace-write', 1, 1, '#3B82F6', null, 1),
+        ('architect', '系统架构师', '旧架构师职责', 'antigravity', 'gemini-4-neon', 'xhigh', 'auto', 'shared', 'workspace-write', 1, 2, '#6366F1', null, 1),
+        ('fact-checker', '事实审查员', '旧事实审查职责', 'codex', 'gpt-6.2-astra', 'ultra', 'auto', 'shared', 'read-only', 1, 3, '#EC4899', null, 1),
+        ('reviewer', '代码与架构审查', '旧代码审查职责', 'codex', 'gpt-6.2-sol', 'high', 'auto', 'shared', 'read-only', 1, 6, '#F59E0B', null, 1),
+        ('qa', '测试与验收工程师', '旧测试职责', 'codex', 'gpt-6.2-sol', 'ultra', 'auto', 'shared', 'workspace-write', 1, 7, '#14B8A6', null, 1),
+        ('custom-ops', '运维专家', '发布与监控', 'codex', 'gpt-6.2-astra', 'medium', 'auto', 'shared', 'workspace-write', 1, 9, null, null, 0)
+    `).run();
+    db.prepare(`
+      UPDATE board_workflow_presets
+      SET stages_json = ?
+      WHERE preset_id = 'parallel-feature'
+    `).run(JSON.stringify([
+      { id: 'design', title: '1. 方案设计', roleIds: ['architect'], handoff: 'auto_on_done' },
+      { id: 'parallel-build', title: '2. 并行开发', roleIds: ['backend', 'frontend'], handoff: 'auto_on_done' },
+      { id: 'verify', title: '3. 联调验收', roleIds: ['qa'], handoff: 'user_gate' },
+    ]));
+    db.prepare(`
+      INSERT INTO board_workflow_presets (
+        preset_id, name, description, builtin, mode, coordinator_role_id, include_all_enabled_roles, max_autonomous_turns, stages_json
+      ) VALUES ('custom-wf', '自定义流程', '含旧角色', 0, 'pipeline', 'architect', 0, 0, ?)
+    `).run(JSON.stringify([
+      { id: 's1', title: '设计', roleIds: ['architect', 'tech-lead'], handoff: 'auto_on_done' },
+      { id: 's2', title: '核验', roleIds: ['fact-checker', 'reviewer', 'qa'], handoff: 'user_gate' },
+    ]));
+    engine.close();
+
+    // Reopen -> migration runs once
+    engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
+    const wf = engine.listWorkflows({ includeDisabledRoles: true });
+    assert.deepEqual(
+      wf.roles.map(r => r.roleId),
+      ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'custom-ops'],
+    );
+    const lead = wf.roles.find(r => r.roleId === 'tech-lead')!;
+    assert.equal(lead.title, '技术负责人 / 架构师');
+    assert.equal(lead.client, 'antigravity');
+    assert.equal(lead.model, 'gemini-4-neon');
+    assert.equal(lead.reasoningEffort, 'xhigh');
+
+    const reviewer = wf.roles.find(r => r.roleId === 'reviewer')!;
+    assert.equal(reviewer.title, '审查与测试验收');
+    assert.equal(reviewer.client, 'codex');
+    assert.equal(reviewer.model, 'gpt-6.2-sol');
+    assert.equal(reviewer.reasoningEffort, 'high');
+
+    const parallel = wf.presets.find(p => p.presetId === 'parallel-feature')!;
+    assert.deepEqual(parallel.stages.map(s => s.roleIds), [['tech-lead'], ['backend', 'frontend'], ['reviewer']]);
+
+    const customWf = wf.presets.find(p => p.presetId === 'custom-wf')!;
+    assert.equal(customWf.coordinatorRoleId, 'tech-lead');
+    assert.deepEqual(customWf.stages.map(s => s.roleIds), [['tech-lead'], ['reviewer']]);
+
+    // Subsequent user edits must NOT be overwritten on restart
+    engine.updateRoleProfile({ roleId: 'tech-lead', model: 'gemini-4-carbon', reasoningEffort: 'high' });
+    engine.close();
+    engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
+    const leadAfterRestart = engine.listWorkflows({ includeDisabledRoles: true }).roles.find(r => r.roleId === 'tech-lead')!;
+    assert.equal(leadAfterRestart.model, 'gemini-4-carbon');
+    assert.equal(leadAfterRestart.reasoningEffort, 'high');
+  } finally {
+    engine.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Swarm review/verification roles and non-coordinator changes-requested route exclusively to coordinator without waking or blocking implementers', () => {
+  const transport = new InMemoryDoorbellTransport();
+  const engine = new BoardEngine({ dbPath: ':memory:', transport });
+  try {
+    const started = engine.startRun({
+      title: '审查路由收口验证',
+      requirement: '验证审查与测试建议强制先过主导人',
+      presetId: 'swarm-auto',
+    });
+    const runId = started.run.runId;
+    const leadKey = engine.store.getMember(runId, 'tech-lead')!.participantKey!;
+    const leadCaller = { participantKey: leadKey, roleId: 'tech-lead', client: 'antigravity' as const };
+    engine.read({ runId }, leadCaller);
+
+    // Coordinator dispatches @backend, @reviewer, and cloned @reviewer-1
+    const dispatch = engine.post({
+      runId,
+      text: '@backend @reviewer @reviewer-1 开始并行协作',
+      kind: 'note',
+    }, leadCaller);
+    assert.ok(dispatch.posted);
+    assert.deepEqual(dispatch.doorbellTargets.sort(), ['backend', 'reviewer', 'reviewer-1']);
+
+    const backendKey = engine.store.getMember(runId, 'backend')!.participantKey!;
+    const backendCaller = { participantKey: backendKey, roleId: 'backend', client: 'codex' as const };
+    const reviewerKey = engine.store.getMember(runId, 'reviewer')!.participantKey!;
+    const reviewerCaller = { participantKey: reviewerKey, roleId: 'reviewer', client: 'codex' as const };
+    const reviewer1Key = engine.store.getMember(runId, 'reviewer-1')!.participantKey!;
+    const reviewer1Caller = { participantKey: reviewer1Key, roleId: 'reviewer-1', client: 'codex' as const };
+    engine.read({ runId }, backendCaller);
+    engine.read({ runId }, reviewerCaller);
+    engine.read({ runId }, reviewer1Caller);
+
+    // Backend submits work
+    const implPost = engine.post({
+      runId,
+      text: '后端主体已完成',
+      kind: 'deliverable',
+      statusTag: 'done',
+      expectedStageEpoch: 1,
+      callId: 'gate-impl-1',
+    }, backendCaller);
+    assert.ok(implPost.posted);
+    engine.read({ runId }, reviewerCaller);
+    engine.read({ runId }, reviewer1Caller);
+
+    // 1) @reviewer posts [changes-requested] mentioning @frontend, @backend, and @tech-lead -> MUST route ONLY to @tech-lead!
+    const reviewReject = engine.post({
+      runId,
+      text: '@tech-lead @frontend @backend 发现极端边界，建议返工',
+      kind: 'deliverable',
+      statusTag: 'changes-requested',
+      mentions: ['@tech-lead', '@frontend', '@backend'],
+      replyTo: implPost.post.seq,
+      expectedStageEpoch: 1,
+      callId: 'gate-review-reject',
+    }, reviewerCaller);
+    assert.ok(reviewReject.posted);
+    assert.deepEqual(reviewReject.post.mentions, ['@tech-lead']);
+    assert.deepEqual(reviewReject.doorbellTargets, ['tech-lead']);
+    assert.equal(engine.store.getMember(runId, 'frontend')!.materialization, 'standby');
+
+    // 2) @reviewer posts a plain note replying to @backend & mentioning @frontend -> STILL routes ONLY to @tech-lead!
+    const reviewNote = engine.post({
+      runId,
+      text: '@frontend @backend 补充一条边缘备注',
+      kind: 'note',
+      replyTo: implPost.post.seq,
+    }, reviewerCaller);
+    assert.ok(reviewNote.posted);
+    assert.deepEqual(reviewNote.post.mentions, ['@tech-lead']);
+    assert.deepEqual(reviewNote.doorbellTargets, ['tech-lead']);
+
+    // Editing @reviewer's unread note to add @frontend keeps mentions gated to @tech-lead and locks once @tech-lead pulls it
+    const editedReviewNote = engine.edit({
+      runId,
+      seq: reviewNote.post.seq,
+      text: '@frontend @backend 再加一条边缘备注',
+    }, reviewerCaller);
+    assert.ok(editedReviewNote.ok);
+    assert.deepEqual(editedReviewNote.post.mentions, ['@tech-lead']);
+    assert.equal(engine.store.getMember(runId, 'frontend')!.materialization, 'standby');
+
+    // 3) Cloned @reviewer-1 posts [done] mentioning @frontend -> STILL routes ONLY to @tech-lead!
+    const cloneDone = engine.post({
+      runId,
+      text: '@frontend @backend 复验记录',
+      kind: 'deliverable',
+      statusTag: 'done',
+      mentions: ['@frontend', '@backend'],
+      expectedStageEpoch: 1,
+      callId: 'gate-clone-done',
+    }, reviewer1Caller);
+    assert.ok(cloneDone.posted);
+    assert.deepEqual(cloneDone.post.mentions, ['@tech-lead']);
+    assert.deepEqual(cloneDone.doorbellTargets, ['tech-lead']);
+
+    // 4) Non-review worker (@backend) posting [changes-requested] mentioning @frontend -> ALSO routes ONLY to @tech-lead!
+    const peerReject = engine.post({
+      runId,
+      text: '@frontend 这里契约不对请返工',
+      kind: 'deliverable',
+      statusTag: 'changes-requested',
+      expectedStageEpoch: 1,
+      callId: 'gate-peer-reject',
+    }, backendCaller);
+    assert.ok(peerReject.posted);
+    assert.deepEqual(peerReject.post.mentions, ['@tech-lead']);
+    assert.deepEqual(peerReject.doorbellTargets, ['tech-lead']);
+    assert.equal(engine.store.getMember(runId, 'frontend')!.materialization, 'standby');
+
+    // 5) Backend submitting [done] is NOT blocked by @reviewer's coordinator-gated posts mentioning @backend!
+    const backendSecondDone = engine.post({
+      runId,
+      text: '独立子项完成',
+      kind: 'deliverable',
+      statusTag: 'done',
+      expectedStageEpoch: 1,
+      callId: 'gate-impl-2',
+    }, backendCaller);
+    assert.ok(backendSecondDone.posted, 'Coordinator-gated review posts must not trigger UNREAD_BOARD_UPDATES for un-dispatched implementers');
+
+    // 6) Normal peer handoff (kind='note' from @backend to @frontend) STILL wakes @frontend directly!
+    const peerNote = engine.post({
+      runId,
+      text: '@frontend 接口字段已就绪，可直接对接',
+      kind: 'note',
+    }, backendCaller);
+    assert.ok(peerNote.posted);
+    assert.deepEqual(peerNote.doorbellTargets, ['frontend']);
+    assert.equal(engine.store.getMember(runId, 'frontend')!.materialization, 'bound');
+
+    // 7) Once @tech-lead reads @reviewer's note, in-place edit is properly locked (ALREADY_PULLED)
+    engine.read({ runId }, leadCaller);
+    const lockedEdit = engine.edit({
+      runId,
+      seq: reviewNote.post.seq,
+      text: '尝试修改已读审查帖',
+    }, reviewerCaller);
+    assert.ok(!lockedEdit.ok && lockedEdit.code === 'ALREADY_PULLED');
   } finally {
     engine.close();
   }

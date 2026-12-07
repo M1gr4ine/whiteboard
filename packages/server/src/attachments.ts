@@ -175,6 +175,38 @@ export async function readUploadedAttachment(cwd: string, runId: string, id: str
   return getUpload(cwd, runId, id);
 }
 
+export async function previewBoardAttachment(cwd: string, runId: string, item: BoardAttachment) {
+  const limit = 2 * 1024 * 1024;
+  const relative = item.relPath ?? item.path;
+  const base = { attachmentId: item.id, filename: item.label, workspaceRelPath: relative };
+  let data: Buffer;
+  if (!relative) {
+    const content = item.content ?? item.preview;
+    if (content === undefined) return { ...base, sizeBytes: item.sizeBytes ?? 0, kind: 'binary', mimeType: item.mimeType ?? 'application/octet-stream' };
+    data = Buffer.from(content, 'utf8');
+  } else if (relative.toLowerCase().startsWith('.whiteboard/')) {
+    if (relative !== `.whiteboard/attachments/${runId}/${item.id}`) throw new AttachmentError('Attachment belongs to another scope');
+    data = (await getUpload(cwd, runId, item.id)).data;
+  } else {
+    if (relative.split('/').some(part => part.toLowerCase() === '.whiteboard')) throw new AttachmentError('Internal workspace path');
+    const file = safePath(cwd, relative);
+    const stat = await lstat(file);
+    if (!stat.isFile()) throw new AttachmentError('Not a regular workspace file');
+    if (stat.size > limit) return { ...base, sizeBytes: stat.size, kind: 'binary', mimeType: 'application/octet-stream', truncated: true };
+    data = await readRegular(file, limit);
+  }
+  const mime = imageMime(data);
+  const result = { ...base, sizeBytes: data.length, mimeType: mime ?? 'application/octet-stream' };
+  if (data.length > limit || (mime && 4 * Math.ceil(data.length / 3) + 32 > limit)) return { ...result, kind: 'binary', truncated: true };
+  if (mime) return { ...result, kind: 'image', dataUrl: `data:${mime};base64,${data.toString('base64')}` };
+  const text = data.toString('utf8');
+  if (!data.includes(0) && !text.includes('\uFFFD')) {
+    const preview = { ...result, kind: 'text', mimeType: 'text/plain', textContent: text };
+    return Buffer.byteLength(JSON.stringify(preview)) <= limit ? preview : { ...result, kind: 'binary', truncated: true };
+  }
+  return { ...result, kind: 'binary' };
+}
+
 export async function removeInboxAttachment(cwd: string, id: string): Promise<void> {
   await getUpload(cwd, '_inbox', id);
   for (const suffix of ['', '.json']) {
@@ -267,9 +299,12 @@ export async function listWorkspaceFiles(cwd: string, query: string, limit: numb
     let paths: string[];
     try {
       const { stdout } = await execFileAsync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
-        { cwd: root, timeout: 5000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+        { cwd: root, env: { ...process.env, LC_ALL: 'C' }, timeout: 5000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
       paths = stdout.split('\0').filter(Boolean);
-    } catch {
+    } catch (error) {
+      // A slow or failed Git index is not a non-Git directory: scanning it would list ignored files.
+      const failure = error as { code?: string | number; stderr?: string };
+      if (failure.code !== 'ENOENT' && !(failure.code === 128 && failure.stderr?.includes('not a git repository'))) throw error;
       paths = await scanWorkspaceFiles(root);
     }
     cached = { paths, expires: Date.now() + 5000 };

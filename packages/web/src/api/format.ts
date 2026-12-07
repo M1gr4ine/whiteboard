@@ -200,10 +200,32 @@ export function getEffectiveModelLabel(
 }
 
 export function getMemberModelLabel(
-  member: Pick<BoardRunMember, 'effectiveClient' | 'effectiveModel'>,
+  member: Pick<
+    BoardRunMember,
+    'effectiveClient' | 'effectiveModel' | 'executionMode' | 'modelSource'
+  >,
   providers: ProviderCapability[],
 ): string {
-  return getEffectiveModelLabel(member.effectiveClient, member.effectiveModel, providers);
+  if (member.executionMode === 'external') {
+    const trimmed = member.effectiveModel?.trim() ?? '';
+    if (trimmed && trimmed.toLowerCase() !== 'auto') {
+      return member.modelSource === 'host_transcript'
+        ? `${trimmed}（上轮记录）`
+        : trimmed;
+    }
+    if (
+      member.modelSource === 'host_auto' ||
+      trimmed.toLowerCase() === 'auto'
+    ) {
+      return '自动（调用界面）';
+    }
+    return '当前会话模型（未上报）';
+  }
+  return getEffectiveModelLabel(
+    member.effectiveClient,
+    member.effectiveModel,
+    providers,
+  );
 }
 
 export function makeCallId(prefix = 'wb'): string {

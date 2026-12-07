@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { access, lstat } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { ProviderCapability } from '@whiteboard/protocol';
+import type { LiveStepKind, ProviderCapability } from '@whiteboard/protocol';
 import { RpcError, StdioRpc } from './rpc.js';
 import { attachmentPrompt, selectReasoningEffort } from './types.js';
-import type { AgentDriver, DriverSessionRequest, DriverTurnHandle, DriverTurnRequest } from './types.js';
+import type { AgentDriver, DriverProgressEvent, DriverSessionRequest, DriverTurnHandle, DriverTurnRequest } from './types.js';
 
 type ModelState = {
   models?: { currentModelId?: string; availableModels?: { modelId: string }[] };
@@ -15,8 +15,59 @@ type ModelState = {
 };
 type Session = { cwd: string; sandboxMode: DriverSessionRequest['sandboxMode']; model: string | null; defaultModel: string | null; modelConfigId?: string; legacyModels?: boolean; reasoningOption?: NonNullable<ModelState['configOptions']>[number]; defaultReasoning?: string; nativeAutoMode: boolean; busy: boolean };
 type InitializeResult = { protocolVersion: number; agentCapabilities?: { loadSession?: boolean; promptCapabilities?: { image?: boolean }; sessionCapabilities?: { load?: object; resume?: object; close?: object } } };
-type AcpTool = { title?: string; name?: string; kind?: string; rawInput?: Record<string, unknown> };
-type AcpTurn = { text: string; messageId?: string; denied?: string; active: boolean; tools: Map<string, AcpTool> };
+type AcpTool = { title?: string; name?: string; kind?: string; status?: string; rawInput?: Record<string, unknown>; locations?: Array<{ path?: string }> };
+type AcpTurn = {
+  text: string;
+  thoughtText: string;
+  thoughtMessageId?: string;
+  sawToolSinceThought: boolean;
+  messageId?: string;
+  denied?: string;
+  active: boolean;
+  tools: Map<string, AcpTool>;
+  onProgress?: (event: DriverProgressEvent) => void;
+};
+
+function classifyAcpTool(tool: AcpTool): { kind: LiveStepKind; target: string } {
+  const rawName = (tool.name ?? tool.title ?? '').toLowerCase();
+  let kind: LiveStepKind = 'tool';
+  if (tool.kind === 'read' || /^(?:read|view_file|view_file_outline|view_code_item|read_file)/.test(rawName)) {
+    kind = 'read';
+  } else if (tool.kind === 'search' || tool.kind === 'fetch' || /(?:search|grep|find_by_name|glob|list_dir|web_search|fetch)/.test(rawName)) {
+    kind = 'search';
+  } else if (tool.kind === 'edit' || tool.kind === 'delete' || tool.kind === 'move' || /(?:write|edit|replace_file|multi_replace)/.test(rawName)) {
+    kind = 'edit';
+  } else if (tool.kind === 'execute' || /(?:run_command|pwsh|bash|shell|exec|command)/.test(rawName)) {
+    kind = 'command';
+  }
+
+  const input = tool.rawInput ?? {};
+  const candidate =
+    input.TargetFile ??
+    input.AbsolutePath ??
+    input.Path ??
+    input.file_path ??
+    input.path ??
+    input.CommandLine ??
+    input.command ??
+    input.cmd ??
+    input.Query ??
+    input.query ??
+    input.Pattern ??
+    input.pattern ??
+    input.SearchDirectory ??
+    input.SearchPath ??
+    input.url ??
+    input.Url ??
+    input.description ??
+    input.Description ??
+    tool.locations?.[0]?.path ??
+    tool.title ??
+    tool.name ??
+    'tool';
+
+  return { kind, target: typeof candidate === 'string' && candidate.trim() ? candidate : String(tool.name ?? tool.title ?? 'tool') };
+}
 
 const modelOption = (state: ModelState) => state.configOptions?.find(option => option.category === 'model' || option.id === 'model');
 const reasoningOption = (state: ModelState) => state.configOptions?.find(option => option.category === 'thought_level' || option.id === 'reasoning_effort' || option.id === 'effort');
@@ -83,7 +134,7 @@ async function mayRunWorkspaceTool(client: 'antigravity' | 'deepseek', cwd: stri
     && Object.keys(input).every(key => ['command', 'workdir', 'description', 'timeoutMs'].includes(key)));
 }
 
-async function dshEntry(): Promise<string> {
+export async function dshEntry(): Promise<string> {
   const paths = process.env.WHITEBOARD_DSH_ENTRY ? [process.env.WHITEBOARD_DSH_ENTRY] : [...(process.env.PATH ?? '').split(delimiter).flatMap(dir => [
     join(dir, '..', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
     join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
@@ -128,16 +179,42 @@ export class AcpDriver implements AgentDriver {
         if (!turn) return;
         turn.active = true;
         const update = params.update;
-        if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
+        if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
+          if ((update.messageId && turn.thoughtMessageId && update.messageId !== turn.thoughtMessageId) || turn.sawToolSinceThought) {
+            turn.thoughtText = '';
+            turn.sawToolSinceThought = false;
+          }
+          turn.thoughtMessageId = update.messageId;
+          turn.thoughtText += update.content.text;
+          turn.onProgress?.({ type: 'thought', text: turn.thoughtText });
+        } else if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
+          turn.sawToolSinceThought = true;
+          const merged: AcpTool = { ...turn.tools.get(update.toolCallId), ...update };
+          turn.tools.set(update.toolCallId, merged);
+          const stepId = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : 'acp-tool';
+          const { kind, target } = classifyAcpTool(merged);
+          const status = update.status === 'completed'
+            ? 'done'
+            : update.status === 'failed' || update.status === 'cancelled' || update.status === 'error'
+              ? 'error'
+              : update.status === 'pending' || update.status === 'in_progress'
+                ? 'running'
+                : undefined;
           if (update.sessionUpdate === 'tool_call') {
             turn.text = '';
             turn.messageId = undefined;
+            turn.onProgress?.({ type: 'step_started', stepId, kind, target });
+            if (status && status !== 'running') {
+              turn.onProgress?.({ type: 'step_updated', stepId, kind, target, status });
+            }
+          } else {
+            turn.onProgress?.({ type: 'step_updated', stepId, kind, target, ...(status ? { status } : {}) });
           }
-          turn.tools.set(update.toolCallId, { ...turn.tools.get(update.toolCallId), ...update });
         } else if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
           if (update.messageId && turn.messageId && update.messageId !== turn.messageId) turn.text = '';
           turn.messageId = update.messageId;
           turn.text += update.content.text;
+          turn.onProgress?.({ type: 'composing' });
         }
       }, () => {
         if (this.rpc === rpc) {
@@ -153,7 +230,11 @@ export class AcpDriver implements AgentDriver {
         const permitted = turn && session?.busy && session.sandboxMode === 'workspace-write'
           && await mayRunWorkspaceTool(this.client, session.cwd, tool, session.nativeAutoMode);
         const allow = permitted && params.options.find((option: { kind: string }) => option.kind === 'allow_once');
-        if (!allow && turn) turn.denied = `ACP 工具 ${tool.name ?? tool.kind ?? '调用'} 需要额外授权${tool.rawInput?.BypassSandbox ? '（请求在沙箱外执行）' : ''}`;
+        if (!allow && turn) {
+          turn.denied = `ACP 工具 ${tool.name ?? tool.kind ?? '调用'} 需要额外授权${tool.rawInput?.BypassSandbox ? '（请求在沙箱外执行）' : ''}`;
+          const stepId = typeof params.toolCall?.toolCallId === 'string' && params.toolCall.toolCallId ? params.toolCall.toolCallId : 'permission';
+          turn.onProgress?.({ type: 'step_updated', stepId, status: 'error', target: turn.denied });
+        }
         const reject = params.options.find((option: { kind: string }) => option.kind === 'reject_once');
         const selected = allow || reject;
         return selected ? { outcome: { outcome: 'selected', optionId: selected.optionId } } : { outcome: { outcome: 'cancelled' } };
@@ -342,7 +423,7 @@ export class AcpDriver implements AgentDriver {
         const state = await this.rpc!.request<ModelState>('session/set_config_option', { sessionId: request.sessionId, configId: option.id, value: desired });
         session.reasoningOption = reasoningOption(state);
       }
-      const turn: AcpTurn = { text: '', active: false, tools: new Map() };
+      const turn: AcpTurn = { text: '', thoughtText: '', sawToolSinceThought: false, active: false, tools: new Map(), onProgress: request.onProgress };
       this.turns.set(request.sessionId, turn);
       const turnId = randomUUID();
       const prompt = (images: boolean) => [

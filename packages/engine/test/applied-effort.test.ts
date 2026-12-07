@@ -11,8 +11,8 @@ test('applied effort distinguishes unknown, omitted, and actual values across le
   let engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
   try {
     const caller = { participantKey: 'codex:effort-test', client: 'codex' as const };
-    const { run } = engine.startRun({ title: 'effort', requirement: 'test', presetId: 'parallel-feature', bindCallerAs: 'architect' }, caller);
-    const member = () => engine.getRunDetail(run.runId)!.members.find(item => item.roleId === 'architect')!;
+    const { run } = engine.startRun({ title: 'effort', requirement: 'test', presetId: 'parallel-feature', bindCallerAs: 'tech-lead' }, caller);
+    const member = () => engine.getRunDetail(run.runId)!.members.find(item => item.roleId === 'tech-lead')!;
     const observe = (appliedReasoningEffort?: string | null) => engine.observeSession({
       ...caller, state: 'working', openRequestCount: 1, activeSubagentCount: 0, appliedReasoningEffort,
     });
@@ -21,7 +21,7 @@ test('applied effort distinguishes unknown, omitted, and actual values across le
     assert.equal(Object.hasOwn(member(), 'appliedReasoningEffort'), false);
     observe(null);
     assert.equal(member().appliedReasoningEffort, null);
-    assert.equal(engine.store.db.prepare('SELECT applied_reasoning_effort FROM board_run_members WHERE run_id = ? AND role_id = ?').get(run.runId, 'architect')?.applied_reasoning_effort, '');
+    assert.equal(engine.store.db.prepare('SELECT applied_reasoning_effort FROM board_run_members WHERE run_id = ? AND role_id = ?').get(run.runId, 'tech-lead')?.applied_reasoning_effort, '');
     observe('high');
     assert.equal(member().appliedReasoningEffort, 'high');
     observe();
@@ -30,7 +30,7 @@ test('applied effort distinguishes unknown, omitted, and actual values across le
     engine.close();
     engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
     assert.equal(member().appliedReasoningEffort, 'high');
-    const untouched = engine.getRunDetail(run.runId)!.members.find(item => item.roleId !== 'architect')!;
+    const untouched = engine.getRunDetail(run.runId)!.members.find(item => item.roleId !== 'tech-lead')!;
     assert.equal(Object.hasOwn(untouched, 'appliedReasoningEffort'), false);
     observe(null);
     assert.equal(member().appliedReasoningEffort, null);

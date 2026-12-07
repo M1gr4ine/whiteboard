@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,11 +95,29 @@ pub struct ResolvedPaths {
     pub server_script: PathBuf,
     pub web_dist_dir: PathBuf,
     pub db_path: PathBuf,
+    plugins_dir: PathBuf,
+    release_layout: bool,
+}
+
+// The helper owns the cross-process startup lease. EOF releases it even if spawning fails.
+struct StartupProbe(Child);
+
+enum StartPlan {
+    Attached(u16),
+    Spawn(StartupProbe),
+}
+
+impl Drop for StartupProbe {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
 }
 
 #[derive(Default)]
 struct SidecarInner {
-    child: Option<Child>,
+    owned_child: Option<Child>,
+    startup_probe: Option<StartupProbe>,
     #[cfg(windows)]
     job: Option<JobObjectGuard>,
     port: Option<u16>,
@@ -120,10 +138,7 @@ impl SidecarManager {
     }
 
     pub fn port(&self) -> Option<u16> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .port
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).port
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -140,10 +155,23 @@ impl SidecarManager {
         ensure_db_parent_dir(&paths.db_path)?;
 
         let port = pick_loopback_port()?;
+        let probe = match prepare_start(&paths, port)? {
+            StartPlan::Spawn(probe) => probe,
+            StartPlan::Attached(existing) => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_shutting_down() {
+                    return Err("应用正在退出。".to_string());
+                }
+                guard.port = Some(existing);
+                return Ok((existing, paths));
+            }
+        };
 
         let mut cmd = Command::new(&paths.node_exe);
         cmd.arg(&paths.server_script)
             .env("WHITEBOARD_HOST", "127.0.0.1")
+            .env("WHITEBOARD_STARTED_BY", "desktop")
+            .env("WHITEBOARD_APP_DATA_DIR", app_data_dir()?)
             .env("WHITEBOARD_PORT", port.to_string())
             .env("WHITEBOARD_DB_PATH", &paths.db_path)
             .env("WHITEBOARD_WEB_DIST", &paths.web_dist_dir)
@@ -186,7 +214,9 @@ impl SidecarManager {
                 if let Err(assign_err) = guard.assign_child(&child) {
                     push_log_line(
                         &recent_logs,
-                        format!("[desktop] warning: {assign_err} (fallback to explicit exit cleanup)"),
+                        format!(
+                            "[desktop] warning: {assign_err} (fallback to explicit exit cleanup)"
+                        ),
                     );
                 }
                 Some(guard)
@@ -207,7 +237,8 @@ impl SidecarManager {
             return Err("应用已关闭。".to_string());
         }
 
-        guard.child = Some(child);
+        guard.owned_child = Some(child);
+        guard.startup_probe = Some(probe);
         #[cfg(windows)]
         {
             guard.job = job;
@@ -218,10 +249,18 @@ impl SidecarManager {
         Ok((port, paths))
     }
 
-    /// Polls `GET /api/health` on `127.0.0.1:<port>` until HTTP 200 OK (up to 15 seconds).
+    /// Wait for publication and a DB-matched health check; attached servers already passed both.
     pub fn wait_until_healthy(&self, port: u16) -> Result<(), String> {
         let deadline = Instant::now() + HEALTH_STARTUP_TIMEOUT;
-        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let probe = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .startup_probe
+            .take();
+        let Some(mut probe) = probe else {
+            return Ok(());
+        };
 
         while Instant::now() < deadline {
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -236,8 +275,14 @@ impl SidecarManager {
                 ));
             }
 
-            if probe_health(addr, port) {
-                return Ok(());
+            if let Some(status) = probe.0.try_wait().map_err(|e| e.to_string())? {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format_startup_error(
+                    "本地实例未通过目标数据库健康检查。",
+                    &self.recent_logs_snapshot(),
+                ));
             }
 
             thread::sleep(HEALTH_POLL_INTERVAL);
@@ -258,7 +303,8 @@ impl SidecarManager {
         self.shutting_down.store(true, Ordering::SeqCst);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
-        if let Some(mut child) = guard.child.take() {
+        drop(guard.startup_probe.take());
+        if let Some(mut child) = guard.owned_child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -273,7 +319,7 @@ impl SidecarManager {
 
     fn check_child_exited(&self) -> Option<String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let child = guard.child.as_mut()?;
+        let child = guard.owned_child.as_mut()?;
         match child.try_wait() {
             Ok(Some(status)) => Some(status.to_string()),
             Ok(None) => None,
@@ -329,31 +375,58 @@ fn format_startup_error(headline: &str, logs: &str) -> String {
     }
 }
 
-fn probe_health(addr: SocketAddr, port: u16) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
-        return false;
-    };
-
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-
-    let request = format!(
-        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+fn prepare_start(paths: &ResolvedPaths, port: u16) -> Result<StartPlan, String> {
+    let script = paths
+        .plugins_dir
+        .join("shared")
+        .join("desktop-discovery.mjs");
+    let mut cmd = Command::new(&paths.node_exe);
+    cmd.arg(&script)
+        .arg(if paths.release_layout {
+            "release"
+        } else {
+            "dev"
+        })
+        .arg(&paths.server_script)
+        .arg(&paths.web_dist_dir)
+        .arg(&paths.plugins_dir)
+        .arg(std::env::current_exe().map_err(|e| e.to_string())?)
+        .arg(env!("CARGO_PKG_VERSION"))
+        .arg(port.to_string())
+        .env("WHITEBOARD_DB_PATH", &paths.db_path)
+        .env("WHITEBOARD_APP_DATA_DIR", app_data_dir()?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut probe = StartupProbe(
+        cmd.spawn()
+            .map_err(|e| format!("无法运行实例检查 {}: {e}", script.display()))?,
     );
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
+    let mut answer = String::new();
+    BufReader::new(probe.0.stdout.take().unwrap())
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    match answer.trim().parse::<u16>() {
+        Ok(0) => Ok(StartPlan::Spawn(probe)),
+        Ok(port) => Ok(StartPlan::Attached(port)),
+        Err(_) => {
+            drop(probe.0.stdin.take());
+            let mut reason = String::new();
+            probe
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut reason)
+                .map_err(|e| e.to_string())?;
+            Err(format!("Whiteboard 实例检查失败：{reason}"))
+        }
     }
-
-    let mut buf = [0u8; 512];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    if n == 0 {
-        return false;
-    }
-
-    let response = String::from_utf8_lossy(&buf[..n]);
-    response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200")
 }
 
 fn pick_loopback_port() -> Result<u16, String> {
@@ -395,7 +468,19 @@ fn resolve_paths() -> Result<ResolvedPaths, String> {
     let server_script = resolve_server_script(&exe_dir, repo_root.as_deref())?;
     let web_dist_dir = resolve_web_dist_dir(&exe_dir, repo_root.as_deref());
     let node_exe = resolve_node_exe(&exe_dir, repo_root.as_deref())?;
-    let db_path = resolve_db_path(&exe_dir);
+    let db_path = match std::env::var_os("WHITEBOARD_DB_PATH").filter(|p| !p.is_empty()) {
+        Some(configured) => std::path::absolute(configured).map_err(|e| e.to_string())?,
+        None => app_data_dir()?.join("whiteboard.sqlite"),
+    };
+    let bundled = exe_dir.join("resources").join("plugins");
+    let release_layout = bundled.is_dir();
+    let plugins_dir = if release_layout {
+        bundled
+    } else {
+        repo_root
+            .ok_or("未找到 Whiteboard 插件资源，请检查 resources/plugins 目录。")?
+            .join("packages/plugins")
+    };
 
     Ok(ResolvedPaths {
         exe_dir,
@@ -403,6 +488,8 @@ fn resolve_paths() -> Result<ResolvedPaths, String> {
         server_script,
         web_dist_dir,
         db_path,
+        plugins_dir,
+        release_layout,
     })
 }
 
@@ -544,55 +631,19 @@ fn resolve_node_exe(exe_dir: &Path, repo_root: Option<&Path>) -> Result<PathBuf,
     ))
 }
 
-fn resolve_db_path(exe_dir: &Path) -> PathBuf {
-    if let Ok(raw) = std::env::var("WHITEBOARD_DB_PATH") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+fn app_data_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("WHITEBOARD_APP_DATA_DIR").filter(|p| !p.is_empty()) {
+        return std::path::absolute(dir).map_err(|e| e.to_string());
     }
-
     #[cfg(windows)]
-    {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            if !local_app_data.is_empty() {
-                return PathBuf::from(local_app_data)
-                    .join("Whiteboard")
-                    .join("whiteboard.sqlite");
-            }
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            if !profile.is_empty() {
-                return PathBuf::from(profile)
-                    .join("AppData")
-                    .join("Local")
-                    .join("Whiteboard")
-                    .join("whiteboard.sqlite");
-            }
-        }
-    }
-
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Local"))
+        });
     #[cfg(not(windows))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg)
-                    .join("Whiteboard")
-                    .join("whiteboard.sqlite");
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("Whiteboard")
-                    .join("whiteboard.sqlite");
-            }
-        }
-    }
-
-    exe_dir.join("data").join("whiteboard.sqlite")
+    let base = std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share"));
+    Ok(base.ok_or("无法定位用户数据目录。")?.join("Whiteboard"))
 }
 
 fn ensure_db_parent_dir(db_path: &Path) -> Result<(), String> {
@@ -601,13 +652,8 @@ fn ensure_db_parent_dir(db_path: &Path) -> Result<(), String> {
     }
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "无法创建本地数据库目录 ({}): {}",
-                    parent.display(),
-                    err
-                )
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("无法创建本地数据库目录 ({}): {}", parent.display(), err))?;
         }
     }
     Ok(())

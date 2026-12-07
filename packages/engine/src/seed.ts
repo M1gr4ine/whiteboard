@@ -175,25 +175,23 @@ function writeDemoData(engine: BoardEngine): void {
       updatedAtMs: now - 2 * min,
     });
 
-    seedMember(run1, { roleId: 'tech-lead', participantKey: 'claude:tl-auth-01', effectiveClient: 'claude', effectiveModel: 'claude-opus-4-6', lastPulledSeq: 2, tokensTotal: 22_400, costMicrosUsd: 160_000, currentActivity: '已完成需求定界 #2', contextUsagePct: 24, updatedAtMs: now - 35 * min });
-    seedMember(run1, { roleId: 'architect', participantKey: 'antigravity:arch-auth-02', effectiveClient: 'antigravity', effectiveModel: 'gemini-3-pro-high', lastPulledSeq: 12, tokensTotal: 38_600, costMicrosUsd: 190_000, currentActivity: '契约已定稿 #7 · 复核通过 #12', contextUsagePct: 36, updatedAtMs: now - 11 * min });
+    seedMember(run1, { roleId: 'tech-lead', participantKey: 'antigravity:tl-auth-01', effectiveClient: 'antigravity', effectiveModel: 'gemini-4-neon', lastPulledSeq: 12, tokensTotal: 38_600, costMicrosUsd: 190_000, currentActivity: '契约已定稿 #7 · 复核通过 #12', contextUsagePct: 36, updatedAtMs: now - 11 * min });
     seedMember(run1, { roleId: 'backend', participantKey: 'codex:be-auth-03', effectiveClient: 'codex', lastPulledSeq: 12, tokensTotal: 54_200, costMicrosUsd: 320_000, sessionState: 'working', currentActivity: '正在改 auth_refresh.ts · 单飞锁单测编写中', contextUsagePct: 62, updatedAtMs: now - 2 * min });
     seedMember(run1, { roleId: 'frontend', participantKey: 'claude:fe-auth-04', effectiveClient: 'claude', effectiveModel: 'claude-sonnet-4-6', lastPulledSeq: 12, pointPulledSeqs: [14], doorbellSeq: 14, tokensTotal: 32_800, costMicrosUsd: 190_000, currentActivity: '已交付 #14 · 等待 @backend 汇合', contextUsagePct: 48, updatedAtMs: now - 3 * min });
     seedMember(run1, { roleId: 'reviewer', effectiveClient: 'codex', currentActivity: '待汇合门禁解锁后懒加载拉起' });
-    seedMember(run1, { roleId: 'qa', effectiveClient: 'antigravity', effectiveModel: 'gemini-3-flash-high', currentActivity: '待审查通过后唤醒验收' });
 
     seedPost(run1.runId, { seq: 1, stageEpoch: 1, authorRole: 'user', kind: 'spec', mentions: ['at-all'], body: '重构登录 Token 刷新链路：消除多标签页并发 401 刷新雪崩，引入后端单飞刷新锁与双令牌轮换，并保证前端无闪烁自动重试。非目标：暂不修改 OAuth 第三方登录回调。', createdAtMs: now - 42 * min });
-    seedPost(run1.runId, { seq: 2, stageEpoch: 1, replyToSeq: 1, authorRole: 'tech-lead', mentions: ['@architect'], statusTag: 'done', body: '已完成 #1 需求定界与验收清单：1) 并发 10 个 401 请求只触发 1 次刷新；2) 旧版 refresh_token 兼容宽限窗口；3) 前端 401 队列在刷新失败时统一降级回登录页。@architect 请产出模块拆分与接口契约。', createdAtMs: now - 36 * min });
-    seedPost(run1.runId, { seq: 3, stageEpoch: 2, replyToSeq: 2, authorRole: 'architect', kind: 'note', body: '已摸底 `auth_refresh.ts` 与 `http_client.ts`：当前刷新接口无幂等锁，并发刷新会导致前一次 rotation 立即作废后一次令牌。', createdAtMs: now - 31 * min });
-    seedPost(run1.runId, { seq: 4, stageEpoch: 2, replyToSeq: 2, supersededBySeq: 7, authorRole: 'architect', mentions: ['@backend', '@frontend'], status: 'superseded', body: '初版契约草案：POST /api/auth/refresh 严格单次轮换，不保留旧令牌宽限期。', createdAtMs: now - 28 * min, updatedAtMs: now - 22 * min });
-    seedPost(run1.runId, { seq: 5, stageEpoch: 2, replyToSeq: 4, authorRole: 'user', kind: 'note', mentions: ['@architect'], body: '@architect 补充背景：弱网环境下移动/多标签页并发刷新很常见，需要给刚轮换的旧令牌留 30 秒只读重放宽限窗，避免误踢下线。', createdAtMs: now - 25 * min });
-    seedPost(run1.runId, { seq: 6, stageEpoch: 2, replyToSeq: 5, authorRole: 'architect', kind: 'status', body: '已吸收 #5 宽限窗要求，正在修订契约最终稿（覆盖 #4）。', createdAtMs: now - 23 * min });
-    seedPost(run1.runId, { seq: 7, stageEpoch: 2, rootSeq: 4, replyToSeq: 5, supersedesSeq: 4, authorRole: 'architect', mentions: ['@backend', '@frontend'], statusTag: 'done', body: '架构契约最终稿（覆盖 #4）：1) 后端以 `session_family_id` 建单飞锁 + 30s 旧令牌幂等重放窗；2) 响应统一返回 `{ accessToken, refreshToken, expiresIn, graceApplied }`；3) 前端 401 拦截器维护单飞 Promise 队列。@backend @frontend 可并行开工。', createdAtMs: now - 21 * min });
+    seedPost(run1.runId, { seq: 2, stageEpoch: 1, replyToSeq: 1, authorRole: 'tech-lead', kind: 'note', body: '已完成 #1 需求定界与验收清单：1) 并发 10 个 401 请求只触发 1 次刷新；2) 旧版 refresh_token 兼容宽限窗口；3) 前端 401 队列在刷新失败时统一降级回登录页。开始摸底源码并产出接口契约。', createdAtMs: now - 36 * min });
+    seedPost(run1.runId, { seq: 3, stageEpoch: 2, replyToSeq: 2, authorRole: 'tech-lead', kind: 'note', body: '已摸底 `auth_refresh.ts` 与 `http_client.ts`：当前刷新接口无幂等锁，并发刷新会导致前一次 rotation 立即作废后一次令牌。', createdAtMs: now - 31 * min });
+    seedPost(run1.runId, { seq: 4, stageEpoch: 2, replyToSeq: 2, supersededBySeq: 7, authorRole: 'tech-lead', mentions: ['@backend', '@frontend'], status: 'superseded', body: '初版契约草案：POST /api/auth/refresh 严格单次轮换，不保留旧令牌宽限期。', createdAtMs: now - 28 * min, updatedAtMs: now - 22 * min });
+    seedPost(run1.runId, { seq: 5, stageEpoch: 2, replyToSeq: 4, authorRole: 'user', kind: 'note', mentions: ['@tech-lead'], body: '@tech-lead 补充背景：弱网环境下移动/多标签页并发刷新很常见，需要给刚轮换的旧令牌留 30 秒只读重放宽限窗，避免误踢下线。', createdAtMs: now - 25 * min });
+    seedPost(run1.runId, { seq: 6, stageEpoch: 2, replyToSeq: 5, authorRole: 'tech-lead', kind: 'status', body: '已吸收 #5 宽限窗要求，正在修订契约最终稿（覆盖 #4）。', createdAtMs: now - 23 * min });
+    seedPost(run1.runId, { seq: 7, stageEpoch: 2, rootSeq: 4, replyToSeq: 5, supersedesSeq: 4, authorRole: 'tech-lead', mentions: ['@backend', '@frontend'], statusTag: 'done', body: '架构契约最终稿（覆盖 #4）：1) 后端以 `session_family_id` 建单飞锁 + 30s 旧令牌幂等重放窗；2) 响应统一返回 `{ accessToken, refreshToken, expiresIn, graceApplied }`；3) 前端 401 拦截器维护单飞 Promise 队列。@backend @frontend 可并行开工。', createdAtMs: now - 21 * min });
     seedPost(run1.runId, { seq: 8, stageEpoch: 3, replyToSeq: 7, authorRole: 'backend', kind: 'note', body: '已取阅 #7 契约，开始实现 `RefreshSingleFlightStore` 与 30s 宽限窗 SQLite WAL 持久层。', createdAtMs: now - 18 * min });
     seedPost(run1.runId, { seq: 9, stageEpoch: 3, replyToSeq: 7, authorRole: 'frontend', kind: 'note', body: '已取阅 #7 契约，开始封装 `authFetch` 401 单飞刷新队列与跨标签页 BroadcastChannel 同步。', createdAtMs: now - 17 * min });
     seedPost(run1.runId, { seq: 10, stageEpoch: 3, replyToSeq: 8, authorRole: 'backend', kind: 'status', body: '单飞锁核心路径已写完，正在补充并发竞态与过期令牌清理单测。', createdAtMs: now - 14 * min });
     seedPost(run1.runId, { seq: 11, stageEpoch: 3, replyToSeq: 9, authorRole: 'frontend', kind: 'status', body: '前端 401 并发队列单测 18/18 绿灯，正在与 #7 响应字段逐项核对。', createdAtMs: now - 12 * min });
-    seedPost(run1.runId, { seq: 12, stageEpoch: 3, replyToSeq: 7, authorRole: 'architect', mentions: ['@backend', '@frontend'], statusTag: 'approved', body: '已复核前后端字段对齐，`graceApplied` 布尔标记与错误码表完全一致，接口契约锁定。', createdAtMs: now - 10 * min });
+    seedPost(run1.runId, { seq: 12, stageEpoch: 3, replyToSeq: 7, authorRole: 'tech-lead', mentions: ['@backend', '@frontend'], statusTag: 'approved', body: '已复核前后端字段对齐，`graceApplied` 布尔标记与错误码表完全一致，接口契约锁定。', createdAtMs: now - 10 * min });
     // Fresh editable @user note #13 targeting @backend (lastPulledSeq=12 < 13!)
     seedPost(run1.runId, { seq: 13, stageEpoch: 3, replyToSeq: 12, authorRole: 'user', kind: 'note', mentions: ['@backend'], expireAfterStageId: 'parallel-impl', expireAfterStageEpoch: 3, body: '@backend 注意兼容旧版刷新令牌（v1 Bearer 格式保留 7 天灰度宽限期），避免存量桌面客户端集中掉线。', createdAtMs: now - 4 * min });
     // @frontend already posted [done] at #14 in stageEpoch 3 -> Join Barrier bottom wire half-lit!
@@ -220,19 +218,19 @@ function writeDemoData(engine: BoardEngine): void {
       updatedAtMs: now - 6 * min,
     });
 
-    seedMember(run2, { roleId: 'architect', participantKey: 'antigravity:arch-pay-01', effectiveClient: 'antigravity', effectiveModel: 'gemini-3-pro-high', lastPulledSeq: 4, tokensTotal: 29_400, costMicrosUsd: 140_000, currentActivity: '等待你拍板 #4 幂等主键策略', contextUsagePct: 31, updatedAtMs: now - 6 * min });
+    seedMember(run2, { roleId: 'tech-lead', participantKey: 'antigravity:tl-pay-01', effectiveClient: 'antigravity', effectiveModel: 'gemini-4-neon', lastPulledSeq: 4, tokensTotal: 29_400, costMicrosUsd: 140_000, currentActivity: '等待你拍板 #4 幂等主键策略', contextUsagePct: 31, updatedAtMs: now - 6 * min });
     seedMember(run2, { roleId: 'backend', effectiveClient: 'codex', currentActivity: '待方案拍板后唤醒' });
     seedMember(run2, { roleId: 'frontend', effectiveClient: 'claude', effectiveModel: 'claude-sonnet-4-6', currentActivity: '待方案拍板后唤醒' });
-    seedMember(run2, { roleId: 'qa', effectiveClient: 'antigravity', effectiveModel: 'gemini-3-flash-high', currentActivity: '待并行开发汇合后唤醒' });
+    seedMember(run2, { roleId: 'reviewer', effectiveClient: 'codex', effectiveModel: 'gpt-6.2-sol', currentActivity: '待并行开发汇合后唤醒' });
 
     seedPost(run2.runId, { seq: 1, stageEpoch: 1, authorRole: 'user', kind: 'spec', mentions: ['at-all'], body: '改造第三方支付异步回调接口，确保同一事件重放、并发回调及部分退款事件严格幂等，且审计表可追溯。', createdAtMs: now - 24 * min });
-    seedPost(run2.runId, { seq: 2, stageEpoch: 1, replyToSeq: 1, authorRole: 'architect', kind: 'note', body: '已排查 Stripe 与 Alipay 回调日志：存在同一 `order_id` 下同时下发 `charge.succeeded` 与多笔 `refund.updated` 的场景。', createdAtMs: now - 14 * min });
-    seedPost(run2.runId, { seq: 3, stageEpoch: 1, replyToSeq: 2, authorRole: 'architect', kind: 'status', mentions: ['@user'], body: '设计阶段遇到幂等主键与归档窗口取舍，发起决策卡请用户一键拍板。', createdAtMs: now - 7 * min });
+    seedPost(run2.runId, { seq: 2, stageEpoch: 1, replyToSeq: 1, authorRole: 'tech-lead', kind: 'note', body: '已排查 Stripe 与 Alipay 回调日志：存在同一 `order_id` 下同时下发 `charge.succeeded` 与多笔 `refund.updated` 的场景。', createdAtMs: now - 14 * min });
+    seedPost(run2.runId, { seq: 3, stageEpoch: 1, replyToSeq: 2, authorRole: 'tech-lead', kind: 'status', mentions: ['@user'], body: '设计阶段遇到幂等主键与归档窗口取舍，发起决策卡请用户一键拍板。', createdAtMs: now - 7 * min });
     seedPost(run2.runId, {
       seq: 4,
       stageEpoch: 1,
       replyToSeq: 2,
-      authorRole: 'architect',
+      authorRole: 'tech-lead',
       kind: 'decision',
       mentions: ['@user'],
       body: '支付回调幂等主键与去重窗口应采用哪种策略？',
@@ -287,15 +285,15 @@ function writeDemoData(engine: BoardEngine): void {
       updatedAtMs: now - 5 * min,
     });
 
-    seedMember(run3, { roleId: 'architect', participantKey: 'antigravity:arch-sse-01', effectiveClient: 'antigravity', effectiveModel: 'gemini-3-pro-high', lastPulledSeq: 2, tokensTotal: 19_200, costMicrosUsd: 95_000, currentActivity: '已完成 SSE 事件协议设计 #2', contextUsagePct: 22, updatedAtMs: now - 15 * min });
+    seedMember(run3, { roleId: 'tech-lead', participantKey: 'antigravity:tl-sse-01', effectiveClient: 'antigravity', effectiveModel: 'gemini-4-neon', lastPulledSeq: 2, tokensTotal: 19_200, costMicrosUsd: 95_000, currentActivity: '已完成 SSE 事件协议设计 #2', contextUsagePct: 22, updatedAtMs: now - 15 * min });
     seedMember(run3, { roleId: 'backend', participantKey: 'codex:be-sse-02', effectiveClient: 'codex', lastPulledSeq: 3, tokensTotal: 34_100, costMicrosUsd: 185_000, sessionState: 'working', currentActivity: '实现 WAL board_changes 跨进程增量同步与断线重放', contextUsagePct: 44, updatedAtMs: now - 5 * min });
     seedMember(run3, { roleId: 'frontend', participantKey: 'claude:fe-sse-03', effectiveClient: 'claude', effectiveModel: 'claude-sonnet-4-6', lastPulledSeq: 4, tokensTotal: 26_500, costMicrosUsd: 145_000, currentActivity: '已交付 #4 · 等待后端汇合', contextUsagePct: 39, updatedAtMs: now - 6 * min });
-    seedMember(run3, { roleId: 'qa', effectiveClient: 'antigravity', effectiveModel: 'gemini-3-flash-high', currentActivity: '待并行汇合后自动拉起' });
+    seedMember(run3, { roleId: 'reviewer', effectiveClient: 'codex', effectiveModel: 'gpt-6.2-sol', currentActivity: '待并行汇合后自动拉起' });
 
     seedPost(run3.runId, { seq: 1, stageEpoch: 1, authorRole: 'user', kind: 'spec', mentions: ['at-all'], body: '为 Whiteboard HTTP 服务端增加 `/events` SSE 增量事件流，支持 MCP stdio 进程写入 SQLite WAL 后 500ms 内实时广播到浏览器工作台。', createdAtMs: now - 19 * min });
-    seedPost(run3.runId, { seq: 2, stageEpoch: 1, replyToSeq: 1, authorRole: 'architect', mentions: ['@backend', '@frontend'], statusTag: 'done', body: '已锁定 `BoardDeltaEvent` 14 种判别联合事件与 `board_changes.revision` 单调水位线，@backend @frontend 可并行实现。', createdAtMs: now - 15 * min });
+    seedPost(run3.runId, { seq: 2, stageEpoch: 1, replyToSeq: 1, authorRole: 'tech-lead', mentions: ['@backend', '@frontend'], statusTag: 'done', body: '已锁定 `BoardDeltaEvent` 14 种判别联合事件与 `board_changes.revision` 单调水位线，@backend @frontend 可并行实现。', createdAtMs: now - 15 * min });
     seedPost(run3.runId, { seq: 3, stageEpoch: 2, replyToSeq: 2, authorRole: 'backend', kind: 'status', body: '正在补充 `GET /events?since=` 心跳保活与 2-process WAL 增量推送单测。', createdAtMs: now - 8 * min });
-    seedPost(run3.runId, { seq: 4, stageEpoch: 2, replyToSeq: 2, authorRole: 'frontend', mentions: ['@qa'], statusTag: 'done', body: '`useWhiteboard` SSE 自动重连与 `Last-Event-ID` 补齐已实现并通过类型检查，等待后端汇合。', createdAtMs: now - 6 * min });
+    seedPost(run3.runId, { seq: 4, stageEpoch: 2, replyToSeq: 2, authorRole: 'frontend', mentions: ['@reviewer'], statusTag: 'done', body: '`useWhiteboard` SSE 自动重连与 `Last-Event-ID` 补齐已实现并通过类型检查，等待后端汇合。', createdAtMs: now - 6 * min });
 
     /* ---------------------------------------------------------------------- */
     /* Run 4: Completed today in `n9b-harness`                                */
@@ -469,7 +467,7 @@ export function runDemoDirectorAction(
       case 'decision': {
         const askRes = engine.askUser({
           runId: targetRunId,
-          asRoleId: 'architect',
+          asRoleId: 'tech-lead',
           question:
             '旧版 v1 Refresh Token 灰度兼容期结束后，应自动强退还是静默升级？',
           whyAsking:
@@ -496,7 +494,7 @@ export function runDemoDirectorAction(
           ok: true,
           action,
           runId: targetRunId,
-          summary: `@architect 发起决策卡 #${askRes.post.seq}（HUD 悬浮拍板卡与群聊决策卡已同步就绪）`,
+          summary: `@tech-lead 发起决策卡 #${askRes.post.seq}（HUD 悬浮拍板卡与群聊决策卡已同步就绪）`,
           events: captured,
           runDetail: engine.getRunDetail(targetRunId),
         };

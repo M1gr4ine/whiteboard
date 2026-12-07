@@ -26,3 +26,4 @@ export {
 
 export { DEMO_RUN_IDS } from './seed.js';
 export { isPostAddressedToRole } from './timeliness.js';
+export { isSwarmCoordinatorGatedPost, isSwarmReviewRole } from './workflow.js';

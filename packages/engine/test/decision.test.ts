@@ -139,16 +139,16 @@ it('user_gate handles rework, freeform rework, approve-next, approve-complete, a
       assert.equal(rf.replyPost.body, `已拍板 #${freeformGate.post.seq}：请再补一组边界测试`);
     }
 
-    // approve-next advances to final stage 'verify' (epoch 5) and wakes qa
+    // approve-next advances to final stage 'verify' (epoch 5) and wakes reviewer
     const nextGate = card(engine, runId, { category: 'user_gate', options: [{ id: 'approve-next', label: 'Next' }, { id: 'request-rework', label: 'Rework' }] }, 'system');
     const r2 = answer(engine, nextGate.decisionId, ['approve-next']);
     assert.equal(r2.ok, true);
     assert.equal(engine.store.getRun(runId)?.stageEpoch, 5);
     assert.equal(engine.store.getRun(runId)?.currentStageId, 'verify');
-    if (r2.ok) assert.deepEqual(r2.doorbellTargets, ['qa']);
+    if (r2.ok) assert.deepEqual(r2.doorbellTargets, ['reviewer']);
 
     // D7: an unresolved decision left over from an earlier epoch is excluded from activeDecisions
-    const staleCard = card(engine, runId, {}, 'qa');
+    const staleCard = card(engine, runId, {}, 'reviewer');
     engine.store.updateRun(runId, { stageEpoch: 6, status: 'running' });
     assert.equal(engine.getRunDetail(runId)?.activeDecisions.some((d) => d.seq === staleCard.post.seq), false);
 

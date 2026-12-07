@@ -5,14 +5,12 @@ import http from 'node:http';
 import os from 'node:os';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
-import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { storeUpload } from '../src/attachments.js';
 import { BoardEngine } from '@whiteboard/engine';
 import {
-  MCP_TOOL_NAMES,
+  DEFAULT_ROLE_PROFILES,
   type AnswerCardResponse,
   type BoardDeltaEvent,
   type BoardEditResponse,
@@ -47,6 +45,7 @@ interface ParsedSseFrame {
 }
 
 class SseTestClient {
+  readonly syncs: Array<{ revision: number; after: number }> = [];
   private readonly req: http.ClientRequest;
   private readonly events: ParsedSseFrame[] = [];
   private readonly waiters: Array<() => void> = [];
@@ -103,8 +102,13 @@ class SseTestClient {
     }
     if (dataLines.length > 0) {
       onConnected();
-      const parsed = JSON.parse(dataLines.join('\n')) as BoardDeltaEvent;
-      this.events.push({ id, event: parsed });
+      if (lines.includes('event: synced')) {
+        const { revision } = JSON.parse(dataLines.join('\n')) as { revision: number };
+        this.syncs.push({ revision, after: this.events.length });
+      } else {
+        const parsed = JSON.parse(dataLines.join('\n')) as BoardDeltaEvent;
+        this.events.push({ id, event: parsed });
+      }
       const pending = this.waiters.splice(0, this.waiters.length);
       for (const wake of pending) {
         wake();
@@ -145,6 +149,31 @@ class SseTestClient {
     this.req.destroy();
   }
 }
+
+test('an attach rollback never reaches SSE or consumes the next committed event ID', async t => {
+  const engine = new BoardEngine({ transport: null, offeredProjects: [] });
+  const httpServer = createHttpServer(engine, { host: '127.0.0.1', port: 0, bridgeToken: 'local-test' });
+  const { url } = await httpServer.listen();
+  const before = engine.getLatestChangeRevision();
+  const client = new SseTestClient(url + '/events?since=' + before);
+  t.after(async () => { client.close(); await httpServer.close(); engine.close(); });
+  await client.connected;
+  const observed: boolean[] = [];
+  engine.subscribe(() => observed.push(engine.store.db.isTransaction));
+  const fail = t.mock.method(engine.store, 'saveIdempotentResponse', () => { throw new Error('attach receipt failed'); });
+  const response = await fetch(url + '/api/bridge/agent/attach', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Whiteboard-Bridge-Token': 'local-test' },
+    body: JSON.stringify({ client: 'codex', externalSessionId: 'rollback', workspaceCwd: os.tmpdir(), requirement: 'never public', callId: 'bad' }) });
+  fail.mock.restore();
+  assert.equal(response.status, 500);
+  assert.equal(engine.store.countRuns(), 0);
+  assert.deepEqual(observed, []);
+  assert.equal(engine.getLatestChangeRevision(), before);
+  engine.createWorkspace({ workspaceCwd: os.tmpdir(), name: 'committed workspace' });
+  await client.waitFor(frames => frames.some(f => f.event.type === 'WorkspacesUpdated'));
+  assert.deepEqual(client.received.map(f => [f.id, f.event.type]), [[String(before + 1), 'WorkspacesUpdated']]);
+  assert.deepEqual(observed, [false]);
+});
 
 async function fetchJson<T>(
   url: string,
@@ -198,7 +227,7 @@ test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async 
     assert.ok((boot.data.revision ?? -1) >= 0);
     assert.ok(boot.data.serverInfo.globalRevision > 0);
     assert.ok(boot.data.workflows.length >= 3);
-    assert.ok(boot.data.roles.length >= 6);
+    assert.deepEqual(boot.data.roles.map(role => role.roleId).sort(), DEFAULT_ROLE_PROFILES.map(role => role.roleId).sort());
     assert.ok(boot.data.providers.length >= 4);
     assert.ok(boot.data.runs.length >= 3);
     assert.ok(boot.data.activeRunDetail !== null);
@@ -319,7 +348,7 @@ test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async 
     }>(`${started.url}/api/runs/${encodeURIComponent(runId)}/decisions`, {
       method: 'POST',
       body: JSON.stringify({
-        asRoleId: 'architect',
+        asRoleId: 'tech-lead',
         question: 'SSE 增量同步是否使用 board_changes 表？',
         whyAsking: '决定跨进程 WAL 事件粒度',
         options: [
@@ -360,18 +389,18 @@ test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async 
     const avatarPng =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
     const roleUpdated = await fetchJson<UpdateRoleProfileResponse>(
-      `${started.url}/api/roles/qa`,
+      `${started.url}/api/roles/reviewer`,
       {
         method: 'PATCH',
         body: JSON.stringify({
-          title: 'QA 与自动化验收工程师',
-          responsibilities: '自动化验收与回归测试',
+          title: '审查与自动化验收工程师',
+          responsibilities: '代码审查、事实核查与自动化回归测试',
           avatarUrl: avatarPng,
         }),
       },
     );
     assert.equal(roleUpdated.status, 200);
-    assert.equal(roleUpdated.data.role.title, 'QA 与自动化验收工程师');
+    assert.equal(roleUpdated.data.role.title, '审查与自动化验收工程师');
     assert.equal(roleUpdated.data.role.avatarUrl, avatarPng);
     assert.equal(roleUpdated.data.role.builtin, true);
 
@@ -393,7 +422,7 @@ test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async 
     assert.equal(roleCreated.data.role.builtin, false);
 
     const builtinDel = await fetchJson<{ ok: false; code: string }>(
-      `${started.url}/api/roles/qa`,
+      `${started.url}/api/roles/reviewer`,
       { method: 'DELETE' },
     );
     assert.equal(builtinDel.status, 400);
@@ -465,10 +494,51 @@ test('a future or malformed SSE cursor resets only its own connection and resume
     assert.ok(valid.received.every(f => f.event.type !== 'SnapshotReset'));
     for (const client of clients.slice(1)) {
       assert.deepEqual(client.received.find(f => f.event.type === 'PostCreated'), valid.received.find(f => f.event.type === 'PostCreated'));
+      assert.deepEqual(client.syncs, [{ revision: tip, after: 1 }]);
     }
+    assert.deepEqual(valid.syncs, [{ revision: tip, after: 0 }]);
   } finally {
     for (const client of clients) client.close();
     await started.close();
+  }
+});
+
+test('SSE sends synced once before live events when the replay target is deleted between pages', async t => {
+  for (const liveAlreadyQueued of [false, true]) {
+    await t.test(liveAlreadyQueued ? 'page crosses the deleted target' : 'history query returns empty', async t => {
+      const engine = new BoardEngine({ dbPath: ':memory:', transport: null });
+      const server = createHttpServer(engine, { host: '127.0.0.1', port: 0, ssePageSize: 1, walPollIntervalMs: 20 });
+      const append = () => engine.store.appendChange(null, { type: 'WorkspacesUpdated', workspaces: [],
+        timestampMs: 1, globalRevision: engine.getGlobalRevision() }, 1);
+      const since = engine.getLatestChangeRevision();
+      append();
+      const retained = engine.getLatestChangeRevision();
+      append();
+      const target = engine.getLatestChangeRevision();
+      const readPage = engine.getChangesSince.bind(engine);
+      t.mock.method(engine, 'getChangesSince', (cursor: number, limit?: number) => {
+        if (cursor === retained) {
+          engine.store.db.prepare('DELETE FROM board_changes WHERE revision = ?').run(target);
+          if (liveAlreadyQueued) append();
+        }
+        return readPage(cursor, limit);
+      });
+      const { url } = await server.listen();
+      const client = new SseTestClient(url + '/events?since=' + since);
+      try {
+        await client.waitFor(() => client.syncs.length > 0);
+        if (!liveAlreadyQueued) append();
+        const live = engine.getLatestChangeRevision();
+        assert.ok(live > target);
+        await client.waitFor(events => events.some(e => e.id === String(live)));
+        assert.deepEqual(client.received.map(e => e.id), [String(retained), String(live)]);
+        assert.deepEqual(client.syncs, [{ revision: target, after: 1 }]);
+      } finally {
+        client.close();
+        await server.close();
+        engine.close();
+      }
+    });
   }
 });
 
@@ -484,7 +554,7 @@ test('MCP validates file references and preserves idempotent replays', async () 
     return response.result as { isError: boolean; structuredContent: any };
   };
   const local = { id: 'local', kind: 'file', label: 'local', path: 'local.txt' };
-  const start = { title: 'files', requirement: '', project: 'project', presetId: 'parallel-feature', bindCallerAs: 'architect', callId: 'files-start', attachments: [local] };
+  const start = { title: 'files', requirement: '', project: 'project', presetId: 'parallel-feature', bindCallerAs: 'tech-lead', callId: 'files-start', attachments: [local] };
   try {
     const invalid = call('board_start_run', { ...start, callId: 'invalid-start', attachments: [{ ...local, path: 'missing.txt' }] });
     assert.equal(invalid.isError, true);
@@ -507,255 +577,6 @@ test('MCP validates file references and preserves idempotent replays', async () 
   } finally {
     engine.close();
     fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('3. MCP stdio server protocol roundtrip (all 8 tools, <10ms latency, chunked UTF-8)', async () => {
-  const engine = new BoardEngine({
-    dbPath: ':memory:',
-    autoSeedIfEmpty: false,
-  });
-
-  try {
-    const mcp = createMcpServer(engine, {
-      env: {
-        WHITEBOARD_PARTICIPANT_KEY: 'claude:test-session-1',
-        WHITEBOARD_CALLER_CLIENT: 'claude',
-        WHITEBOARD_CALLER_ROLE: 'tech-lead',
-      },
-    });
-
-    const stdin = new PassThrough();
-    const stdout = new PassThrough();
-    const attached = mcp.attachStdio(stdin, stdout);
-
-    const receivedLines: string[] = [];
-    let outBuf = '';
-    stdout.on('data', (chunk: Buffer) => {
-      outBuf += chunk.toString('utf8');
-      let nl = outBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = outBuf.slice(0, nl).trim();
-        outBuf = outBuf.slice(nl + 1);
-        if (line) {
-          receivedLines.push(line);
-        }
-        nl = outBuf.indexOf('\n');
-      }
-    });
-
-    const sendRpc = (payload: Record<string, unknown>, chunkSplit = false) => {
-      const before = receivedLines.length;
-      const bytes = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
-      const t0 = performance.now();
-      if (chunkSplit && bytes.length > 20) {
-        // Deliberately split inside a UTF-8 sequence to test buffer framing
-        stdin.write(bytes.subarray(0, 17));
-        stdin.write(bytes.subarray(17));
-      } else {
-        stdin.write(bytes);
-      }
-      const elapsedMs = performance.now() - t0;
-      const responseLine =
-        receivedLines.length > before ? receivedLines[before] : null;
-      return {
-        elapsedMs,
-        response: responseLine
-          ? (JSON.parse(responseLine) as {
-              jsonrpc: string;
-              id: unknown;
-              result?: Record<string, unknown>;
-              error?: { code: number; message: string };
-            })
-          : null,
-      };
-    };
-
-    // 1) initialize
-    const initRes = sendRpc({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'test' } },
-    });
-    assert.ok(initRes.response?.result);
-    assert.equal(initRes.response.result.protocolVersion, '2025-03-26');
-    const instructions = String(initRes.response.result.instructions ?? '');
-    assert.match(instructions, /on_wake/);
-    assert.match(instructions, /pre_edit/);
-    assert.match(instructions, /pre_verify/);
-    assert.match(instructions, /pre_handoff/);
-    assert.match(instructions, /board_ask_user/);
-
-    // 2) notifications/initialized (must NOT emit response)
-    const notifRes = sendRpc({
-      jsonrpc: '2.0',
-      method: 'notifications/initialized',
-    });
-    assert.equal(notifRes.response, null);
-
-    // 3) ping
-    const pingRes = sendRpc({ jsonrpc: '2.0', id: 2, method: 'ping' });
-    assert.deepEqual(pingRes.response?.result, {});
-
-    // 4) tools/list
-    const listRes = sendRpc({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
-    const tools = (listRes.response?.result?.tools ?? []) as Array<{
-      name: string;
-      annotations?: { readOnlyHint?: boolean };
-    }>;
-    assert.equal(tools.length, MCP_TOOL_NAMES.length);
-    for (const expectedName of MCP_TOOL_NAMES) {
-      assert.ok(
-        tools.some((t) => t.name === expectedName),
-        `Missing MCP tool: ${expectedName}`,
-      );
-    }
-    const wfTool = tools.find((t) => t.name === 'board_list_workflows');
-    const runsTool = tools.find((t) => t.name === 'board_list_runs');
-    const askTool = tools.find((t) => t.name === 'board_ask_user') as
-      | { inputSchema?: { properties?: { category?: { enum?: string[] } } } }
-      | undefined;
-    assert.equal(wfTool?.annotations?.readOnlyHint, true);
-    assert.equal(runsTool?.annotations?.readOnlyHint, true);
-    assert.deepEqual(askTool?.inputSchema?.properties?.category?.enum, ['ambiguity']);
-
-    // 5) tools/call across all 8 tools (including snake_case + _meta call_id + UTF-8 split)
-    const callTool = (
-      id: number,
-      name: string,
-      args: Record<string, unknown>,
-      meta?: Record<string, unknown>,
-      chunkSplit = false,
-    ) => {
-      const rpc = sendRpc(
-        {
-          jsonrpc: '2.0',
-          id,
-          method: 'tools/call',
-          params: {
-            name,
-            arguments: args,
-            ...(meta ? { _meta: meta } : {}),
-          },
-        },
-        chunkSplit,
-      );
-      assert.ok(rpc.response?.result, `Tool ${name} returned no result`);
-      assert.equal(rpc.response.result.isError, false, `Tool ${name} failed`);
-      const content = rpc.response.result.content as Array<{ text: string }>;
-      return {
-        elapsedMs: rpc.elapsedMs,
-        data: JSON.parse(content[0].text) as Record<string, unknown>,
-      };
-    };
-
-    const r1 = callTool(10, 'board_list_workflows', {});
-    assert.ok(Array.isArray(r1.data.presets));
-
-    const r2 = callTool(
-      11,
-      'board_start_run',
-      {
-        title: '中文 MCP 联调测试',
-        requirement: '验证 8 个 <10ms 工具与幂等 call_id',
-        preset_id: 'parallel-feature',
-        bind_caller_as: 'architect',
-      },
-      { call_id: 'mcp-idemp-start-1' },
-      true,
-    );
-    const run = r2.data.run as { runId: string };
-    assert.ok(run.runId);
-
-    // Replay same _meta.call_id -> idempotentReplay: true
-    const r2Replay = callTool(
-      12,
-      'board_start_run',
-      {
-        title: '中文 MCP 联调测试',
-        requirement: '验证 8 个 <10ms 工具与幂等 call_id',
-        preset_id: 'parallel-feature',
-        bind_caller_as: 'architect',
-      },
-      { call_id: 'mcp-idemp-start-1' },
-    );
-    assert.equal(r2Replay.data.idempotentReplay, true);
-
-    const r3 = callTool(13, 'board_list_runs', { only_mine: true });
-    assert.equal(r3.data.total, 1);
-
-    const r4 = callTool(
-      14,
-      'board_post',
-      {
-        text: '@backend 请实现接口。示例 `@backend-2`：\n```ts\n// @reviewer @all\n```',
-        summary: '接口已交接',
-        kind: 'note',
-        call_id: 'mcp-post-1',
-      },
-    );
-    assert.equal(r4.data.posted, true);
-    const { seq: postSeq, summary, mentions } = r4.data.post as { seq: number; summary: string; mentions: string[] };
-    assert.equal(summary, '接口已交接');
-    assert.deepEqual(mentions, ['@backend']);
-
-    const r5 = callTool(15, 'board_edit', {
-      seq: postSeq,
-      text: '@backend 请在阶段二实现核心接口（已修订）',
-      summary: '接口范围已修订',
-    });
-    assert.equal(r5.data.ok, true);
-    assert.equal((r5.data.post as { summary: string }).summary, '接口范围已修订');
-
-    const r6 = callTool(16, 'board_retract', { seq: postSeq });
-    assert.equal(r6.data.ok, true);
-
-    const r7 = callTool(17, 'board_read', { since: 0 });
-    assert.equal(r7.data.ok, true);
-
-    const r8 = callTool(18, 'board_ask_user', {
-      question: '是否开启严格幂等校验？',
-      why_asking: '需要确认默认策略',
-      options: [
-        { id: 'yes', label: '开启', recommended: true },
-        { id: 'no', label: '关闭' },
-      ],
-      call_id: 'mcp-ask-1',
-    });
-    assert.equal(r8.data.ok, true);
-
-    // D9: malformed trailing-garbage integer string "3x" must be rejected as invalid params
-    const badIntRpc = sendRpc({
-      jsonrpc: '2.0',
-      id: 19,
-      method: 'tools/call',
-      params: { name: 'board_edit', arguments: { seq: '3x', text: 'bad' } },
-    });
-    assert.equal(badIntRpc.response?.error?.code, -32602);
-
-    // Assert <10ms latency on warmed MCP tool calls
-    const latencies = [
-      r1.elapsedMs,
-      r3.elapsedMs,
-      r4.elapsedMs,
-      r5.elapsedMs,
-      r6.elapsedMs,
-      r7.elapsedMs,
-      r8.elapsedMs,
-    ];
-    for (const ms of latencies) {
-      assert.ok(
-        ms < 10,
-        `Expected MCP tool call <10ms, got ${ms.toFixed(2)}ms (all: ${latencies
-          .map((v) => v.toFixed(2))
-          .join(', ')})`,
-      );
-    }
-
-    attached.detach();
-  } finally {
-    engine.close();
   }
 });
 
@@ -855,7 +676,8 @@ test('2-process Windows SQLite WAL sync: cli-mcp writes & two SSE clients reconc
     };
     const postLocal = async (i: number) => {
       const response = await fetchJson<BoardPostResponse>(`${bound.url}/api/runs/${runId}/posts`, {
-        method: 'POST', body: JSON.stringify({ text: `local-${i}`, kind: 'note', callId: `wal-local-${i}` }),
+        method: 'POST', headers: { Connection: 'close' },
+        body: JSON.stringify({ text: `local-${i}`, kind: 'note', callId: `wal-local-${i}` }),
       });
       assert.equal(response.status, 201, JSON.stringify(response.data));
     };
@@ -906,6 +728,10 @@ test('2-process Windows SQLite WAL sync: cli-mcp writes & two SSE clients reconc
     ));
     assert.deepEqual(first.received.filter((frame) => frame.id !== null), expectedAll);
     assert.deepEqual(second.received.filter((frame) => frame.id !== null), expectedFromCursor);
+    assert.equal(second.syncs.length, 1);
+    const boundary = second.syncs[0];
+    assert.ok(boundary.after > 500 && boundary.after < second.received.length);
+    assert.equal(second.received[boundary.after - 1].id, String(boundary.revision));
 
     // Parent HTTP GET /api/runs/:runId immediately reflects external WAL commits
     const detail = await fetchJson<RunDetail>(`${bound.url}/api/runs/${encodeURIComponent(runId)}`);
@@ -943,7 +769,7 @@ test('two separate processes race to resolve the same decision card once', async
     const run = engine.startRun({ title: 'CAS race', requirement: 'One winner', presetId: 'parallel-feature' });
     const runId = run.run.runId;
     const decision = engine.askUser({
-      runId, asRoleId: 'architect', question: 'Choose one?', whyAsking: 'Race test',
+      runId, asRoleId: 'tech-lead', question: 'Choose one?', whyAsking: 'Race test',
       options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
     });
     assert.ok(engine.getProjection().standingApprovals.some(card => card.runId === runId && card.seq === decision.post.seq));

@@ -19,13 +19,14 @@ import {
 } from '@whiteboard/protocol';
 import { AgentBotAvatar } from '../../hud-bots';
 import {
-  getEffectiveModelLabel,
+  getMemberModelLabel,
   getRoleDisplayName,
   resolveMemberReasoningDisplay,
   resolveRoleProfile,
 } from '../../api/format';
 import {
   cleanHumanBriefText,
+  getAwaitingExternalSeq,
   getMemberBotActivity,
   getMemberStatusLabel,
   getRoleAvatarUrl,
@@ -400,7 +401,13 @@ export function SwarmOverviewTab({
                     style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                   >
                     {t.ownerRoleIds
-                      .map((r) => getRoleDisplayName(r, roles))
+                      .map((r) =>
+                        getRoleDisplayName(
+                          r,
+                          roles,
+                          memberMap.get(r)?.templateRoleId,
+                        ),
+                      )
                       .join('、')}
                   </span>
                 </div>
@@ -433,12 +440,24 @@ export function SwarmOverviewTab({
                           color: 'var(--md-sys-color-on-surface)',
                         }}
                       >
-                        <span>{getRoleDisplayName(fl.from, roles)}</span>
+                        <span>
+                          {getRoleDisplayName(
+                            fl.from,
+                            roles,
+                            memberMap.get(fl.from)?.templateRoleId,
+                          )}
+                        </span>
                         <ArrowRight
                           size={10}
                           style={{ color: 'var(--md-sys-color-primary)' }}
                         />
-                        <span>{getRoleDisplayName(fl.to, roles)}</span>
+                        <span>
+                          {getRoleDisplayName(
+                            fl.to,
+                            roles,
+                            memberMap.get(fl.to)?.templateRoleId,
+                          )}
+                        </span>
                         <span
                           className="wb-mono text-[10px]"
                           style={{
@@ -853,11 +872,7 @@ export function SwarmOverviewTab({
                         color: 'var(--md-sys-color-on-surface-variant)',
                       }}
                     >
-                      {getEffectiveModelLabel(
-                        selectedMember.effectiveClient,
-                        selectedMember.effectiveModel,
-                        providers,
-                      )}
+                      {getMemberModelLabel(selectedMember, providers)}
                       {(() => {
                         const effDisplay = resolveMemberReasoningDisplay(
                           selectedMember,
@@ -927,6 +942,17 @@ export function SwarmOverviewTab({
                   >
                     异常：{selectedMember.statusReason}
                   </div>
+                ) : getAwaitingExternalSeq(selectedMember) !== null ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSelectSeq?.(getAwaitingExternalSeq(selectedMember)!)
+                    }
+                    className="text-left text-[11.5px] font-medium hover:underline"
+                    style={{ color: 'var(--m3-status-waiting)' }}
+                  >
+                    待原会话拉取 (#{getAwaitingExternalSeq(selectedMember)})
+                  </button>
                 ) : selectedMember.currentActivity ? (
                   <div
                     className="text-[11.5px]"

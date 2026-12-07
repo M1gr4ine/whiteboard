@@ -47,6 +47,7 @@ import {
   type HudPrefs,
   type HudScale,
 } from '../api/hudPrefs';
+import { safeCopyToClipboard } from '../api/safeStorage';
 import {
   CLOSE_TO_TRAY_STORAGE_KEY,
   getCloseToTray,
@@ -54,12 +55,19 @@ import {
   quitDesktopApp,
   setCloseToTray,
 } from '../api/tauriHud';
+import { IntegrationsSettingsPanel } from './IntegrationsSettingsPanel';
 import {
   WorkflowSettingsPanel,
   type WorkflowPresetDraftInput,
 } from './WorkflowSettingsPanel';
 
-export type SettingsTab = 'roles' | 'workflows' | 'usage' | 'appearance' | 'debug';
+export type SettingsTab =
+  | 'roles'
+  | 'workflows'
+  | 'integrations'
+  | 'usage'
+  | 'appearance'
+  | 'debug';
 
 export interface SettingsViewProps {
   initialTab?: SettingsTab;
@@ -91,11 +99,16 @@ export interface SettingsViewProps {
   onResetWorkflow: (presetId: string) => Promise<unknown>;
   onRefreshModels: () => Promise<unknown>;
   onRefreshUsage?: () => Promise<unknown>;
+  onShowToast?: (
+    message: string,
+    tone?: 'info' | 'emerald' | 'amber' | 'rose',
+  ) => void;
 }
 
 const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'roles', label: '角色与模型' },
   { id: 'workflows', label: '协作流程' },
+  { id: 'integrations', label: '智能体插件' },
   { id: 'usage', label: '用量与会话' },
   { id: 'appearance', label: '外观' },
   { id: 'debug', label: '宿主与调试' },
@@ -133,6 +146,7 @@ export function SettingsView({
   onResetWorkflow,
   onRefreshModels,
   onRefreshUsage,
+  onShowToast,
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'roles');
   const [busyRoleId, setBusyRoleId] = useState<string | null>(null);
@@ -374,12 +388,9 @@ export function SettingsView({
   };
 
   const handleCopyMcp = async () => {
-    try {
-      await navigator.clipboard.writeText(mcpSnippet);
+    if (await safeCopyToClipboard(mcpSnippet)) {
       setCopiedMcp(true);
       window.setTimeout(() => setCopiedMcp(false), 1800);
-    } catch {
-      // Clipboard unavailable
     }
   };
 
@@ -402,18 +413,18 @@ export function SettingsView({
     >
       {/* Top App Bar (56px) */}
       <header
-        className="flex h-14 shrink-0 items-center justify-between border-b px-6"
+        className="flex h-14 shrink-0 items-center justify-between gap-3 border-b px-6"
         style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
       >
         <h1
-          className="text-[16px] font-semibold"
+          className="shrink-0 text-[16px] font-semibold"
           style={{ color: 'var(--md-sys-color-on-surface)' }}
         >
           设置
         </h1>
 
         <div
-          className="inline-flex items-center gap-1 p-1"
+          className="inline-flex max-w-full items-center gap-1 overflow-x-auto p-1"
           style={{
             borderRadius: '20px',
             backgroundColor: 'var(--md-sys-color-surface-container)',
@@ -431,7 +442,7 @@ export function SettingsView({
                 aria-selected={active}
                 data-testid={`settings-tab-${tab.id}`}
                 onClick={() => setActiveTab(tab.id)}
-                className="m3-interactive h-8 px-3.5 text-[12.5px] font-medium"
+                className="m3-interactive h-8 shrink-0 whitespace-nowrap px-3.5 text-[12.5px] font-medium"
                 style={{
                   borderRadius: '16px',
                   backgroundColor: active
@@ -750,7 +761,7 @@ export function SettingsView({
                             setNewReasoningEffort('__default__');
                           }
                         }}
-                        className="h-9 border px-2.5 text-[12.5px]"
+                        className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12.5px]"
                         style={{
                           borderRadius: '10px',
                           backgroundColor:
@@ -785,7 +796,7 @@ export function SettingsView({
                             setNewReasoningEffort('__default__');
                           }
                         }}
-                        className="wb-mono h-9 border px-2.5 text-[12px]"
+                        className="wb-mono h-9 w-[208px] max-w-full truncate border px-2.5 text-[12px]"
                         style={{
                           borderRadius: '10px',
                           backgroundColor:
@@ -793,6 +804,13 @@ export function SettingsView({
                           borderColor: 'var(--md-sys-color-outline-variant)',
                           color: 'var(--md-sys-color-on-surface)',
                         }}
+                        title={
+                          newModel === '__default__'
+                            ? `默认 · ${selectedNewClientProvider?.defaultModel ?? 'default'}`
+                            : (selectedNewClientProvider?.models.find(
+                                (m) => m.id === newModel,
+                              )?.label ?? newModel)
+                        }
                       >
                         <option value="__default__">
                           默认 · {selectedNewClientProvider?.defaultModel ?? 'default'}
@@ -800,6 +818,7 @@ export function SettingsView({
                         {(selectedNewClientProvider?.models ?? []).map((m) => (
                           <option key={m.id} value={m.id}>
                             {m.label}
+                            {m.quota ? ` (${Math.round(m.quota.left)}%)` : ''}
                           </option>
                         ))}
                       </select>
@@ -812,7 +831,7 @@ export function SettingsView({
                           onChange={(e) =>
                             setNewReasoningEffort(e.target.value)
                           }
-                          className="h-9 border px-2.5 text-[12px]"
+                          className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12px]"
                           style={{
                             borderRadius: '10px',
                             backgroundColor:
@@ -843,7 +862,7 @@ export function SettingsView({
                           data-testid="create-role-effort-select"
                           disabled
                           value=""
-                          className="h-9 border px-2.5 text-[12px] disabled:opacity-60"
+                          className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12px] disabled:opacity-60"
                           style={{
                             borderRadius: '10px',
                             backgroundColor:
@@ -872,7 +891,7 @@ export function SettingsView({
                             e.target.value as 'workspace-write' | 'read-only',
                           )
                         }
-                        className="h-9 border px-2 text-[12px]"
+                        className="h-9 w-[114px] max-w-full truncate border px-2 text-[12px]"
                         style={{
                           borderRadius: '10px',
                           backgroundColor:
@@ -972,6 +991,12 @@ export function SettingsView({
                     const isBusy = busyRoleId === role.roleId;
                     const isEditing = editingRoleId === role.roleId;
                     const isCustom = role.builtin === false;
+                    const selectedModelInfo = role.model
+                      ? provider?.models.find((m) => m.id === role.model)
+                      : undefined;
+                    const selectedModelTitle = role.model
+                      ? `${selectedModelInfo?.label ?? role.model}${selectedModelInfo?.quota ? ` (${Math.round(selectedModelInfo.quota.left)}%)` : ''}`
+                      : `默认 · ${provider?.defaultModel ?? 'default'}`;
 
                     return (
                       <div
@@ -1108,7 +1133,7 @@ export function SettingsView({
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex w-full flex-wrap items-center gap-2">
                             <select
                               aria-label={`${role.roleId} 客户端`}
                               disabled={isBusy}
@@ -1148,7 +1173,7 @@ export function SettingsView({
                                     : {}),
                                 });
                               }}
-                              className="h-9 border px-2.5 text-[12.5px]"
+                              className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12.5px]"
                               style={{
                                 borderRadius: '10px',
                                 backgroundColor:
@@ -1190,7 +1215,7 @@ export function SettingsView({
                                     : {}),
                                 });
                               }}
-                              className="wb-mono h-9 border px-2.5 text-[12px]"
+                              className="wb-mono h-9 w-[208px] max-w-full truncate border px-2.5 text-[12px]"
                               style={{
                                 borderRadius: '10px',
                                 backgroundColor:
@@ -1199,6 +1224,7 @@ export function SettingsView({
                                   'var(--md-sys-color-outline-variant)',
                                 color: 'var(--md-sys-color-on-surface)',
                               }}
+                              title={selectedModelTitle}
                             >
                               <option value="__default__">
                                 默认 · {provider?.defaultModel ?? 'default'}
@@ -1206,7 +1232,9 @@ export function SettingsView({
                               {(provider?.models ?? []).map((m) => (
                                 <option key={m.id} value={m.id}>
                                   {m.label}
-                                  {m.quota ? ` (${m.quota.left}%)` : ''}
+                                  {m.quota
+                                    ? ` (${Math.round(m.quota.left)}%)`
+                                    : ''}
                                 </option>
                               ))}
                             </select>
@@ -1224,7 +1252,7 @@ export function SettingsView({
                                       val === '__default__' ? null : val,
                                   });
                                 }}
-                                className="h-9 border px-2.5 text-[12px]"
+                                className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12px]"
                                 style={{
                                   borderRadius: '10px',
                                   backgroundColor:
@@ -1266,7 +1294,7 @@ export function SettingsView({
                                 data-testid={`role-effort-${role.roleId}`}
                                 disabled
                                 value=""
-                                className="h-9 border px-2.5 text-[12px] disabled:opacity-60"
+                                className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12px] disabled:opacity-60"
                                 style={{
                                   borderRadius: '10px',
                                   backgroundColor:
@@ -1305,7 +1333,7 @@ export function SettingsView({
                                   sandboxMode: val,
                                 });
                               }}
-                              className="h-9 border px-2 text-[12px]"
+                              className="h-9 w-[114px] max-w-full truncate border px-2 text-[12px]"
                               style={{
                                 borderRadius: '10px',
                                 backgroundColor:
@@ -1446,6 +1474,15 @@ export function SettingsView({
               onUpdateWorkflow={onUpdateWorkflow}
               onDeleteWorkflow={onDeleteWorkflow}
               onResetWorkflow={onResetWorkflow}
+            />
+          )}
+
+          {/* TAB: 智能体插件 */}
+          {activeTab === 'integrations' && (
+            <IntegrationsSettingsPanel
+              isLight={isLight}
+              reducedMotion={reducedMotion}
+              onShowToast={onShowToast}
             />
           )}
 

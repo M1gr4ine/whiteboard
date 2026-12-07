@@ -12,6 +12,7 @@ import { HostAgentTransport, type HostTransportOptions } from './host-transport.
 export * from './types.js';
 export * from './mirror.js';
 export * from './receipt.js';
+export * from './live-activity.js';
 export * from './host-transport.js';
 export { AcpDriver, ClaudeStreamDriver, CodexAppServerDriver };
 

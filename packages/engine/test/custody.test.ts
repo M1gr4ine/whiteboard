@@ -180,9 +180,9 @@ test('supersedes rejects spec and decision posts; edit/retract enforce authorshi
     (err: unknown) => err instanceof BoardEngineError && err.code === 'NOT_AUTHOR',
   );
 
-  // D3: edit runs disabled-role guard (qa is not enrolled in quick-fix)
+  // D3: edit runs disabled-role guard (investigator is not enrolled in quick-fix)
   assert.throws(
-    () => engine.edit({ runId, seq: note.post.seq, text: 'looping in @qa' }),
+    () => engine.edit({ runId, seq: note.post.seq, text: 'looping in @investigator' }),
     (err: unknown) => err instanceof BoardEngineError && err.code === 'ROLE_DISABLED_IN_WORKFLOW',
   );
 

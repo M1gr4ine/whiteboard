@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "whiteboard": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/shared/whiteboard-plugin-mcp.mjs",
+        "antigravity"
+      ]
+    }
+  }
+}

@@ -12,7 +12,10 @@ import {
   type BoardRunMember,
   type ClientKind,
   type CodexLaunchMode,
+  type DoorbellOutboxStatus,
   type Materialization,
+  type MemberExecutionMode,
+  type MemberModelSource,
   type OfferedProject,
   type OriginSurface,
   type PostKind,
@@ -47,7 +50,7 @@ export interface OutboxRecord {
   targetSeq: number;
   kind: 'doorbell' | 'spawn' | 'decision_resume' | 'manual_retry' | 'edit_redelivery';
   payloadText: string;
-  status: 'pending' | 'leased' | 'delivered' | 'failed';
+  status: DoorbellOutboxStatus;
   leaseUntilMs: number | null;
   leaseToken: string | null;
   countTowardAutonomousBudget: boolean;
@@ -116,6 +119,9 @@ interface PostRow {
 interface MemberRow {
   run_id: string;
   role_id: string;
+  execution_mode: MemberExecutionMode;
+  model_source: MemberModelSource | null;
+  awaiting_external_seq: number | null;
   participant_key: string | null;
   effective_client: string;
   effective_model: string | null;
@@ -294,10 +300,24 @@ export function stripStoredPostMeta(post: StoredBoardPost): BoardPost {
   return publicPost;
 }
 
+// A replaced ancestor is not an alternative when its terminal leaf expires.
+const liveNoticePost = `p.status IN ('active', 'edited') AND p.superseded_by_seq IS NULL
+  AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?)
+  AND (p.expire_after_stage_id IS NULL OR (r.status NOT IN ('completed', 'archived')
+    AND (p.expire_after_stage_epoch IS NULL OR r.stage_epoch <= p.expire_after_stage_epoch)))`;
+const memberColumns = `m.*, (SELECT MAX(o.target_seq) FROM board_doorbell_outbox o
+  JOIN board_posts p ON p.run_id=o.run_id AND p.seq=o.target_seq
+  JOIN board_runs r ON r.run_id=o.run_id
+  WHERE o.run_id=m.run_id AND o.role_id=m.role_id AND o.status='awaiting_external'
+    AND ${liveNoticePost}) AS awaiting_external_seq`;
+
 function mapMemberRow(row: MemberRow): StoredBoardMember {
   return {
     runId: row.run_id,
     roleId: row.role_id,
+    executionMode: row.execution_mode,
+    modelSource: row.model_source,
+    awaitingExternalSeq: row.awaiting_external_seq,
     participantKey: row.participant_key,
     effectiveClient: row.effective_client as ClientKind,
     effectiveModel: row.effective_model,
@@ -435,8 +455,9 @@ export class BoardStore {
   readonly db: DatabaseSync;
   readonly dbPath: string;
   private txDepth = 0;
+  private commitCallbacks: (() => void)[] = [];
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, private readonly now: () => number = Date.now) {
     this.dbPath = dbPath;
     this.db = initDatabase(dbPath);
   }
@@ -450,25 +471,7 @@ export class BoardStore {
    * Never blocks on I/O or external waits inside the transaction.
    */
   withWriteTransaction<T>(fn: () => T): T {
-    if (this.txDepth > 0) {
-      return fn();
-    }
-    this.db.exec('BEGIN IMMEDIATE');
-    this.txDepth = 1;
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // Ignore rollback error if already rolled back
-      }
-      throw err;
-    } finally {
-      this.txDepth = 0;
-    }
+    return this.runInTransaction('BEGIN IMMEDIATE', fn);
   }
 
   /**
@@ -476,25 +479,35 @@ export class BoardStore {
    * bootstrap snapshot + board_changes revision watermark).
    */
   withReadTransaction<T>(fn: () => T): T {
+    return this.runInTransaction('BEGIN DEFERRED', fn);
+  }
+
+  afterCommit(callback: () => void): void {
+    if (this.txDepth) this.commitCallbacks.push(callback);
+    else callback();
+  }
+
+  private runInTransaction<T>(begin: string, fn: () => T): T {
     if (this.txDepth > 0) {
-      return fn();
+      this.txDepth++;
+      try { return fn(); } finally { this.txDepth--; }
     }
-    this.db.exec('BEGIN DEFERRED');
+    this.db.exec(begin);
     this.txDepth = 1;
+    let result: T;
+    const callbacks = this.commitCallbacks;
     try {
-      const result = fn();
+      result = fn();
       this.db.exec('COMMIT');
-      return result;
     } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // Ignore
-      }
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw err;
     } finally {
       this.txDepth = 0;
+      this.commitCallbacks = [];
     }
+    for (const callback of callbacks) callback();
+    return result;
   }
 
   getGlobalRevision(): number {
@@ -745,6 +758,36 @@ export class BoardStore {
     return result.changes > 0;
   }
 
+  archiveExternalPull(runId: string, roleId: string, lastPulledSeq: number, pointPulledSeqs: number[], nowMs: number): void {
+    this.db.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=?
+      WHERE run_id=? AND role_id=? AND status='awaiting_external'
+        AND (target_seq <= ? OR target_seq IN (SELECT value FROM json_each(?)))`)
+      .run(nowMs, runId, roleId, lastPulledSeq, JSON.stringify(pointPulledSeqs));
+  }
+
+  retireDeadExternalNotices(nowMs: number, runId?: string, roleId?: string): BoardDeltaEvent[] {
+    const dead = `o.status='awaiting_external' AND (? IS NULL OR o.run_id=?) AND (? IS NULL OR o.role_id=?)
+      AND EXISTS (SELECT 1 FROM board_posts p JOIN board_runs r ON r.run_id=p.run_id
+        WHERE p.run_id=o.run_id AND p.seq=o.target_seq AND NOT (${liveNoticePost}))`;
+    const args = [runId ?? null, runId ?? null, roleId ?? null, roleId ?? null, nowMs];
+    if (!this.db.prepare(`SELECT 1 FROM board_doorbell_outbox o WHERE ${dead} LIMIT 1`).get(...args)) return [];
+    return this.withWriteTransaction(() => {
+      const retired = this.db.prepare(`UPDATE board_doorbell_outbox AS o SET status='delivered', delivered_at_ms=NULL
+        WHERE ${dead} RETURNING run_id, role_id`).all(...args);
+      const changes: BoardDeltaEvent[] = [];
+      const updated = new Set<string>();
+      for (const row of retired) {
+        const id = String(row.run_id), role = String(row.role_id);
+        const key = JSON.stringify([id, role]);
+        if (updated.has(key)) continue;
+        updated.add(key);
+        changes.push(this.appendChange(id, { type: 'MemberUpdated', runId: id, timestampMs: nowMs,
+          globalRevision: this.nextGlobalRevision(), member: stripStoredMemberMeta(this.getMember(id, role)!) }, nowMs));
+      }
+      return changes;
+    });
+  }
+
   markOutboxFailed(eventId: string, token: string, nowMs: number): boolean {
     const result = this.db.prepare(`UPDATE board_doorbell_outbox
       SET status='failed', lease_until_ms=NULL, lease_token=NULL
@@ -760,6 +803,13 @@ export class BoardStore {
        WHERE run_id = ? AND role_id = ? AND target_seq < ?
          AND (status = 'pending' OR (status = 'leased' AND COALESCE(lease_until_ms, 0) <= ?))`
     ).run(nowMs, runId, roleId, beforeSeq, nowMs);
+  }
+
+  retireHostedOutbox(runId: string, nowMs: number): void {
+    this.db.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=?, lease_until_ms=NULL, lease_token=NULL
+      WHERE run_id=? AND status IN ('pending','leased')
+        AND role_id IN (SELECT role_id FROM board_run_members WHERE run_id=? AND execution_mode='host')`)
+      .run(nowMs, runId, runId);
   }
 
   markDemoRun(runId: string): void {
@@ -1095,15 +1145,18 @@ export class BoardStore {
     this.db
       .prepare(
         `INSERT INTO board_run_members (
+           execution_mode, model_source,
            run_id, role_id, participant_key, effective_client, effective_model, effective_reasoning_effort, applied_reasoning_effort, effective_sandbox_mode, template_role_id,
            workspace_cwd, materialization, last_pulled_seq, point_pulled_seqs_json,
            pending_pull_ack_token, pending_pull_ack_seqs_json,
            doorbell_seq, spawn_request_id, tokens_total, cost_micros_usd,
            status_reason, session_state, current_activity, context_usage_pct,
            updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
+        member.executionMode ?? 'host',
+        member.modelSource ?? null,
         member.runId,
         member.roleId,
         member.participantKey,
@@ -1134,46 +1187,46 @@ export class BoardStore {
   listMembers(runId: string): StoredBoardMember[] {
     const rows = this.db
       .prepare(
-        `SELECT m.*
+        `SELECT ${memberColumns}
          FROM board_run_members m
          LEFT JOIN board_role_profiles p ON p.role_id = m.role_id
          WHERE m.run_id = ?
          ORDER BY COALESCE(p.sort_order, 999) ASC, m.role_id ASC`,
       )
-      .all(runId) as unknown as MemberRow[];
+      .all(this.now(), runId) as unknown as MemberRow[];
     return rows.map(mapMemberRow);
   }
 
   listAllBoundMembers(): StoredBoardMember[] {
     const rows = this.db
       .prepare(
-        `SELECT * FROM board_run_members
+        `SELECT ${memberColumns} FROM board_run_members m
          WHERE materialization = 'bound' AND participant_key IS NOT NULL`,
       )
-      .all() as unknown as MemberRow[];
+      .all(this.now()) as unknown as MemberRow[];
     return rows.map(mapMemberRow);
   }
 
   getMember(runId: string, roleId: string): StoredBoardMember | null {
     const row = this.db
       .prepare(
-        `SELECT * FROM board_run_members WHERE run_id = ? AND role_id = ?`,
+        `SELECT ${memberColumns} FROM board_run_members m WHERE m.run_id = ? AND m.role_id = ?`,
       )
-      .get(runId, roleId) as unknown as MemberRow | undefined;
+      .get(this.now(), runId, roleId) as unknown as MemberRow | undefined;
     return row ? mapMemberRow(row) : null;
   }
 
   findActiveMembersByParticipant(participantKey: string): StoredBoardMember[] {
     const rows = this.db
       .prepare(
-        `SELECT m.*
+        `SELECT ${memberColumns}
          FROM board_run_members m
          INNER JOIN board_runs r ON r.run_id = m.run_id
          WHERE m.participant_key = ?
            AND r.status IN ('running', 'waiting_decision', 'paused')
          ORDER BY r.updated_at_ms DESC`,
       )
-      .all(participantKey) as unknown as MemberRow[];
+      .all(this.now(), participantKey) as unknown as MemberRow[];
     return rows.map(mapMemberRow);
   }
 
@@ -1182,6 +1235,10 @@ export class BoardStore {
     roleId: string,
     patch: Partial<{
       participantKey: string | null;
+      executionMode: MemberExecutionMode;
+      modelSource: MemberModelSource | null;
+      effectiveModel: string | null;
+      effectiveReasoningEffort: string | null;
       appliedReasoningEffort: string | null;
       materialization: Materialization;
       lastPulledSeq: number;
@@ -1205,6 +1262,22 @@ export class BoardStore {
     if ('participantKey' in patch) {
       sets.push('participant_key = ?');
       params.push(patch.participantKey ?? null);
+    }
+    if (patch.executionMode !== undefined) {
+      sets.push('execution_mode = ?');
+      params.push(patch.executionMode);
+    }
+    if (patch.modelSource !== undefined) {
+      sets.push('model_source = ?');
+      params.push(patch.modelSource);
+    }
+    if (patch.effectiveModel !== undefined) {
+      sets.push('effective_model = ?');
+      params.push(patch.effectiveModel);
+    }
+    if (patch.effectiveReasoningEffort !== undefined) {
+      sets.push('effective_reasoning_effort = ?');
+      params.push(patch.effectiveReasoningEffort);
     }
     if (patch.appliedReasoningEffort !== undefined) {
       sets.push('applied_reasoning_effort = ?');
@@ -1254,9 +1327,9 @@ export class BoardStore {
       sets.push('session_state = ?');
       params.push(patch.sessionState);
     }
-    if ('currentActivity' in patch) {
+    if (patch.currentActivity !== undefined) {
       sets.push('current_activity = ?');
-      params.push(patch.currentActivity ?? null);
+      params.push(patch.currentActivity);
     }
     if (patch.contextUsagePct !== undefined) {
       sets.push('context_usage_pct = ?');

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { useReducedMotion } from 'motion/react';
 import {
   Archive,
   ChevronDown,
@@ -23,13 +24,23 @@ import {
 
 export type MainAreaRoute =
   | { kind: 'chat'; runId: string | null }
-  | { kind: 'settings'; tab?: 'roles' | 'workflows' | 'usage' | 'appearance' | 'debug' };
+  | {
+      kind: 'settings';
+      tab?:
+        | 'roles'
+        | 'workflows'
+        | 'integrations'
+        | 'usage'
+        | 'appearance'
+        | 'debug';
+    };
 
 export interface SidebarProps {
   route: MainAreaRoute;
   offeredProjects: OfferedProject[];
   runs: RunSummaryCard[];
   pendingDecisionCount: number;
+  reducedMotion?: boolean;
   onSelectRun: (runId: string) => void;
   onOpenNewSession: (projectId?: string) => void;
   onEnterHudMode: () => void;
@@ -68,6 +79,7 @@ export function Sidebar({
   offeredProjects,
   runs,
   pendingDecisionCount,
+  reducedMotion = false,
   onSelectRun,
   onOpenNewSession,
   onEnterHudMode,
@@ -78,6 +90,9 @@ export function Sidebar({
   onDeleteWorkspace,
   onCopyText,
 }: SidebarProps) {
+  const osReducedMotion = useReducedMotion();
+  const effectiveReducedMotion = Boolean(reducedMotion || osReducedMotion);
+
   const [collapsedProjects, setCollapsedProjects] = useState<
     Record<string, boolean>
   >({});
@@ -220,6 +235,67 @@ export function Sidebar({
   const activeRunId = route.kind === 'chat' ? route.runId : null;
   const isSettingsActive = route.kind === 'settings';
 
+  const renderProgressRing = (sizePx: number, label: string) => {
+    const strokeW = sizePx <= 12 ? 1.65 : 1.75;
+    if (effectiveReducedMotion) {
+      return (
+        <svg
+          width={sizePx}
+          height={sizePx}
+          viewBox="0 0 14 14"
+          className="shrink-0"
+          aria-label={label}
+        >
+          <circle
+            cx="7"
+            cy="7"
+            r="5.2"
+            fill="none"
+            stroke="var(--md-sys-color-primary)"
+            strokeOpacity={0.35}
+            strokeWidth={strokeW}
+          />
+          <circle
+            cx="7"
+            cy="7"
+            r="2.4"
+            fill="var(--md-sys-color-primary)"
+          />
+        </svg>
+      );
+    }
+    return (
+      <svg
+        width={sizePx}
+        height={sizePx}
+        viewBox="0 0 14 14"
+        className="wb-animate-spin shrink-0"
+        style={{ transformOrigin: '50% 50%' }}
+        aria-label={label}
+      >
+        <circle
+          cx="7"
+          cy="7"
+          r="5"
+          fill="none"
+          stroke="var(--md-sys-color-primary)"
+          strokeOpacity={0.22}
+          strokeWidth={strokeW}
+        />
+        <circle
+          cx="7"
+          cy="7"
+          r="5"
+          fill="none"
+          stroke="var(--md-sys-color-primary)"
+          strokeWidth={strokeW}
+          strokeLinecap="round"
+          strokeDasharray="23.56 7.85"
+        />
+      </svg>
+    );
+  };
+
   const renderSessionRow = (
     run: RunSummaryCard,
     projectName: string,
@@ -228,14 +304,45 @@ export function Sidebar({
     const isActive = activeRunId === run.runId;
     const isPinned = Boolean(run.pinned);
     const isUnread = Boolean(run.unread) && !isActive;
-    const dotColor =
-      run.status === 'waiting_decision'
-        ? 'var(--m3-status-waiting)'
-        : run.status === 'completed'
-          ? 'var(--m3-status-done)'
-          : run.status === 'running'
-            ? 'var(--m3-status-active)'
-            : 'var(--md-sys-color-outline)';
+    const workingCount = run.workingRoleIds?.length ?? 0;
+    const isActuallyWorking = run.status === 'running' && workingCount > 0;
+    const isWaitingDecision = run.status === 'waiting_decision';
+    const isCompleted = run.status === 'completed';
+
+    const leadingIndicator = isActuallyWorking ? (
+      renderProgressRing(14, `${workingCount} 位成员执行中`)
+    ) : isWaitingDecision ? (
+      <span
+        className="inline-flex h-[11px] w-[11px] items-center justify-center rounded-full"
+        style={{
+          border: '1.5px solid var(--m3-status-waiting)',
+        }}
+        aria-label="待你拍板"
+      >
+        <span
+          className="h-[5px] w-[5px] rounded-full"
+          style={{ backgroundColor: 'var(--m3-status-waiting)' }}
+        />
+      </span>
+    ) : isUnread ? (
+      <span
+        className="h-[7.5px] w-[7.5px] rounded-full"
+        style={{ backgroundColor: 'var(--md-sys-color-primary)' }}
+        aria-label="未读"
+      />
+    ) : isCompleted ? (
+      <span
+        className="h-[7px] w-[7px] rounded-full"
+        style={{ backgroundColor: 'var(--m3-status-done)' }}
+        aria-label="已完成"
+      />
+    ) : (
+      <span
+        className="h-[7px] w-[7px] rounded-full"
+        style={{ backgroundColor: 'var(--md-sys-color-outline)' }}
+        aria-hidden="true"
+      />
+    );
 
     return (
       <div
@@ -264,14 +371,11 @@ export function Sidebar({
         >
           <span className="flex min-w-0 items-center gap-2">
             <span
-              className="h-[7px] w-[7px] shrink-0 rounded-full"
-              style={{
-                backgroundColor: isUnread
-                  ? 'var(--md-sys-color-primary)'
-                  : dotColor,
-              }}
-              aria-hidden="true"
-            />
+              className="flex h-[14px] w-[14px] shrink-0 items-center justify-center"
+              data-testid={`sidebar-session-indicator-${run.runId}`}
+            >
+              {leadingIndicator}
+            </span>
             {isPinned && (
               <Pin
                 size={11}
@@ -289,24 +393,42 @@ export function Sidebar({
             </span>
           </span>
           <span className="flex shrink-0 items-center gap-1.5">
-            {isUnread && (
+            {isActuallyWorking && workingCount >= 2 ? (
               <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: 'var(--md-sys-color-primary)' }}
-                title="未读"
-              />
+                className="wb-tnum rounded-[8px] px-1.5 py-0.5 text-[10.5px] font-medium group-hover:opacity-0"
+                style={{
+                  backgroundColor: isActive
+                    ? 'var(--md-sys-color-surface)'
+                    : 'var(--md-sys-color-primary-container)',
+                  color: isActive
+                    ? 'var(--md-sys-color-primary)'
+                    : 'var(--md-sys-color-on-primary-container)',
+                }}
+              >
+                {workingCount} 执行
+              </span>
+            ) : (
+              <>
+                {isUnread && (
+                  <span
+                    className="h-1.5 w-1.5 rounded-full group-hover:opacity-0"
+                    style={{ backgroundColor: 'var(--md-sys-color-primary)' }}
+                    title="未读"
+                  />
+                )}
+                <span
+                  className="wb-tnum text-[11px] group-hover:opacity-0"
+                  style={{
+                    color: isActive
+                      ? 'var(--md-sys-color-on-secondary-container)'
+                      : 'var(--md-sys-color-on-surface-variant)',
+                    opacity: 0.78,
+                  }}
+                >
+                  {formatRelativeTime(run.updatedAtMs)}
+                </span>
+              </>
             )}
-            <span
-              className="wb-tnum text-[11px] group-hover:opacity-0"
-              style={{
-                color: isActive
-                  ? 'var(--md-sys-color-on-secondary-container)'
-                  : 'var(--md-sys-color-on-surface-variant)',
-                opacity: 0.78,
-              }}
-            >
-              {formatRelativeTime(run.updatedAtMs)}
-            </span>
           </span>
         </button>
 
@@ -385,6 +507,16 @@ export function Sidebar({
       >
         {activeGroups.map((group) => {
           const isCollapsed = Boolean(collapsedProjects[group.projectId]);
+          const folderHasWorking =
+            isCollapsed &&
+            group.runs.some(
+              (r) =>
+                r.status === 'running' && (r.workingRoleIds?.length ?? 0) > 0,
+            );
+          const folderHasWaiting =
+            isCollapsed &&
+            !folderHasWorking &&
+            group.runs.some((r) => r.status === 'waiting_decision');
           return (
             <div key={group.projectId}>
               {/* Project Folder Header */}
@@ -417,6 +549,22 @@ export function Sidebar({
                     />
                   )}
                   <span className="truncate">{group.name}</span>
+                  {folderHasWorking && (
+                    <span
+                      className="ml-1 inline-flex shrink-0 items-center"
+                      data-testid={`sidebar-workspace-working-${group.projectId}`}
+                    >
+                      {renderProgressRing(12, `${group.name} 有成员执行中`)}
+                    </span>
+                  )}
+                  {folderHasWaiting && (
+                    <span
+                      className="ml-1 h-2 w-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: 'var(--m3-status-waiting)' }}
+                      data-testid={`sidebar-workspace-waiting-${group.projectId}`}
+                      aria-label={`${group.name} 有待确认决策`}
+                    />
+                  )}
                 </button>
 
                 <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">

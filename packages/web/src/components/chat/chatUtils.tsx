@@ -141,12 +141,31 @@ export function getSpeakerName(
   return getRoleDisplayName(roleId, roles, templateRoleId);
 }
 
-/** Concise member status label for avatar hover tooltips. */
+/** Returns the highest pending sequence awaiting pull by an external host session, or null. */
+export function getAwaitingExternalSeq(member: BoardRunMember): number | null {
+  if (
+    member.executionMode === 'external' &&
+    typeof member.awaitingExternalSeq === 'number' &&
+    member.awaitingExternalSeq > 0
+  ) {
+    return member.awaitingExternalSeq;
+  }
+  return null;
+}
+
+/** Concise member status label for avatar hover tooltips & status badges. */
 export function getMemberStatusLabel(
   member: BoardRunMember,
   activity: AgentBotActivity,
 ): string {
   if (member.statusReason?.trim()) return `异常：${member.statusReason.trim()}`;
+  const awaitingSeq = getAwaitingExternalSeq(member);
+  if (awaitingSeq !== null) {
+    if (activity === 'working') {
+      return `${member.currentActivity?.trim() || '处理中'} · 待原会话拉取 (#${awaitingSeq})`;
+    }
+    return `待原会话拉取 (#${awaitingSeq})`;
+  }
   if (activity === 'waiting') return '等待确认';
   if (activity === 'done') return '已完成';
   if (activity === 'working') {

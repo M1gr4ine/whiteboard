@@ -122,4 +122,12 @@ test('startup and both HTTP refresh paths share an in-flight usage read; WAL con
   assert.ok(DEFAULT_PROVIDER_CAPABILITIES.every(p => !p.quota && p.models.every(m => !m.quota)));
   const cleared = applyProviderUsage(server.engine.listModels().providers, { antigravity: { ...snapshot, windows: [] } });
   assert.equal(cleared.find(p => p.client === 'antigravity')!.quota, undefined);
+  const rounded = applyProviderUsage(server.engine.listModels().providers, {
+    antigravity: {
+      windows: [{ id: 'gemini-5h', label: '5h', usedPercent: 62.279289960861206, leftPercent: 37.720710039138794, modelFamilies: ['gemini'] }],
+      billing: [], observedAtMs: 12345,
+    },
+  });
+  assert.equal(rounded.find(p => p.client === 'antigravity')!.quota?.left, 38);
+  assert.equal(rounded.find(p => p.client === 'antigravity')!.models.find(m => m.id.startsWith('gemini'))?.quota?.left, 38);
 });

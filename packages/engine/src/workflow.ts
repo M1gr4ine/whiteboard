@@ -87,6 +87,47 @@ export function resolveSwarmCoordinatorRoleId(
   return firstStageRole ?? members?.[0]?.roleId ?? preset.coordinatorRoleId ?? null;
 }
 
+const SWARM_REVIEW_ROLE_IDS = new Set(['reviewer', 'qa', 'fact-checker']);
+
+/**
+ * Identifies review/verification roles (including merged `reviewer`, legacy `qa` / `fact-checker`,
+ * and their numbered Swarm clones `*-1`..`*-6`).
+ */
+export function isSwarmReviewRole(
+  roleId: string,
+  member?: Pick<BoardRunMember, 'templateRoleId'> | null,
+): boolean {
+  const base = (member?.templateRoleId ?? roleId).toLowerCase();
+  if (SWARM_REVIEW_ROLE_IDS.has(base)) return true;
+  const numbered = /^([a-z0-9][a-z0-9_-]*)-[1-6]$/.exec(base);
+  return Boolean(numbered && SWARM_REVIEW_ROLE_IDS.has(numbered[1]));
+}
+
+/**
+ * In Swarm mode, review/verification posts and any non-coordinator `[changes-requested]`
+ * must route exclusively to the coordinator first for triage/veto before waking implementers.
+ */
+export function isSwarmCoordinatorGatedPost(params: {
+  authorRole: string;
+  statusTag?: StatusTag | null;
+  coordinatorRoleId?: string | null;
+  authorMember?: Pick<BoardRunMember, 'templateRoleId'> | null;
+}): boolean {
+  const { authorRole, statusTag, coordinatorRoleId, authorMember } = params;
+  if (
+    !coordinatorRoleId ||
+    authorRole === coordinatorRoleId ||
+    authorRole === 'user' ||
+    authorRole === 'system'
+  ) {
+    return false;
+  }
+  return (
+    statusTag === 'changes-requested' ||
+    isSwarmReviewRole(authorRole, authorMember)
+  );
+}
+
 /**
  * Computes the Parallel Stage Join Barrier state for the run's current stage.
  * In linear pipeline mode, ALL required roles in `stage.roleIds` must post `[done]`/`[approved]`.

@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { BoardPost, RoleProfile, RunDetail } from '@whiteboard/protocol';
 import { getRoleDisplayName } from '../../api/format';
+import { safeCopyToClipboard } from '../../api/safeStorage';
 import { AttachmentGallery } from '../chat/AttachmentGallery';
 import {
   cleanHumanBriefText,
@@ -33,6 +34,7 @@ import {
 } from './swarmTypes';
 
 export interface SwarmBoardTabProps {
+  isEmbedded?: boolean;
   runDetail: RunDetail;
   roles: RoleProfile[];
   userAvatarUrl?: string | null;
@@ -78,12 +80,9 @@ function CodeFenceBlock({ lang, code }: { lang: string; code: string }) {
           type="button"
           onClick={async (e) => {
             e.stopPropagation();
-            try {
-              await navigator.clipboard.writeText(code);
+            if (await safeCopyToClipboard(code)) {
               setCopied(true);
               window.setTimeout(() => setCopied(false), 1500);
-            } catch {
-              // Ignore
             }
           }}
           className="inline-flex items-center gap-1 hover:opacity-100 opacity-80"
@@ -394,6 +393,7 @@ function renderBoardFullMarkdown(
 }
 
 export function SwarmBoardTab({
+  isEmbedded = false,
   runDetail,
   roles,
   userAvatarUrl,
@@ -855,20 +855,31 @@ export function SwarmBoardTab({
                         <div className="flex shrink-0 items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => onSelectSeq?.(post.seq)}
+                            onClick={() => {
+                              if (isEmbedded) {
+                                focusAndExpandBoardSeq(post.seq);
+                              }
+                              onSelectSeq?.(post.seq);
+                            }}
                             className="wb-mono inline-flex items-center gap-1 text-[11px] hover:underline"
                             style={{
                               color: 'var(--md-sys-color-on-surface-variant)',
                             }}
-                            title="在左侧对话中定位此条消息"
+                            title={
+                              isEmbedded
+                                ? `展开并定位看板记录 #${post.seq}`
+                                : '在左侧对话中定位此条消息'
+                            }
                           >
                             <span>#{post.seq}</span>
                             <span>·</span>
                             <span>{formatBoardTimestamp(post.createdAtMs)}</span>
-                            <ExternalLink
-                              size={10}
-                              className="opacity-0 transition-opacity group-hover:opacity-80"
-                            />
+                            {!isEmbedded && (
+                              <ExternalLink
+                                size={10}
+                                className="opacity-0 transition-opacity group-hover:opacity-80"
+                              />
+                            )}
                           </button>
                         </div>
                       </div>
@@ -934,7 +945,9 @@ export function SwarmBoardTab({
 
                       {post.attachments.length > 0 && (
                         <AttachmentGallery
+                          key={`${run.runId}:${post.seq}`}
                           runId={run.runId}
+                          postSeq={post.seq}
                           attachments={post.attachments}
                           compact
                           reducedMotion={reducedMotion}

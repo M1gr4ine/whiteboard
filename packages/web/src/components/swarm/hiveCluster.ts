@@ -1,0 +1,879 @@
+import type {
+  BoardRunMember,
+  RoleProfile,
+  SwarmGroupStatus,
+} from '@whiteboard/protocol';
+import { getRoleDisplayName, parseRoleInstance } from '../../api/format.ts';
+
+export const HEX_R = 88;
+export const SQRT3 = Math.sqrt(3);
+export const HEX_STEP_R = HEX_R + 6; // Crisp ~10.4-unit channel between adjacent honeycomb faces
+export const HEX_LOGICAL_WIDTH = HEX_R * 2;
+export const HEX_LOGICAL_HEIGHT = SQRT3 * HEX_R;
+
+/**
+ * Inscribed safe content dimensions inside `HEX_LOGICAL_WIDTH x HEX_LOGICAL_HEIGHT`.
+ * Guarantees >= 11.5 SVG units of perpendicular clearance from all 6 flat-top hex edges.
+ */
+export const HEX_SAFE_BOX = {
+  maxTopWidth: 100,
+  maxBottomWidth: 98,
+  maxStackHeight: 86,
+} as const;
+
+export type HiveCellDensity = 'full' | 'compact' | 'minimal';
+
+export function resolveHiveCellDensity(
+  renderedHexRadiusPx: number,
+): HiveCellDensity {
+  if (renderedHexRadiusPx >= 50) return 'full';
+  if (renderedHexRadiusPx >= 36) return 'compact';
+  return 'minimal';
+}
+
+/**
+ * Curated inner honeycomb slots around Coordinator at `(0, 0)`:
+ * - Slots 0..5: 1st ring (all 6 immediate neighbors, 3 columns wide `q in [-1, 1]`).
+ * - Slots 6..11: 2nd ring prioritizing vertical slots (`q in [-1, 1]`) so narrow
+ *   sidebars stay 3 columns wide instead of shrinking horizontally to 5 columns.
+ */
+export const AXIAL_RING_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+  [-1, 0], // upper-left
+  [1, -1], // upper-right
+  [0, -1], // top
+  [-1, 1], // lower-left
+  [1, 0], // lower-right
+  [0, 1], // bottom
+  [-1, -1], // upper-left-2 (stays within 3 columns)
+  [1, -2], // upper-right-2 (stays within 3 columns)
+  [-1, 2], // lower-left-2 (stays within 3 columns)
+  [1, 1], // lower-right-2 (stays within 3 columns)
+  [0, -2], // top-2
+  [0, 2], // bottom-2
+];
+
+function axialDistance(q: number, r: number): number {
+  const s = -q - r;
+  return Math.max(Math.abs(q), Math.abs(r), Math.abs(s));
+}
+
+/**
+ * Generates collision-free axial honeycomb coordinates for ANY number of outer
+ * clusters without silently dropping overflow groups beyond a fixed constant.
+ */
+export function generateAxialRingOffsets(
+  count: number,
+): Array<readonly [number, number]> {
+  if (count <= 0) return [];
+  if (count <= AXIAL_RING_OFFSETS.length) {
+    return AXIAL_RING_OFFSETS.slice(0, count);
+  }
+
+  const out: Array<readonly [number, number]> = [...AXIAL_RING_OFFSETS];
+  const seen = new Set<string>(['0,0']);
+  for (const [q, r] of out) {
+    seen.add(`${q},${r}`);
+  }
+
+  let maxRing = 2;
+  while (out.length < count) {
+    const ringCandidates: Array<readonly [number, number]> = [];
+    for (let q = -maxRing; q <= maxRing; q++) {
+      for (let r = -maxRing; r <= maxRing; r++) {
+        if (axialDistance(q, r) !== maxRing) continue;
+        const key = `${q},${r}`;
+        if (seen.has(key)) continue;
+        ringCandidates.push([q, r]);
+      }
+    }
+    // Prefer narrower column spread (`|q|`) first so vertical sidebars stay readable
+    ringCandidates.sort((a, b) => {
+      const colDiff = Math.abs(a[0]) - Math.abs(b[0]);
+      if (colDiff !== 0) return colDiff;
+      const ay = Math.abs(a[1] + a[0] / 2);
+      const by = Math.abs(b[1] + b[0] / 2);
+      return ay - by;
+    });
+
+    for (const coord of ringCandidates) {
+      seen.add(`${coord[0]},${coord[1]}`);
+      out.push(coord);
+      if (out.length >= count) break;
+    }
+    maxRing += 1;
+  }
+
+  return out;
+}
+
+export interface HiveThreadInput {
+  id: string;
+  title: string;
+  summary: string;
+  status: SwarmGroupStatus;
+  ownerRoleIds: string[];
+  doneCount: number;
+  totalCount: number;
+}
+
+export interface HiveClusterGroup<
+  T extends HiveThreadInput = HiveThreadInput,
+> {
+  id: string;
+  familyKey: string;
+  familyTitle: string;
+  cellTitle: string;
+  subtitle: string;
+  status: SwarmGroupStatus;
+  baseRoleIds: string[];
+  ownerRoleIds: string[];
+  /** Completed task count in this Hive cell (always counts tasks, never member count) */
+  doneCount: number;
+  /** Total task count in this Hive cell (sum across outer cells === threads.length) */
+  totalCount: number;
+  subGroups: T[];
+}
+
+export interface HiveEdgeGeometry {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  cx: number;
+  cy: number;
+  curved: boolean;
+  /** True when no non-crossing path exists without slicing through an unrelated hex cell */
+  occluded: boolean;
+  d: string;
+}
+
+export function axialToPixel(q: number, r: number): { x: number; y: number } {
+  return {
+    x: 1.5 * HEX_STEP_R * q,
+    y: SQRT3 * HEX_STEP_R * (r + q / 2),
+  };
+}
+
+export function flatHexPoints(cx: number, cy: number, radius: number): string {
+  const pts: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const angle = (Math.PI / 3) * i;
+    const x = cx + radius * Math.cos(angle);
+    const y = cy + radius * Math.sin(angle);
+    pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+  }
+  return pts.join(' ');
+}
+
+/**
+ * Exact distance from a flat-top hexagon's center to its perimeter along `angleRad`.
+ * Minimum is `(sqrt(3)/2) * radius` (at 30 deg + k*60 deg); maximum is `radius` (at k*60 deg).
+ */
+export function hexRayRadius(angleRad: number, radius = HEX_R): number {
+  const apothem = (SQRT3 / 2) * radius;
+  let maxProj = 0;
+  for (let k = 0; k < 6; k++) {
+    const normalAngle = Math.PI / 6 + (Math.PI / 3) * k;
+    const proj = Math.cos(angleRad - normalAngle);
+    if (proj > maxProj) maxProj = proj;
+  }
+  return maxProj > 1e-6 ? apothem / maxProj : radius;
+}
+
+/**
+ * Verifies whether `(dx, dy)` relative to a flat-top hexagon's center lies strictly
+ * inside all 6 edges with at least `insetMargin` perpendicular clearance.
+ */
+export function isPointInsideFlatHex(
+  dx: number,
+  dy: number,
+  radius = HEX_R,
+  insetMargin = 0,
+): boolean {
+  const apothem = (SQRT3 / 2) * radius - insetMargin;
+  if (apothem <= 0) return false;
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  if (absY > apothem + 1e-6) return false;
+  if ((SQRT3 / 2) * absX + 0.5 * absY > apothem + 1e-6) return false;
+  return true;
+}
+
+const CURVE_SAMPLE_TS = [
+  0.08, 0.16, 0.25, 0.34, 0.42, 0.5, 0.58, 0.66, 0.75, 0.84, 0.92,
+] as const;
+
+/**
+ * Routes an inter-cell connector so endpoints stop strictly outside source/target hex
+ * borders (`trimRadius >= HEX_R`) and genuinely avoids crossing unrelated hex cells.
+ * If every candidate detour still intersects another cell, sets `occluded: true` so the
+ * UI omits the cross-cell line rather than drawing over (or hiding behind) unrelated cells.
+ */
+export function buildHiveEdgePath(
+  from: { cx: number; cy: number; id: string },
+  to: { cx: number; cy: number; id: string },
+  obstacles: ReadonlyArray<{ cx: number; cy: number; id: string }>,
+  trimRadius = HEX_R + 3,
+): HiveEdgeGeometry {
+  const dx = to.cx - from.cx;
+  const dy = to.cy - from.cy;
+  const dist = Math.hypot(dx, dy) || 1;
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const nx = -uy;
+  const ny = ux;
+
+  const midX = (from.cx + to.cx) / 2;
+  const midY = (from.cy + to.cy) / 2;
+
+  const otherCells = obstacles.filter(
+    (o) => o.id !== from.id && o.id !== to.id,
+  );
+
+  const candidateBends = [
+    0,
+    HEX_R * 1.45,
+    -HEX_R * 1.45,
+    HEX_R * 2.25,
+    -HEX_R * 2.25,
+    HEX_R * 3.1,
+    -HEX_R * 3.1,
+  ];
+
+  const evaluateCandidate = (bend: number) => {
+    const curved = Math.abs(bend) > 1;
+    const cx = midX + nx * bend;
+    const cy = midY + ny * bend;
+
+    const startAngle = curved
+      ? Math.atan2(cy - from.cy, cx - from.cx)
+      : Math.atan2(dy, dx);
+    const endAngle = curved
+      ? Math.atan2(cy - to.cy, cx - to.cx)
+      : Math.atan2(-dy, -dx);
+
+    const startTrim = hexRayRadius(startAngle, trimRadius);
+    const endTrim = hexRayRadius(endAngle, trimRadius);
+
+    const x1 = from.cx + Math.cos(startAngle) * startTrim;
+    const y1 = from.cy + Math.sin(startAngle) * startTrim;
+    const x2 = to.cx + Math.cos(endAngle) * endTrim;
+    const y2 = to.cy + Math.sin(endAngle) * endTrim;
+
+    let collides = false;
+    for (const t of CURVE_SAMPLE_TS) {
+      const bx = curved
+        ? (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2
+        : x1 + (x2 - x1) * t;
+      const by = curved
+        ? (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2
+        : y1 + (y2 - y1) * t;
+
+      for (const obs of otherCells) {
+        if (isPointInsideFlatHex(bx - obs.cx, by - obs.cy, HEX_R + 1.5, 0)) {
+          collides = true;
+          break;
+        }
+      }
+      if (collides) break;
+    }
+
+    const d = curved
+      ? `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`
+      : `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+
+    return { x1, y1, x2, y2, cx, cy, curved, occluded: collides, d };
+  };
+
+  let fallback: HiveEdgeGeometry | null = null;
+  for (const bend of candidateBends) {
+    const res = evaluateCandidate(bend);
+    if (!fallback) fallback = res;
+    if (!res.occluded) {
+      return res;
+    }
+  }
+
+  return fallback!;
+}
+
+/**
+ * Strips repetitive wave/phase prefixes for inside-hexagon compact display
+ * while keeping full titles intact in sub-task lists and tooltips.
+ */
+export function compactHexTitle(rawTitle: string): string {
+  const cleaned = rawTitle
+    .replace(/^(?:Wave|Phase|Stage)\s*\d+[A-Za-z]?\s*[:：\-—·]\s*/i, '')
+    .replace(/^(?:第?[一二三四五六七八九十\d]+[波轮阶段步])\s*[:：\-—·]\s*/, '')
+    .trim();
+  return cleaned || rawTitle.trim();
+}
+
+export function resolveHiveBaseRoleId(
+  roleId: string,
+  roles?: readonly RoleProfile[],
+  memberMap?: ReadonlyMap<string, Pick<BoardRunMember, 'templateRoleId'>>,
+): string {
+  const normalized = roleId.trim().toLowerCase();
+  if (memberMap && memberMap.has(roleId)) {
+    const tpl = memberMap.get(roleId)?.templateRoleId?.trim().toLowerCase();
+    return tpl || normalized;
+  }
+  if (memberMap && memberMap.has(normalized)) {
+    const tpl = memberMap.get(normalized)?.templateRoleId?.trim().toLowerCase();
+    return tpl || normalized;
+  }
+  return parseRoleInstance(normalized, roles, null).baseRoleId;
+}
+
+/**
+ * Clusters fine-grained `swarmPlan.groups` into role-family Hive cells so multiple
+ * waves or clones of the same role family (e.g. `@backend-1` Wave 4A, `@backend-2`
+ * Wave 4A, `@backend-1` Wave 4B) share ONE honeycomb cell while retaining per-task
+ * progress in `subGroups`.
+ *
+ * Every outer Hive cell counts **tasks** (`doneTasks / totalTasks`), never member count,
+ * so the sum of outer cell task totals equals the center Coordinator's total task count.
+ */
+export function clusterHiveThreadGroups<T extends HiveThreadInput>(
+  threads: readonly T[],
+  roles: readonly RoleProfile[] = [],
+  members: ReadonlyArray<Pick<BoardRunMember, 'roleId' | 'templateRoleId'>> = [],
+): HiveClusterGroup<T>[] {
+  if (threads.length === 0) return [];
+
+  const memberMap = new Map(members.map((m) => [m.roleId, m]));
+
+  interface MutableBucket {
+    familyKey: string;
+    baseRoleIds: string[];
+    ownerRoleIds: string[];
+    subGroups: T[];
+  }
+
+  const buckets = new Map<string, MutableBucket>();
+
+  for (const group of threads) {
+    const orderedBases: string[] = [];
+    for (const rid of group.ownerRoleIds) {
+      const base = resolveHiveBaseRoleId(rid, roles, memberMap);
+      if (!orderedBases.includes(base)) {
+        orderedBases.push(base);
+      }
+    }
+    if (orderedBases.length === 0) {
+      orderedBases.push('worker');
+    }
+
+    const familyKey = [...orderedBases].sort().join('+');
+    let bucket = buckets.get(familyKey);
+    if (!bucket) {
+      bucket = {
+        familyKey,
+        baseRoleIds: orderedBases,
+        ownerRoleIds: [],
+        subGroups: [],
+      };
+      buckets.set(familyKey, bucket);
+    } else {
+      for (const b of orderedBases) {
+        if (!bucket.baseRoleIds.includes(b)) {
+          bucket.baseRoleIds.push(b);
+        }
+      }
+    }
+
+    for (const rid of group.ownerRoleIds) {
+      if (!bucket.ownerRoleIds.includes(rid)) {
+        bucket.ownerRoleIds.push(rid);
+      }
+    }
+    bucket.subGroups.push(group);
+  }
+
+  const result: HiveClusterGroup<T>[] = [];
+
+  for (const bucket of buckets.values()) {
+    const { familyKey, baseRoleIds, ownerRoleIds, subGroups } = bucket;
+    const familyTitle = baseRoleIds
+      .map((b) => getRoleDisplayName(b, roles))
+      .join(' · ');
+
+    const totalTasks = subGroups.length;
+    const doneTasks = subGroups.filter((g) => g.status === 'done').length;
+    const hasBlocked = subGroups.some((g) => g.status === 'blocked');
+    const hasActive = subGroups.some((g) => g.status === 'in_progress');
+
+    const status: SwarmGroupStatus =
+      subGroups.length === 1
+        ? subGroups[0].status
+        : hasBlocked
+          ? 'blocked'
+          : doneTasks >= totalTasks
+            ? 'done'
+            : hasActive || doneTasks > 0
+              ? 'in_progress'
+              : 'pending';
+
+    if (subGroups.length === 1) {
+      const single = subGroups[0];
+      result.push({
+        id: single.id,
+        familyKey,
+        familyTitle,
+        cellTitle: compactHexTitle(single.title),
+        subtitle: `${doneTasks}/${totalTasks} 项`,
+        status,
+        baseRoleIds,
+        ownerRoleIds,
+        doneCount: doneTasks,
+        totalCount: totalTasks,
+        subGroups,
+      });
+      continue;
+    }
+
+    result.push({
+      id: `hive-family-${familyKey}`,
+      familyKey,
+      familyTitle,
+      cellTitle: familyTitle,
+      subtitle: `${doneTasks}/${totalTasks} 项`,
+      status,
+      baseRoleIds,
+      ownerRoleIds,
+      doneCount: doneTasks,
+      totalCount: totalTasks,
+      subGroups,
+    });
+  }
+
+  return result;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Directional Message Flow & Flight Deduplication (#39 / #42 / #47)          */
+/* -------------------------------------------------------------------------- */
+
+export const HIVE_DOT_DURATION_MS = 700;
+export const MENTIONS_DOT_DURATION_MS = 900;
+export const MENTIONS_HIGHLIGHT_DURATION_MS = 1600;
+export const LIVE_BURST_SKIP_THRESHOLD = 3;
+export const STALE_LIVE_EVENT_MAX_AGE_MS = 30_000;
+const CLOCK_SKEW_TOLERANCE_MS = 20;
+
+export interface GraphPostLike {
+  seq: number;
+  authorRole: string;
+  mentions: readonly string[];
+  replyToSeq?: number | null;
+  createdAtMs?: number;
+  isReconnectCatchup?: boolean;
+}
+
+export interface GraphFlightLike {
+  flightId: string;
+  runId: string;
+  fromPostSeq: number;
+  fromRoleId: string;
+  toRoleId: string;
+  timestampMs?: number;
+  revision?: number;
+  isReconnectCatchup?: boolean;
+}
+
+export interface GraphDirectedDelivery {
+  seq: number;
+  fromRoleId: string;
+  toRoleId: string;
+  token: string;
+}
+
+export interface StableHiveEdgeIdentity {
+  pairKey: string;
+  key: string;
+  domId: string;
+  liveAnimToken: string;
+}
+
+/**
+ * Produces deterministic React `key`, SVG `<path id>`, and single-shot `animToken`
+ * for a directed Hive cell pair `(fromCellId -> toCellId)` so an SSE `FlightTriggered`
+ * event followed 30-100ms later by its `BoardPost` snapshot NEVER remounts the SVG
+ * `<animateMotion>` node or interrupts the 0.7s travelling dot (#47 P1-3).
+ */
+export function makeStableHiveEdgeIdentity(
+  svgScopeId: string,
+  runId: string,
+  fromCellId: string,
+  toCellId: string,
+  seq: number,
+): StableHiveEdgeIdentity {
+  const pairKey = `${fromCellId}->${toCellId}`;
+  const safePairId = pairKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return {
+    pairKey,
+    key: `hive-edge-${pairKey}`,
+    domId: `${svgScopeId}_he_${safePairId}`,
+    liveAnimToken: `${runId}:hive:${seq}:${pairKey}`,
+  };
+}
+
+export interface GraphMotionTracker {
+  runId: string | null;
+  initialized: boolean;
+  /** Initial snapshot watermark at mount / last reconnect boundary */
+  boundarySeq: number;
+  /** Timestamp watermark (`ms`) separating pre-mount / reconnect history from live arrivals */
+  liveSinceMs: number;
+  highWaterSeq: number;
+  wasReconnecting: boolean;
+  seenFlightKeys: Set<string>;
+  animatedPostEdgeKeys: Set<string>;
+  lastReplayHiveSeq: number | null;
+  lastReplayMentionsSeq: number | null;
+}
+
+export function createGraphMotionTracker(): GraphMotionTracker {
+  return {
+    runId: null,
+    initialized: false,
+    boundarySeq: 0,
+    liveSinceMs: 0,
+    highWaterSeq: 0,
+    wasReconnecting: false,
+    seenFlightKeys: new Set(),
+    animatedPostEdgeKeys: new Set(),
+    lastReplayHiveSeq: null,
+    lastReplayMentionsSeq: null,
+  };
+}
+
+function addBounded(set: Set<string>, key: string, max = 320): void {
+  set.add(key);
+  if (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+}
+
+/**
+ * Resolves directed recipient roles on the graph for a board post.
+ * - Ignores non-graph authors (`user`, `system`) so phantom nodes are never invented (#42).
+ * - Recognizes both raw `@all` and protocol-normalized `at-all` (`defaults.ts:508`, #47 P1-1).
+ * - Matches `engine/src/timeliness.ts:364` (`isPostAddressedToRole`): ONLY a valid enrolled
+ *   target role mention (`role !== post.authorRole && validGraphRoles.has(role)`, or `at-all`)
+ *   overrides `replyToSeq`; non-role mentions like `@user`, self-mentions, or unknown `@foo`
+ *   still preserve `replyToSeq` routing (#47 P1-1).
+ */
+export function resolvePostDirectedTargets(
+  post: GraphPostLike,
+  validGraphRoles: ReadonlySet<string>,
+  authorBySeq?: ReadonlyMap<number, string>,
+): string[] {
+  if (!validGraphRoles.has(post.authorRole)) return [];
+
+  const targets: string[] = [];
+  let hasValidTargetRoleMention = false;
+
+  for (const raw of post.mentions) {
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) continue;
+
+    if (trimmed === 'at-all' || trimmed === '@all') {
+      hasValidTargetRoleMention = true;
+      for (const candidate of validGraphRoles) {
+        if (candidate !== post.authorRole && !targets.includes(candidate)) {
+          targets.push(candidate);
+        }
+      }
+      continue;
+    }
+
+    if (!trimmed.startsWith('@')) continue;
+    const tag = trimmed.slice(1);
+    if (!tag || tag === post.authorRole || !validGraphRoles.has(tag)) {
+      continue;
+    }
+
+    hasValidTargetRoleMention = true;
+    if (!targets.includes(tag)) {
+      targets.push(tag);
+    }
+  }
+
+  if (
+    !hasValidTargetRoleMention &&
+    post.replyToSeq !== null &&
+    post.replyToSeq !== undefined &&
+    authorBySeq
+  ) {
+    const replyAuthor = authorBySeq.get(post.replyToSeq);
+    if (
+      replyAuthor &&
+      replyAuthor !== post.authorRole &&
+      validGraphRoles.has(replyAuthor) &&
+      !targets.includes(replyAuthor)
+    ) {
+      targets.push(replyAuthor);
+    }
+  }
+
+  return targets;
+}
+
+function isFreshLiveEvent(
+  eventTimestampMs: number | undefined,
+  eventSeq: number,
+  tracker: GraphMotionTracker,
+  nowMs: number,
+): boolean {
+  if (typeof eventTimestampMs === 'number' && Number.isFinite(eventTimestampMs)) {
+    // Reject events created before the live mount/reconnect boundary or older than 4.5s
+    if (eventTimestampMs + CLOCK_SKEW_TOLERANCE_MS < tracker.liveSinceMs) {
+      return false;
+    }
+    if (nowMs - eventTimestampMs > STALE_LIVE_EVENT_MAX_AGE_MS) {
+      return false;
+    }
+    return true;
+  }
+  // When unit-test stubs omit timestamps, reject events whose post seq predates
+  // the mount/reconnect boundary while allowing post-mount out-of-order seqs (#47 P1-2).
+  return eventSeq > tracker.boundarySeq;
+}
+
+/**
+ * Advances live graph motion state and returns newly arrived role-to-role deliveries:
+ * - Pre-seeds mount & reconnect boundaries (`boundarySeq` + `liveSinceMs`) so tab switches
+ *   and SSE / `changes` reconnect history catch-ups never replay old flights (#42 / #47 P1-2),
+ *   while genuinely fresh delayed doorbells (`fromPostSeq < highWaterSeq` with fresh
+ *   `timestampMs >= liveSinceMs`) DO animate!
+ * - Deduplicates `FlightTriggered` (`runId + flightId`) against `BoardPost` (`fromPostSeq`)
+ *   so doorbell-backed messages never double-play while non-flight posts still animate.
+ * - Handles multi-recipient batches without slicing to 2, caps reconnect bursts, and suppresses
+ *   motion completely when `reducedMotion` is active.
+ */
+export function stepLiveGraphDeliveries(
+  tracker: GraphMotionTracker,
+  input: {
+    runId: string;
+    posts: readonly GraphPostLike[];
+    flightEvents: readonly GraphFlightLike[];
+    validGraphRoles: ReadonlySet<string>;
+    authorBySeq: ReadonlyMap<number, string>;
+    reducedMotion: boolean;
+    nowMs?: number;
+    isReconnecting?: boolean;
+    isReconnectCatchup?: boolean;
+  },
+): GraphDirectedDelivery[] {
+  const {
+    runId,
+    posts,
+    flightEvents,
+    validGraphRoles,
+    authorBySeq,
+    reducedMotion,
+    isReconnecting = false,
+    isReconnectCatchup = false,
+  } = input;
+  const catchingUp = Boolean(isReconnecting || isReconnectCatchup);
+  const nowMs = input.nowMs ?? Date.now();
+
+  let maxSeq = 0;
+  let maxKnownTs = nowMs;
+  for (const p of posts) {
+    if (p.seq > maxSeq) maxSeq = p.seq;
+    if (typeof p.createdAtMs === 'number' && p.createdAtMs > maxKnownTs) {
+      maxKnownTs = p.createdAtMs;
+    }
+  }
+  for (const fl of flightEvents) {
+    if (
+      fl.runId === runId &&
+      typeof fl.timestampMs === 'number' &&
+      fl.timestampMs > maxKnownTs
+    ) {
+      maxKnownTs = fl.timestampMs;
+    }
+  }
+
+  const seedBoundary = () => {
+    tracker.runId = runId;
+    tracker.initialized = true;
+    tracker.boundarySeq = maxSeq;
+    tracker.liveSinceMs = maxKnownTs;
+    tracker.highWaterSeq = maxSeq;
+    tracker.wasReconnecting = catchingUp;
+    for (const fl of flightEvents) {
+      if (fl.runId !== runId) continue;
+      addBounded(tracker.seenFlightKeys, `${runId}:${fl.flightId}`);
+      addBounded(
+        tracker.animatedPostEdgeKeys,
+        `${runId}:seq:${fl.fromPostSeq}:${fl.fromRoleId}->${fl.toRoleId}`,
+      );
+    }
+    const latestPost = posts.find((p) => p.seq === maxSeq);
+    if (latestPost && latestPost.seq > 1) {
+      for (const toRoleId of resolvePostDirectedTargets(
+        latestPost,
+        validGraphRoles,
+        authorBySeq,
+      )) {
+        addBounded(
+          tracker.animatedPostEdgeKeys,
+          `${runId}:seq:${latestPost.seq}:${latestPost.authorRole}->${toRoleId}`,
+        );
+      }
+    }
+  };
+
+  if (!tracker.initialized || tracker.runId !== runId) {
+    tracker.seenFlightKeys.clear();
+    tracker.animatedPostEdgeKeys.clear();
+    tracker.lastReplayHiveSeq = null;
+    tracker.lastReplayMentionsSeq = null;
+    seedBoundary();
+    return [];
+  }
+
+  // Deterministic reconnect catch-up boundary (#61 / #62): spans `reconnecting -> connecting ->
+  // onopen -> initial replay batch` until `event: synced` (or first MCP `changes` batch) clears it.
+  if (catchingUp) {
+    tracker.wasReconnecting = true;
+    if (maxSeq > tracker.highWaterSeq) tracker.highWaterSeq = maxSeq;
+    if (maxSeq > tracker.boundarySeq) tracker.boundarySeq = maxSeq;
+    tracker.liveSinceMs = Math.max(tracker.liveSinceMs, nowMs);
+    for (const fl of flightEvents) {
+      if (fl.runId === runId) {
+        addBounded(tracker.seenFlightKeys, `${runId}:${fl.flightId}`);
+        addBounded(
+          tracker.animatedPostEdgeKeys,
+          `${runId}:seq:${fl.fromPostSeq}:${fl.fromRoleId}->${fl.toRoleId}`,
+        );
+      }
+    }
+    return [];
+  }
+
+  if (tracker.wasReconnecting) {
+    tracker.wasReconnecting = false;
+    tracker.liveSinceMs = Math.max(tracker.liveSinceMs, nowMs);
+  }
+
+  const deliveries: GraphDirectedDelivery[] = [];
+
+  // 1. Process unseen FlightTriggered events for this run, filtering historical catch-up
+  for (const fl of flightEvents) {
+    if (fl.runId !== runId) continue;
+    const fKey = `${runId}:${fl.flightId}`;
+    if (tracker.seenFlightKeys.has(fKey)) continue;
+    addBounded(tracker.seenFlightKeys, fKey);
+
+    if (fl.isReconnectCatchup) {
+      addBounded(
+        tracker.animatedPostEdgeKeys,
+        `${runId}:seq:${fl.fromPostSeq}:${fl.fromRoleId}->${fl.toRoleId}`,
+      );
+      continue;
+    }
+
+    if (
+      !validGraphRoles.has(fl.fromRoleId) ||
+      !validGraphRoles.has(fl.toRoleId) ||
+      fl.fromRoleId === fl.toRoleId
+    ) {
+      continue;
+    }
+
+    if (!isFreshLiveEvent(fl.timestampMs, fl.fromPostSeq, tracker, nowMs)) {
+      continue;
+    }
+
+    const peKey = `${runId}:seq:${fl.fromPostSeq}:${fl.fromRoleId}->${fl.toRoleId}`;
+    if (tracker.animatedPostEdgeKeys.has(peKey)) continue;
+    addBounded(tracker.animatedPostEdgeKeys, peKey);
+
+    if (!reducedMotion) {
+      deliveries.push({
+        seq: fl.fromPostSeq,
+        fromRoleId: fl.fromRoleId,
+        toRoleId: fl.toRoleId,
+        token: peKey,
+      });
+    }
+  }
+
+  // 2. Process newly arrived posts beyond highWaterSeq (filtering catch-up + burst cap)
+  const newPosts = posts.filter(
+    (p) => p.seq > tracker.highWaterSeq && p.seq > 1,
+  );
+  if (newPosts.length > 0) {
+    const freshNewPosts = newPosts.filter(
+      (p) =>
+        !p.isReconnectCatchup &&
+        isFreshLiveEvent(p.createdAtMs, p.seq, tracker, nowMs),
+    );
+    const candidates =
+      freshNewPosts.length > LIVE_BURST_SKIP_THRESHOLD
+        ? [freshNewPosts[freshNewPosts.length - 1]]
+        : freshNewPosts;
+
+    for (const p of candidates) {
+      const targets = resolvePostDirectedTargets(
+        p,
+        validGraphRoles,
+        authorBySeq,
+      );
+      for (const toRoleId of targets) {
+        const peKey = `${runId}:seq:${p.seq}:${p.authorRole}->${toRoleId}`;
+        if (tracker.animatedPostEdgeKeys.has(peKey)) continue;
+        addBounded(tracker.animatedPostEdgeKeys, peKey);
+        if (!reducedMotion) {
+          deliveries.push({
+            seq: p.seq,
+            fromRoleId: p.authorRole,
+            toRoleId,
+            token: peKey,
+          });
+        }
+      }
+    }
+
+    tracker.highWaterSeq = maxSeq;
+  }
+
+  return deliveries;
+}
+
+/**
+ * Determines whether timeline scrub/replay should trigger a single-shot travelling dot
+ * for `currentSeq` without re-triggering on polls, resizes, or unrelated re-renders.
+ */
+export function stepReplaySeqTrigger(
+  tracker: GraphMotionTracker,
+  mode: 'hive' | 'mentions',
+  currentSeq: number | null,
+  isLive: boolean,
+  reducedMotion: boolean,
+): boolean {
+  if (isLive) {
+    tracker.lastReplayHiveSeq = null;
+    tracker.lastReplayMentionsSeq = null;
+    return false;
+  }
+  const prev =
+    mode === 'hive'
+      ? tracker.lastReplayHiveSeq
+      : tracker.lastReplayMentionsSeq;
+  if (mode === 'hive') {
+    tracker.lastReplayHiveSeq = currentSeq;
+  } else {
+    tracker.lastReplayMentionsSeq = currentSeq;
+  }
+  if (reducedMotion || currentSeq === null || currentSeq <= 1) {
+    return false;
+  }
+  return prev !== currentSeq;
+}

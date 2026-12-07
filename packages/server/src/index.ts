@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { publishInstance } from './instance.js';
 import { BoardEngine, type DoorbellTransport } from '@whiteboard/engine';
 import {
   isExecutedDirectly,
@@ -13,7 +15,7 @@ import {
   type AgentDriver,
   type HostAgentTransport,
 } from './drivers/index.js';
-import { createHttpServer, type WhiteboardHttpServer } from './http.js';
+import { createHttpServer, SERVER_VERSION, type WhiteboardHttpServer } from './http.js';
 import { applyProviderUsage, collectProviderUsage, type UsageByClient } from './usage/index.js';
 
 export * from './config.js';
@@ -33,6 +35,7 @@ export interface StartedWhiteboardServer {
 }
 
 export interface StartWhiteboardServerOptions extends Partial<ServerConfig> {
+  appDataDir?: string;
   transport?: DoorbellTransport | null;
   enableHostDrivers?: boolean;
   drivers?: AgentDriver[];
@@ -124,7 +127,9 @@ export async function startWhiteboardServer(
     void refreshUsage().catch(reportRefreshFailure);
   }, 180_000).unref();
 
+  const bridgeToken = randomBytes(32).toString('hex');
   const httpServer = createHttpServer(engine, {
+    bridgeToken, mirror: hostRuntime?.mirror, liveActivity: hostRuntime?.liveActivity,
     host: config.host,
     port: config.port,
     dbPath: config.dbPath,
@@ -142,12 +147,15 @@ export async function startWhiteboardServer(
   });
 
   const bound = await httpServer.listen();
+  let unpublish: (() => void) | undefined;
 
   const close = async () => {
     if (closed) {
       return;
     }
     closed = true;
+    try { unpublish?.(); }
+    catch (error) { process.emitWarning('Could not unregister Whiteboard instance: ' + (error as Error).name); }
     clearInterval(usageTimer);
     engine.doorbell.close();
     if (hostRuntime) {
@@ -159,6 +167,8 @@ export async function startWhiteboardServer(
   };
 
   try {
+    if (config.dbPath !== ':memory:') unpublish = publishInstance({ host: bound.host, port: bound.port, dbPath: config.dbPath, webDistDir: config.webDistDir,
+      bridgeToken, version: SERVER_VERSION, startedAtMs: httpServer.startedAtMs }, overrides.appDataDir);
     hostRuntime?.rehydrateIdleSessions();
     if (shouldDiscoverOnStart) void refreshModels().catch(reportRefreshFailure);
     else {

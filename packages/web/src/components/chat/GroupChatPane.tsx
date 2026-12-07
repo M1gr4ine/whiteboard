@@ -36,6 +36,7 @@ import type {
   BoardRetractResponse,
   BoardUndoRetractResponse,
   DemoAction,
+  MemberLiveActivity,
   ProviderCapability,
   RoleProfile,
   RunDetail,
@@ -43,10 +44,13 @@ import type {
 import {
   SwarmSidePanel,
   type FlightDeltaEvent,
+  type SwarmTabId,
 } from '../swarm';
 import { AttachmentGallery } from './AttachmentGallery';
 import { BriefMessageRow } from './BriefMessageRow';
 import { ChatComposer } from './ChatComposer';
+import { LiveWorkingFolderStack } from './LiveWorkingFolderStack';
+import { collectWorkingFolderEntries } from './liveFolderModel';
 import {
   ChatPullHorizonCell,
   computePullHorizonAnchors,
@@ -54,6 +58,7 @@ import {
 import {
   ChatAvatar,
   cleanHumanBriefText,
+  getAwaitingExternalSeq,
   getMemberBotActivity,
   getMemberStatusLabel,
   getRoleAvatarUrl,
@@ -73,6 +78,8 @@ export interface GroupChatPaneProps {
   theme: 'dark' | 'light';
   reducedMotion: boolean;
   flightEvents?: FlightDeltaEvent[];
+  liveActivities?: Record<string, MemberLiveActivity>;
+  isReconnecting?: boolean;
   lastPulledEvent?: MemberPulledDeltaEvent | null;
   retractedUndoMap?: Record<number, number>;
   busyDemoAction?: DemoAction | null;
@@ -115,6 +122,8 @@ export function GroupChatPane({
   theme,
   reducedMotion,
   flightEvents = [],
+  liveActivities,
+  isReconnecting = false,
   lastPulledEvent,
   retractedUndoMap,
   busyDemoAction,
@@ -143,6 +152,10 @@ export function GroupChatPane({
   );
   const [boardFocusSeq, setBoardFocusSeq] = useState<{
     seq: number;
+    nonce: number;
+  } | null>(null);
+  const [requestedSideTab, setRequestedSideTab] = useState<{
+    tab: SwarmTabId;
     nonce: number;
   } | null>(null);
   const [retryingRoleId, setRetryingRoleId] = useState<string | null>(null);
@@ -239,6 +252,22 @@ export function GroupChatPane({
     [streamPosts, members],
   );
 
+  const workingFolderEntries = useMemo(
+    () => collectWorkingFolderEntries(runDetail, liveActivities),
+    [runDetail, liveActivities],
+  );
+  const hasWorkingFolder = workingFolderEntries.length > 0;
+  const workingFolderScrollSignature = useMemo(
+    () =>
+      workingFolderEntries
+        .map(
+          (e) =>
+            `${e.member.roleId}:${e.activity.phase}:${e.activity.totalSteps}:${e.activity.steps.length}:${e.activity.thoughtLine}`,
+        )
+        .join('|'),
+    [workingFolderEntries],
+  );
+
   const workingCount = useMemo(
     () =>
       members.filter((m) => getMemberBotActivity(m, runDetail) === 'working')
@@ -251,18 +280,40 @@ export function GroupChatPane({
     interruptedReason?: string | null;
   };
 
+  const hostMembers = useMemo(
+    () => members.filter((m) => m.executionMode !== 'external'),
+    [members],
+  );
+
+  const hasExternalMember = useMemo(
+    () => members.some((m) => m.executionMode === 'external'),
+    [members],
+  );
+
+  const awaitingExternalTarget = useMemo(() => {
+    let pick: { roleId: string; seq: number } | null = null;
+    for (const m of members) {
+      const seq = getAwaitingExternalSeq(m);
+      if (seq !== null && (!pick || seq > pick.seq)) {
+        pick = { roleId: m.roleId, seq };
+      }
+    }
+    return pick;
+  }, [members]);
+
   // Whether the session is actively working (drives Stop vs Recover vs Send in ChatComposer)
+  // Strictly counts `host` members only so an external coordinator never locks the input composer.
   const isWorking = useMemo(
     () =>
       run.status === 'running' &&
-      (members.some(
+      (hostMembers.some(
         (m) => m.sessionState === 'working' || m.materialization === 'spawning',
       ) ||
         (runRecoveryMeta.canRecover === undefined &&
-          members.some(
+          hostMembers.some(
             (m) => m.doorbellSeq > m.lastPulledSeq && !m.statusReason,
           ))),
-    [run.status, runRecoveryMeta.canRecover, members],
+    [run.status, runRecoveryMeta.canRecover, hostMembers],
   );
 
   // Unified recovery predicate matching Requirement 7 frozen contract (#31)
@@ -279,7 +330,7 @@ export function GroupChatPane({
       return false;
     }
     if (
-      members.some(
+      hostMembers.some(
         (m) => m.sessionState === 'working' || m.materialization === 'spawning',
       )
     ) {
@@ -287,10 +338,10 @@ export function GroupChatPane({
     }
     if (run.status === 'paused') return true;
     if (run.status === 'running') {
-      const hasErroredMember = members.some((m) =>
+      const hasErroredMember = hostMembers.some((m) =>
         Boolean(m.statusReason?.trim()),
       );
-      const hasPendingDoorbell = members.some(
+      const hasPendingDoorbell = hostMembers.some(
         (m) => m.doorbellSeq > m.lastPulledSeq,
       );
       const hasOpenSwarmGroup = Boolean(
@@ -301,7 +352,13 @@ export function GroupChatPane({
       return hasErroredMember || hasPendingDoorbell || hasOpenSwarmGroup;
     }
     return false;
-  }, [runRecoveryMeta.canRecover, posts.length, run.status, run.swarmPlan, members]);
+  }, [
+    runRecoveryMeta.canRecover,
+    posts.length,
+    run.status,
+    run.swarmPlan,
+    hostMembers,
+  ]);
 
   // Compact header avatars: in Swarm mode, prioritize woken members so 7+ standby bots don't crowd the header
   const headerMembers = useMemo(() => {
@@ -338,6 +395,11 @@ export function GroupChatPane({
   const handleOpenPostInBoard = useCallback((seq: number) => {
     setSidePanelOpen(true);
     setBoardFocusSeq({ seq, nonce: Date.now() });
+  }, []);
+
+  const handleOpenMembersInPanel = useCallback(() => {
+    setSidePanelOpen(true);
+    setRequestedSideTab({ tab: 'members', nonce: Date.now() });
   }, []);
 
   const topAnchoredMembers = pullAnchors.get(0) ?? [];
@@ -470,6 +532,21 @@ export function GroupChatPane({
     prevLatestSeqRef.current = latestSeq;
   }, [latestSeq, effectiveReducedMotion]);
 
+  // Keep bottom-docked LiveWorkingFolderStack visible when user is near the bottom
+  useEffect(() => {
+    if (!hasWorkingFolder) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    const distFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distFromBottom < 480) {
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: effectiveReducedMotion ? 'auto' : 'smooth',
+      });
+    }
+  }, [hasWorkingFolder, workingFolderScrollSignature, effectiveReducedMotion]);
+
   // Scroll swept brief into view when Pull-Horizon advances
   useEffect(() => {
     if (sweepTick === 0) return;
@@ -596,6 +673,21 @@ export function GroupChatPane({
 
             {/* Right: Participating Avatars + Side Panel Toggle + HUD + Demo Menu */}
             <div className="flex shrink-0 items-center gap-2">
+              {awaitingExternalTarget && (
+                <button
+                  type="button"
+                  data-testid="chat-awaiting-external-badge"
+                  onClick={() => scrollToSeq(awaitingExternalTarget.seq)}
+                  className="m3-interactive inline-flex h-7 items-center gap-1.5 rounded-[14px] px-2.5 text-[11.5px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--m3-status-waiting-container)',
+                    color: 'var(--m3-status-waiting)',
+                  }}
+                  title={`@${getSpeakerName(awaitingExternalTarget.roleId, roles)} 在原调用界面会话中有未拉取更新 (#${awaitingExternalTarget.seq})`}
+                >
+                  <span>待原会话拉取 (#{awaitingExternalTarget.seq})</span>
+                </button>
+              )}
               <div
                 className={`${
                   sidePanelOpen ? 'hidden xl:flex' : 'flex'
@@ -886,7 +978,9 @@ export function GroupChatPane({
                       </p>
                       {specPost.attachments.length > 0 && (
                         <AttachmentGallery
+                          key={`${run.runId}:${specPost.seq}`}
                           runId={run.runId}
+                          postSeq={specPost.seq}
                           attachments={specPost.attachments}
                           reducedMotion={effectiveReducedMotion}
                         />
@@ -909,7 +1003,11 @@ export function GroupChatPane({
                 borderBottom: '1px solid var(--md-sys-color-outline-variant)',
               }}
             >
-              <span>会话已停止：所有后台自动唤醒与待派发任务已中止。</span>
+              <span>
+                {hasExternalMember
+                  ? '白板后台协作已暂停：托管成员自动唤醒已停止（不影响原宿主会话继续对话）。'
+                  : '会话已停止：所有后台自动唤醒与待派发任务已中止。'}
+              </span>
               {onResumeRun && (
                 <button
                   type="button"
@@ -1033,83 +1131,119 @@ export function GroupChatPane({
                   )}
 
                   {streamPosts.length === 0 ? (
-                    <div
-                      className="my-12 rounded-[20px] px-6 py-10 text-center"
-                      style={{
-                        backgroundColor:
-                          'var(--md-sys-color-surface-container-low)',
-                        color: 'var(--md-sys-color-on-surface-variant)',
-                      }}
-                    >
-                      {sortedPosts.length === 0 ? (
-                        <div className="space-y-1.5">
-                          <div
-                            className="text-[15px] font-medium"
-                            style={{ color: 'var(--md-sys-color-on-surface)' }}
-                          >
-                            输入你的需求，开始协作
-                          </div>
-                          <p className="text-[13px] opacity-85">
-                            在下方直接描述目标与约束，成员会按「{preset.name}」流程响应，并自动为你概括会话标题。
-                          </p>
-                        </div>
-                      ) : (
-                        <div className="text-[13.5px]">
-                          会话已创建，等待成员发布第一条简报，或在下方发送消息。
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    streamPosts.map((post, idx) => {
-                      const anchoredHere = pullAnchors.get(post.seq) ?? [];
-                      const isFirstRow =
-                        topAnchoredMembers.length === 0 && idx === 0;
-                      const isLastRow = idx === streamPosts.length - 1;
-
-                      return (
-                        <div
-                          key={post.seq}
-                          data-post-seq={post.seq}
-                          className="flex items-stretch"
-                        >
-                          <div className="min-w-0 flex-1 pb-4">
-                            <BriefMessageRow
-                              post={post}
-                              runDetail={runDetail}
-                              roles={roles}
-                              userAvatarUrl={userAvatarUrl}
-                              isLatestByAuthor={
-                                latestSeqByAuthor.get(post.authorRole) ===
-                                post.seq
-                              }
-                              undoDeadlineMs={retractedUndoMap?.[post.seq]}
-                              isSwept={sweptSeqs.has(post.seq)}
-                              sweepTick={sweepTick}
-                              isLight={isLight}
-                              reducedMotion={effectiveReducedMotion}
-                              onEditPost={onEditPost}
-                              onRetractPost={onRetractPost}
-                              onUndoRetract={onUndoRetract}
-                              onRequestSupersede={setSupersedeTarget}
-                              onAnswerDecision={onAnswerDecision}
-                              onOpenInBoard={handleOpenPostInBoard}
-                            />
-                          </div>
-
-                          <ChatPullHorizonCell
+                    hasWorkingFolder ? (
+                      <div className="flex items-stretch pt-2">
+                        <div className="min-w-0 flex-1 pb-2">
+                          <LiveWorkingFolderStack
                             runDetail={runDetail}
                             roles={roles}
-                            anchoredMembers={anchoredHere}
-                            latestSeq={latestSeq}
-                            isFirst={isFirstRow}
-                            isLast={isLastRow}
+                            providers={providers}
+                            liveActivities={liveActivities}
                             isLight={isLight}
-                            recentlyPulledRoleIds={recentlyPulledRoleIds}
                             reducedMotion={effectiveReducedMotion}
+                            onOpenMembersTab={handleOpenMembersInPanel}
                           />
                         </div>
-                      );
-                    })
+                        <div className="w-11 shrink-0" aria-hidden="true" />
+                      </div>
+                    ) : (
+                      <div
+                        className="my-12 rounded-[20px] px-6 py-10 text-center"
+                        style={{
+                          backgroundColor:
+                            'var(--md-sys-color-surface-container-low)',
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {sortedPosts.length === 0 ? (
+                          <div className="space-y-1.5">
+                            <div
+                              className="text-[15px] font-medium"
+                              style={{ color: 'var(--md-sys-color-on-surface)' }}
+                            >
+                              输入你的需求，开始协作
+                            </div>
+                            <p className="text-[13px] opacity-85">
+                              在下方直接描述目标与约束，成员会按「{preset.name}」流程响应，并自动为你概括会话标题。
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="text-[13.5px]">
+                            会话已创建，等待成员发布第一条简报，或在下方发送消息。
+                          </div>
+                        )}
+                      </div>
+                    )
+                  ) : (
+                    <>
+                      {streamPosts.map((post, idx) => {
+                        const anchoredHere = pullAnchors.get(post.seq) ?? [];
+                        const isFirstRow =
+                          topAnchoredMembers.length === 0 && idx === 0;
+                        const isLastRow = idx === streamPosts.length - 1;
+
+                        return (
+                          <div
+                            key={post.seq}
+                            data-post-seq={post.seq}
+                            className="flex items-stretch"
+                          >
+                            <div className="min-w-0 flex-1 pb-4">
+                              <BriefMessageRow
+                                post={post}
+                                runDetail={runDetail}
+                                roles={roles}
+                                userAvatarUrl={userAvatarUrl}
+                                isLatestByAuthor={
+                                  latestSeqByAuthor.get(post.authorRole) ===
+                                  post.seq
+                                }
+                                undoDeadlineMs={retractedUndoMap?.[post.seq]}
+                                isSwept={sweptSeqs.has(post.seq)}
+                                sweepTick={sweepTick}
+                                isLight={isLight}
+                                reducedMotion={effectiveReducedMotion}
+                                onEditPost={onEditPost}
+                                onRetractPost={onRetractPost}
+                                onUndoRetract={onUndoRetract}
+                                onRequestSupersede={setSupersedeTarget}
+                                onAnswerDecision={onAnswerDecision}
+                                onOpenInBoard={handleOpenPostInBoard}
+                              />
+                            </div>
+
+                            <ChatPullHorizonCell
+                              runDetail={runDetail}
+                              roles={roles}
+                              anchoredMembers={anchoredHere}
+                              latestSeq={latestSeq}
+                              isFirst={isFirstRow}
+                              isLast={isLastRow}
+                              isLight={isLight}
+                              recentlyPulledRoleIds={recentlyPulledRoleIds}
+                              reducedMotion={effectiveReducedMotion}
+                            />
+                          </div>
+                        );
+                      })}
+
+                      {hasWorkingFolder && (
+                        <div className="flex items-stretch pt-1">
+                          <div className="min-w-0 flex-1 pb-2">
+                            <LiveWorkingFolderStack
+                              runDetail={runDetail}
+                              roles={roles}
+                              providers={providers}
+                              liveActivities={liveActivities}
+                              isLight={isLight}
+                              reducedMotion={effectiveReducedMotion}
+                              onOpenMembersTab={handleOpenMembersInPanel}
+                            />
+                          </div>
+                          <div className="w-11 shrink-0" aria-hidden="true" />
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               </LayoutGroup>
@@ -1147,7 +1281,10 @@ export function GroupChatPane({
             providers={providers}
             userAvatarUrl={userAvatarUrl}
             flightEvents={flightEvents}
+            liveActivities={liveActivities}
+            isReconnecting={isReconnecting}
             focusSeq={boardFocusSeq}
+            requestedTab={requestedSideTab}
             theme={theme}
             reducedMotion={effectiveReducedMotion}
             onClose={() => setSidePanelOpen(false)}

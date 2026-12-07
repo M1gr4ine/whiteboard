@@ -18,10 +18,10 @@ test('numbered swarm members inherit their template, respect real roles, and sto
   assert.equal(clone.effectiveModel, base.effectiveModel);
   assert.equal(clone.effectiveSandboxMode, base.effectiveSandboxMode);
   const eleven = [...Array.from({ length: 6 }, (_, i) => `@reviewer-${i + 1}`),
-    ...Array.from({ length: 5 }, (_, i) => `@qa-${i + 1}`)].join(' ');
+    ...Array.from({ length: 5 }, (_, i) => `@investigator-${i + 1}`)].join(' ');
   assert.ok(engine.post({ runId: run.runId, text: eleven }).posted);
-  assert.throws(() => engine.post({ runId: run.runId, text: '@qa-6' }), { code: 'INVALID_ARGUMENT' });
-  assert.equal(engine.store.getMember(run.runId, 'qa-6'), null);
+  assert.throws(() => engine.post({ runId: run.runId, text: '@investigator-6' }), { code: 'INVALID_ARGUMENT' });
+  assert.equal(engine.store.getMember(run.runId, 'investigator-6'), null);
 });
 
 test('reply targets explicit third parties first and locks after the actual target reads', t => {

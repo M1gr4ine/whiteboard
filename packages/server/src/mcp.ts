@@ -142,6 +142,8 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Role ID to bind the calling session as (sets last_pulled_seq = 1), or null.',
         },
         bind_caller_as: { type: ['string', 'null'] },
+        bindCallerExecutionMode: { type: 'string', enum: ['host', 'external'] },
+        bindCallerModelSource: { type: ['string', 'null'], enum: ['explicit', 'host_hook', 'host_transcript', 'host_auto', 'host_unreported', null] },
         originSurface: { type: 'string' },
         origin_surface: { type: 'string' },
         parentRunId: { type: ['string', 'null'] },
@@ -226,6 +228,12 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
         run_id: { type: 'string' },
         text: { type: 'string', description: 'Concise markdown post body; cite earlier posts as #seq.' },
         summary: { type: 'string', description: 'Short human-readable brief for the group chat.' },
+        sessionTitle: { type: 'string' },
+        swarmPlan: { type: 'object', required: ['goal', 'groups'], properties: {
+          goal: { type: 'string' }, groups: { type: 'array', items: { type: 'object', required: ['id', 'title', 'ownerRoleIds', 'status'],
+            properties: { id: { type: 'string' }, title: { type: 'string' }, summary: { type: 'string' },
+              ownerRoleIds: { type: 'array', items: { type: 'string' } }, status: { enum: ['pending', 'in_progress', 'done', 'blocked'] } } } },
+        } },
         kind: {
           type: 'string',
           enum: ['deliverable', 'note', 'status'],
@@ -443,9 +451,9 @@ function asOptionalIntArray(value: unknown): number[] | undefined {
   return nums;
 }
 
-class McpInvalidParamsError extends Error {
+class McpInvalidParamsError extends BoardEngineError {
   constructor(message: string) {
-    super(message);
+    super('INVALID_ARGUMENT', message);
     this.name = 'McpInvalidParamsError';
   }
 }
@@ -491,10 +499,10 @@ export class WhiteboardMcpServer {
     return undefined;
   }
 
-  private dispatchTool(
+  dispatchTool(
     toolName: McpToolName,
     rawArgs: Record<string, unknown>,
-    meta: Record<string, unknown>,
+    meta: Record<string, unknown> = {},
   ): unknown {
     const identityKeys = [
       'asRoleId', 'as_role_id', 'roleId', 'role_id',
@@ -517,6 +525,12 @@ export class WhiteboardMcpServer {
       }
 
       case 'board_start_run': {
+        const mode = rawArgs.bindCallerExecutionMode;
+        if (mode !== undefined && mode !== 'host' && mode !== 'external') throw new McpInvalidParamsError('Invalid bindCallerExecutionMode');
+        const source = rawArgs.bindCallerModelSource;
+        if (source != null && (typeof source !== 'string' || !['explicit','host_hook','host_transcript','host_auto','host_unreported'].includes(source))) {
+          throw new McpInvalidParamsError('Invalid bindCallerModelSource');
+        }
         const rawBind =
           rawArgs.bindCallerAs !== undefined
             ? rawArgs.bindCallerAs
@@ -545,6 +559,8 @@ export class WhiteboardMcpServer {
               | Record<string, RoleOverrideSpec>
               | undefined,
           bindCallerAs,
+          bindCallerExecutionMode: mode,
+          bindCallerModelSource: source as BoardStartRunRequest['bindCallerModelSource'],
           originSurface:
             (asOptionalString(
               rawArgs.originSurface ?? rawArgs.origin_surface,
@@ -606,6 +622,8 @@ export class WhiteboardMcpServer {
           runId: asOptionalString(rawArgs.runId ?? rawArgs.run_id),
           text: asRequiredString(rawArgs.text, 'text', Array.isArray(rawArgs.attachments) && rawArgs.attachments.length > 0),
           summary: asOptionalString(rawArgs.summary),
+          sessionTitle: asOptionalString(rawArgs.sessionTitle),
+          swarmPlan: rawArgs.swarmPlan as BoardPostRequest['swarmPlan'],
           kind: asOptionalString(rawArgs.kind) as
             | Exclude<PostKind, 'spec' | 'decision'>
             | undefined,

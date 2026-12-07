@@ -13,17 +13,19 @@ import {
   formatTokensShort,
   type BoardPost,
   type BoardRunMember,
+  type MemberLiveActivity,
   type ProviderCapability,
   type RoleProfile,
   type RunDetail,
 } from '@whiteboard/protocol';
 import {
-  getEffectiveModelLabel,
+  getMemberModelLabel,
   getRoleDisplayName,
   resolveMemberReasoningDisplay,
   resolveRoleProfile,
 } from '../../api/format';
 import {
+  getAwaitingExternalSeq,
   getMemberBotActivity,
   getRoleAvatarUrl,
 } from '../chat/chatUtils';
@@ -37,6 +39,7 @@ export interface SwarmMembersTabProps {
   runDetail: RunDetail;
   roles: RoleProfile[];
   providers: ProviderCapability[];
+  liveActivities?: Record<string, MemberLiveActivity>;
   theme: 'dark' | 'light';
   reducedMotion: boolean;
   onFilterBoardByRole: (roleId: string, label: string) => void;
@@ -49,6 +52,7 @@ export function SwarmMembersTab({
   runDetail,
   roles,
   providers,
+  liveActivities,
   theme,
   reducedMotion,
   onFilterBoardByRole,
@@ -94,11 +98,7 @@ export function SwarmMembersTab({
       m.templateRoleId,
     ).toLowerCase();
     const prof = resolveRoleProfile(m.roleId, roles, m.templateRoleId);
-    const model = getEffectiveModelLabel(
-      m.effectiveClient,
-      m.effectiveModel,
-      providers,
-    ).toLowerCase();
+    const model = getMemberModelLabel(m, providers).toLowerCase();
     const effort = (
       m.appliedReasoningEffort ??
       m.effectiveReasoningEffort ??
@@ -158,11 +158,8 @@ export function SwarmMembersTab({
       roles,
       member.templateRoleId,
     );
-    const modelLabel = getEffectiveModelLabel(
-      member.effectiveClient,
-      member.effectiveModel,
-      providers,
-    );
+    const modelLabel = getMemberModelLabel(member, providers);
+    const awaitingSeq = getAwaitingExternalSeq(member);
     const reasoningDisplay = resolveMemberReasoningDisplay(
       member,
       prof?.reasoningEffort,
@@ -172,6 +169,14 @@ export function SwarmMembersTab({
     const latestPost = latestPostByRole.get(member.roleId) ?? null;
     const isStandby =
       member.materialization === 'standby' && !latestPost && !member.statusReason;
+    const liveActivity =
+      act === 'working' || member.materialization === 'spawning'
+        ? liveActivities?.[member.roleId]
+        : undefined;
+    const latestLiveStep =
+      liveActivity && liveActivity.steps.length > 0
+        ? liveActivity.steps[liveActivity.steps.length - 1]
+        : undefined;
 
     return (
       <div
@@ -245,6 +250,18 @@ export function SwarmMembersTab({
                     <span>只读</span>
                   </span>
                 )}
+                {member.executionMode === 'external' && (
+                  <span
+                    className="shrink-0 rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: 'var(--md-sys-color-secondary-container)',
+                      color: 'var(--md-sys-color-on-secondary-container)',
+                    }}
+                    title="由当前调用界面主会话直接接管，Whiteboard 不会重复拉起子进程"
+                  >
+                    调用界面会话
+                  </span>
+                )}
               </div>
 
               <div
@@ -295,6 +312,34 @@ export function SwarmMembersTab({
                   <span style={{ color: 'var(--md-sys-color-error)' }}>
                     异常：{member.statusReason}
                   </span>
+                ) : awaitingSeq !== null ? (
+                  <button
+                    type="button"
+                    onClick={() => onSelectSeq?.(awaitingSeq)}
+                    className="text-left font-medium hover:underline"
+                    style={{ color: 'var(--m3-status-waiting)' }}
+                  >
+                    待原会话拉取 (#{awaitingSeq})
+                  </button>
+                ) : liveActivity ? (
+                  <div className="space-y-0.5">
+                    <div
+                      className="truncate font-medium"
+                      style={{ color: 'var(--md-sys-color-primary)' }}
+                      title={liveActivity.thoughtLine}
+                    >
+                      {liveActivity.thoughtLine}
+                    </div>
+                    {latestLiveStep && (
+                      <div
+                        className="wb-mono truncate text-[11px]"
+                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                        title={`${latestLiveStep.label}: ${latestLiveStep.target}`}
+                      >
+                        {latestLiveStep.label} · {latestLiveStep.target}
+                      </div>
+                    )}
+                  </div>
                 ) : member.currentActivity ? (
                   <span style={{ color: 'var(--md-sys-color-primary)' }}>
                     {member.currentActivity}

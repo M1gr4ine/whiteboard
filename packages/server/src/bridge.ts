@@ -1,0 +1,203 @@
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { BoardEngineError, isPostAddressedToRole, type BoardEngine } from '@whiteboard/engine';
+import type { BoardStartRunRequest, CallerContext, McpToolName, MemberModelSource, RecoverRunResponse, SessionRunState } from '@whiteboard/protocol';
+import { previewBoardAttachment } from './attachments.js';
+import { normalizedPath, parseClientKind } from './config.js';
+import type { LiveActivityHub } from './drivers/live-activity.js';
+import { WhiteboardMcpServer } from './mcp.js';
+
+type Body = Record<string, unknown>;
+function invalid(message: string): never { throw new BoardEngineError('INVALID_ARGUMENT', message); }
+function string(value: unknown, field: string): string {
+  return typeof value === 'string' && value.trim() ? value : invalid('Missing or invalid ' + field);
+}
+function object(value: unknown): Body {
+  if (value === undefined) return {};
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Body : invalid('Expected an object');
+}
+function optionalText(body: Body, key: string) {
+  const value = body[key];
+  return value == null || typeof value === 'string' ? value : invalid('Invalid ' + key);
+}
+
+const modelSources: MemberModelSource[] = ['explicit', 'host_hook', 'host_transcript', 'host_auto', 'host_unreported'];
+const sessionStates: SessionRunState[] = ['idle', 'working', 'offline', 'unverified'];
+const methods = new Map<string, McpToolName>([['read', 'board_read'], ['post', 'board_post'], ['edit', 'board_edit'],
+  ['askUser', 'board_ask_user'], ['retract', 'board_retract']]);
+
+export class LocalBridge {
+  private readonly sessions = new Map<string, WhiteboardMcpServer>();
+  constructor(private readonly engine: BoardEngine, private readonly syncMirror: (id: string) => Promise<string>,
+    private readonly stop?: (id: string) => void | Promise<void>, private readonly recover?: (id: string) => RecoverRunResponse,
+    private readonly liveActivity?: LiveActivityHub) {}
+
+  async agent(action: string, body: Body) {
+    const client = parseClientKind(body.client);
+    if (!client) invalid('Invalid client');
+    const participantKey = client + ':' + string(body.externalSessionId, 'externalSessionId');
+    const caller: CallerContext = { client, participantKey };
+    const cwd = optionalText(body, 'workspaceCwd');
+    if (cwd != null && !path.isAbsolute(cwd)) invalid('workspaceCwd must be absolute');
+    const workspaceKey = cwd ? normalizedPath(cwd) : null;
+    const runId = optionalText(body, 'runId');
+    if (action === 'rpc' && !runId) invalid('Expected a bound runId');
+    const findBinding = () => {
+      const candidates = runId && action !== 'attach' ? this.engine.store.listMembers(runId) : this.engine.store.findActiveMembersByParticipant(participantKey);
+      return candidates.find(m => {
+        if (m.participantKey !== participantKey || m.executionMode !== 'external' ||
+            (workspaceKey && normalizedPath(m.workspaceCwd) !== workspaceKey)) return false;
+        const snapshot = this.engine.store.getRunPreset(m.runId);
+        return snapshot?.presetId === 'swarm-auto' && snapshot.mode === 'swarm' &&
+          m.roleId === (snapshot.coordinatorRoleId ?? 'tech-lead');
+      });
+    };
+    if (action === 'attach' || action === 'state') {
+      const model = optionalText(body, 'model');
+      const source = optionalText(body, 'modelSource') as MemberModelSource | null | undefined;
+      if (source != null && !modelSources.includes(source)) invalid('Invalid modelSource');
+      const effort = optionalText(body, 'reasoningEffort');
+      const state = optionalText(body, 'sessionState') as SessionRunState | null | undefined;
+      if (state != null && !sessionStates.includes(state)) invalid('Invalid sessionState');
+      const modelSource = source ?? (model === undefined ? undefined : model ? 'explicit' : 'host_unreported');
+      const patch = { model, modelSource, reasoningEffort: effort, sessionState: state ?? undefined, activitySummary: optionalText(body, 'activitySummary') };
+      if (action === 'state') {
+        const member = findBinding();
+        return member ? { updated: this.engine.updateExternalMemberState(member.runId, member.roleId, patch), runId: member.runId } : { updated: false };
+      }
+      if (!cwd || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) invalid('Expected an existing workspace directory');
+      const project = path.resolve(cwd);
+      const title = optionalText(body, 'title') ?? undefined;
+      const requirement = optionalText(body, 'requirement') ?? undefined;
+      const toolName = 'bridge_agent_attach';
+      const callId = optionalText(body, 'callId');
+      const forceNew = body.forceNew ?? false;
+      if (typeof forceNew !== 'boolean') invalid('Invalid forceNew');
+      // Selection, creation and replay share one receipt, including attaches that reuse a run.
+      const { id, created } = this.engine.store.withWriteTransaction(() => {
+        const savedRun = callId && this.engine.store.lookupIdempotentRunId(callId, participantKey, toolName);
+        const member = forceNew || savedRun ? undefined : findBinding();
+        const boundRun = savedRun || member?.runId;
+        const preset = boundRun ? this.engine.store.getRunPreset(boundRun) : this.engine.store.getWorkflowPreset('swarm-auto');
+        if (preset?.mode !== 'swarm') invalid(boundRun
+          ? '已有任务不是 Swarm，不能作为 Swarm 重新附着。'
+          : 'swarm-auto 预设不是 Swarm 模式。请在工作流设置中改回 Swarm 后重试。');
+        const coordinator = preset.coordinatorRoleId ?? 'tech-lead';
+        const req: BoardStartRunRequest = { presetId: 'swarm-auto', project, title, requirement,
+          bindCallerAs: coordinator, bindCallerExecutionMode: 'external', bindCallerModelSource: source ?? (model ? 'explicit' : 'host_unreported'),
+          rolesOverride: { [coordinator]: { enabled: true, client, model, reasoningEffort: effort } }, originSurface: `plugin:${client}` };
+        const paramsHash = createHash('sha256').update(JSON.stringify([req, forceNew])).digest('hex');
+        if (callId) {
+          const saved = this.engine.store.lookupIdempotentResponse<{ runId: string }>(callId, participantKey, toolName, paramsHash);
+          if (saved.status === 'conflict') throw new BoardEngineError('IDEMPOTENCY_CONFLICT', saved.message);
+          if (saved.status === 'hit') return { id: saved.response.runId, created: false };
+        }
+        const id = member ? member.runId : this.engine.startRun(req, caller).run.runId;
+        if (member) this.engine.updateExternalMemberState(id, member.roleId, patch);
+        if (callId) this.engine.store.saveIdempotentResponse({ callId, principal: participantKey, toolName, runId: id, paramsHash,
+          response: { runId: id }, nowMs: this.engine.getNowMs() });
+        return { id, created: !member };
+      });
+      const mirrorPath = await this.syncMirror(id);
+      const detail = this.engine.getRunDetail(id)!;
+      return { run: detail.run, member: detail.members.find(m => m.participantKey === participantKey), mirrorPath, created };
+    }
+    const member = findBinding();
+    if (!member) {
+      if (action === 'pending') return { attached: false, unreadCount: 0, unreadSummaries: [], workingRoles: [], activeDecisions: [] };
+      throw new BoardEngineError('NOT_AUTHOR', 'This session is not bound to the requested run');
+    }
+    if (action === 'pending' || (action === 'rpc' && body.method === 'status')) {
+      const detail = this.engine.store.withReadTransaction(() => this.engine.getRunDetail(member.runId)!);
+      const authors = new Map(detail.posts.map(p => [p.seq, p.authorRole]));
+      const roles = new Set(detail.members.map(m => m.roleId));
+      const unread = detail.posts.filter(p => p.seq > member.lastPulledSeq && !member.pointPulledSeqs.includes(p.seq) &&
+        !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited') &&
+        isPostAddressedToRole(p, member.roleId, detail.preset.coordinatorRoleId, p.replyToSeq == null ? null : authors.get(p.replyToSeq), roles));
+      return { attached: true, runId: member.runId, runStatus: detail.run.status, stageEpoch: detail.run.stageEpoch,
+        unreadCount: unread.length, unreadSummaries: unread.slice(0, 12).map(p => ({ seq: p.seq, summary: (p.summary || p.body).slice(0, 280) })),
+        workingRoles: detail.members.filter(m => m.sessionState === 'working').map(m => m.roleId), activeDecisions: detail.activeDecisions };
+    }
+    const tool = methods.get(String(body.method));
+    if (action !== 'rpc' || !tool || !runId) invalid('Expected a bound run and supported RPC method');
+    let session = this.sessions.get(participantKey);
+    if (!session) {
+      session = new WhiteboardMcpServer(this.engine, { defaultCaller: caller });
+      this.sessions.set(participantKey, session);
+    }
+    const params: Body = { ...object(body.params), runId };
+    for (const key of ['participantKey','participant_key','asRoleId','as_role_id','roleId','role_id','caller','callerId','caller_id']) delete params[key];
+    return session.dispatchTool(tool, params);
+  }
+
+  async ui(body: Body) {
+    const payload = object(body.payload);
+    if (body.runId && payload.runId && body.runId !== payload.runId) invalid('Panel run mismatch');
+    const id = optionalText(body, 'runId');
+    if (body.action === 'bootstrap') {
+      const snap = this.engine.getPanelSnapshot(id ?? null);
+      const liveActivities = id ? (this.liveActivity?.listSnapshot(id) ?? []) : [];
+      return { ...snap.projection, ...snap, boundRunId: id ?? null, liveActivities };
+    }
+    if (body.action === 'changes') {
+      const since = payload.since;
+      if (typeof since !== 'number' || !Number.isSafeInteger(since) || since < 0) invalid('Invalid revision');
+      return this.engine.store.withReadTransaction(() => {
+        const latest = this.engine.getLatestChangeRevision();
+        const page = this.engine.getChangesSince(since);
+        const events = page.filter(e => e.runId && e.runId === id).map(e => e.delta)
+          .filter(e => e.type === 'RunCreated' ? e.run.runId === id : 'runId' in e && e.runId === id);
+        const latestRevision = page.at(-1)?.revision ?? latest;
+        const liveActivities = id ? (this.liveActivity?.listSnapshot(id) ?? []) : [];
+        return { events, latestRevision, hasMore: latestRevision < latest,
+          resetRequired: since > latest || (!!page.length && page[0].revision !== since + 1),
+          liveActivities };
+      });
+    }
+    const runId = string(id, 'runId');
+    const user = { participantKey: 'user' };
+    switch (body.action) {
+      case 'postNote': {
+        const { mentions, replyTo } = payload;
+        if (mentions !== undefined && !(Array.isArray(mentions) && mentions.every(m => typeof m === 'string'))) invalid('Invalid mentions');
+        if (replyTo !== undefined && !(typeof replyTo === 'number' && Number.isSafeInteger(replyTo) && replyTo > 0)) invalid('Invalid replyTo');
+        return this.engine.post({ runId, text: string(payload.body, 'body'), kind: 'note',
+          mentions, replyTo, callId: optionalText(payload, 'callId') ?? undefined }, user);
+      }
+      case 'answerCard': {
+        if (!Number.isSafeInteger(payload.seq)) invalid('Invalid decision seq');
+        const seq = Number(payload.seq);
+        let selected = payload.selectedOptionIds;
+        if (selected === undefined) {
+          const option = optionalText(payload, 'optionId') ?? this.engine.store.getPost(runId, seq)?.decision?.options.find(o => o.label === payload.optionLabel)?.id;
+          selected = option ? [option] : [];
+        }
+        if (!Array.isArray(selected) || !selected.every(id => typeof id === 'string')) invalid('Invalid selectedOptionIds');
+        return this.engine.answerCard({ runId, seq, selectedOptionIds: selected, freeformText: optionalText(payload, 'freeText') ?? undefined, surface: 'embed' });
+      }
+      case 'pauseRun': {
+        const { run } = this.engine.updateRun(runId, { status: 'paused' });
+        await this.stop?.(runId);
+        return { run, notice: '白板协作已暂停，不影响原宿主会话继续对话。' };
+      }
+      case 'recoverRun': return this.recover ? this.recover(runId) : this.engine.recoverRun(runId, []);
+      case 'retryMember': return this.engine.retryRunMember(runId, string(payload.roleId, 'roleId'));
+      case 'attachment': {
+        const run = this.engine.store.getRun(runId);
+        if (!run) throw new BoardEngineError('RUN_NOT_FOUND', 'Run not found');
+        const id = string(payload.attachmentId, 'attachmentId');
+        const seq = payload.postSeq;
+        if (seq !== undefined && (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1)) invalid('Invalid postSeq');
+        const matches = seq === undefined
+          ? this.engine.store.listPosts(runId).flatMap(post => post.attachments.filter(item => item.id === id))
+          : this.engine.store.getPost(runId, seq)?.attachments.filter(item => item.id === id) ?? [];
+        if (matches.length > 1) invalid('Attachment ID is ambiguous; specify its postSeq');
+        const [item] = matches;
+        if (!item) throw new BoardEngineError('POST_NOT_FOUND', 'Attachment is not on this board');
+        return previewBoardAttachment(run.workspaceCwd, runId, item);
+      }
+      default: return invalid('Unsupported human panel action');
+    }
+  }
+}

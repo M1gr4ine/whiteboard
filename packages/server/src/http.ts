@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http, {
   type IncomingMessage,
   type Server,
@@ -32,11 +32,15 @@ import {
   type DecisionSurface,
   type DemoAction,
   type HealthResponse,
+  type LiveActivitySseEvent,
   type RecoverRunResponse,
   type RunStatus,
   type UpdateRoleProfileRequest,
 } from '@whiteboard/protocol';
-import { excludeBoardDirectory, removeBoardMirror } from './drivers/mirror.js';
+import type { LiveActivityHub } from './drivers/live-activity.js';
+import { excludeBoardDirectory, removeBoardMirror, WorkspaceBoardMirror } from './drivers/mirror.js';
+import { LocalBridge } from './bridge.js';
+import { AgentIntegrations } from './integrations/index.js';
 import { AttachmentError, claimInboxAttachments, cleanInbox, cleanOrphanScopes, createAttachmentScope, listWorkspaceFiles, MAX_ATTACHMENT_BYTES, readUploadedAttachment, removeAttachmentScope, removeInboxAttachment, resolveDriverAttachments, storeUpload } from './attachments.js';
 import { parseClientKind, resolveDefaultWebDistDir } from './config.js';
 import { pickNativeFolder, type PickFolderOptions } from './folder-picker.js';
@@ -73,6 +77,9 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 export interface HttpServerOptions {
+  bridgeToken?: string;
+  mirror?: WorkspaceBoardMirror;
+  liveActivity?: LiveActivityHub;
   host?: string;
   port?: number;
   dbPath?: string;
@@ -455,7 +462,12 @@ function serveStaticAsset(
 interface SseClientEntry {
   res: ServerResponse;
   clientRevision: number;
+  syncTarget: number | null;
   waitingForDrain: boolean;
+}
+
+function syncedFrame(revision: number): string {
+  return `event: synced\ndata: ${JSON.stringify({ revision })}\n\n`;
 }
 
 export function createHttpServer(
@@ -473,6 +485,13 @@ export function createHttpServer(
     Math.min(500, Math.floor(options.ssePageSize ?? 200)),
   );
   const startedAtMs = Date.now();
+  const bridgeSecret = Buffer.from(options.bridgeToken ?? randomBytes(32).toString('hex'));
+  let ownedMirror: WorkspaceBoardMirror | undefined;
+  const bridge = new LocalBridge(engine, async id => {
+    const mirror = options.mirror ?? (ownedMirror ??= new WorkspaceBoardMirror(engine));
+    return (await mirror.syncRun(id)).file;
+  }, options.onStopRun, options.onRecoverRun, options.liveActivity);
+  const integrations = new AgentIntegrations();
 
   const sseClients = new Set<SseClientEntry>();
   let flushing = false;
@@ -490,51 +509,42 @@ export function createHttpServer(
     }
     if (entry.waitingForDrain) return;
     const latest = engine.getLatestChangeRevision();
-    if (entry.clientRevision >= latest) {
-      return;
-    }
+    const write = (frame: string): boolean => {
+      try {
+        if (entry.res.write(frame)) return true;
+        entry.waitingForDrain = true;
+        entry.res.once('drain', () => {
+          entry.waitingForDrain = false;
+          if (sseClients.has(entry)) flushAllClients();
+        });
+      } catch {
+        sseClients.delete(entry);
+      }
+      return false;
+    };
 
     while (
       sseClients.has(entry) &&
       !entry.res.writableEnded &&
       !entry.res.destroyed
     ) {
-      const page = engine.getChangesSince(entry.clientRevision, ssePageSize);
-      if (page.length === 0) {
-        break;
-      }
-      let advanced = false;
-      for (const change of page) {
-        if (change.revision > latest) return;
-        if (change.revision <= entry.clientRevision) {
-          continue;
-        }
-        const delta: BoardDeltaEvent = {
-          ...change.delta,
-          revision: change.revision,
-        };
-        try {
-          const writable = entry.res.write(
-            `id: ${change.revision}\ndata: ${JSON.stringify(delta)}\n\n`,
-          );
+      const horizon = entry.syncTarget ?? latest;
+      if (entry.clientRevision < horizon) {
+        const page = engine.getChangesSince(entry.clientRevision, ssePageSize);
+        for (const change of page) {
+          if (change.revision > horizon) break;
+          const delta: BoardDeltaEvent = { ...change.delta, revision: change.revision };
           entry.clientRevision = change.revision;
-          if (!writable) {
-            entry.waitingForDrain = true;
-            entry.res.once('drain', () => {
-              entry.waitingForDrain = false;
-              if (sseClients.has(entry)) flushAllClients();
-            });
-            return;
-          }
-          advanced = true;
-        } catch {
-          sseClients.delete(entry);
-          return;
+          if (!write(`id: ${change.revision}\ndata: ${JSON.stringify(delta)}\n\n`)) return;
         }
+        if (page.length === ssePageSize && page[page.length - 1].revision < horizon) continue;
       }
-      if (!advanced || page.length < ssePageSize) {
-        break;
-      }
+      if (entry.syncTarget === null) return;
+      // Deleting a run may remove the target row. Exhausting that revision range
+      // still ends replay, before any newer live event is sent.
+      entry.clientRevision = horizon;
+      entry.syncTarget = null;
+      if (!write(syncedFrame(horizon))) return;
     }
   };
 
@@ -571,6 +581,29 @@ export function createHttpServer(
   };
 
   const unsubscribeEngine = engine.subscribe(flushAllClients);
+
+  const liveActivityFrame = (event: LiveActivitySseEvent): string =>
+    `event: live_activity\ndata: ${JSON.stringify(event)}\n\n`;
+
+  const broadcastLiveActivity = (event: LiveActivitySseEvent): void => {
+    if (sseClients.size === 0) return;
+    const frame = liveActivityFrame(event);
+    for (const entry of Array.from(sseClients)) {
+      if (entry.res.writableEnded || entry.res.destroyed || entry.waitingForDrain) continue;
+      try {
+        if (!entry.res.write(frame)) {
+          entry.waitingForDrain = true;
+          entry.res.once('drain', () => {
+            entry.waitingForDrain = false;
+            if (sseClients.has(entry)) flushAllClients();
+          });
+        }
+      } catch {
+        sseClients.delete(entry);
+      }
+    }
+  };
+  const unsubscribeLiveActivity = options.liveActivity?.subscribe(broadcastLiveActivity);
 
   const keepaliveTimer = setInterval(() => {
     if (sseClients.size === 0) {
@@ -668,18 +701,29 @@ export function createHttpServer(
       const entry: SseClientEntry = {
         res,
         clientRevision: hasExplicitSince ? parsedSince : latest,
+        syncTarget: latest,
         waitingForDrain: false,
       };
       sseClients.add(entry);
 
-      if (hasExplicitSince) {
-        flushClient(entry);
-      } else if (rawSince !== null) {
+      if (!hasExplicitSince && rawSince !== null) {
         const reset: BoardDeltaEvent = {
           type: 'SnapshotReset', reason: 'reconnect', revision: latest,
           globalRevision: engine.getGlobalRevision(), timestampMs: engine.getNowMs(),
         };
         res.write(`id: ${latest}\ndata: ${JSON.stringify(reset)}\n\n`);
+      }
+      flushClient(entry);
+      if (options.liveActivity && sseClients.has(entry) && !entry.res.writableEnded && !entry.res.destroyed) {
+        for (const activity of options.liveActivity.listSnapshot()) {
+          if (entry.res.writableEnded || entry.res.destroyed) break;
+          try {
+            entry.res.write(liveActivityFrame({ type: 'upsert', activity }));
+          } catch {
+            sseClients.delete(entry);
+            break;
+          }
+        }
       }
 
       const cleanup = () => {
@@ -698,8 +742,9 @@ export function createHttpServer(
       try {
         // GET /api/health
         if (method === 'GET' && pathname === '/api/health') {
-          const payload: HealthResponse = {
+          const payload: HealthResponse & { app: string; version: string; port: number; host: string; pid: number } = {
             ok: true,
+            app: 'whiteboard', version: SERVER_VERSION, port: boundPort, host, pid: process.pid,
             dbPath,
             uptimeMs: Date.now() - startedAtMs,
             globalRevision: engine.getGlobalRevision(),
@@ -708,6 +753,50 @@ export function createHttpServer(
           return;
         }
 
+        if (pathname.startsWith('/api/bridge/')) {
+          const token = req.headers['x-whiteboard-bridge-token'];
+          const supplied = Buffer.from(typeof token === 'string' ? token : '');
+          if (req.socket.remoteAddress !== '127.0.0.1' || req.headers.origin ||
+              supplied.length !== bridgeSecret.length || !timingSafeEqual(supplied, bridgeSecret)) {
+            throw new HttpRouteError(403, 'NOT_AUTHOR', 'Local bridge credentials required');
+          }
+          if (pathname === '/api/bridge/ui/rpc' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const result = await bridge.ui(body);
+            sendJson(req, res, 200, body.action === 'bootstrap' ? { ...result, serverInfo: { version: SERVER_VERSION, dbPath: '',
+              platform: process.platform, uptimeMs: Date.now() - startedAtMs, globalRevision: engine.getGlobalRevision() } } : result);
+            return;
+          }
+          const route = /^\/api\/bridge\/agent\/(attach|state|pending|rpc)$/.exec(pathname);
+          if (!route || method !== (route[1] === 'pending' ? 'GET' : 'POST')) throw new HttpRouteError(404, 'INVALID_ARGUMENT', 'Unknown bridge route');
+          const body = method === 'GET' ? Object.fromEntries(url.searchParams) : await readJsonBody(req);
+          sendJson(req, res, 200, await bridge.agent(route[1], body));
+          return;
+        }
+        if (pathname === '/api/integrations' || pathname.startsWith('/api/integrations/')) {
+          if (!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '') ||
+              !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host ?? '')) {
+            throw new HttpRouteError(403, 'NOT_AUTHOR', 'Local settings only');
+          }
+          if (method === 'GET' && pathname === '/api/integrations') {
+            sendJson(req, res, 200, { integrations: await integrations.scan(url.searchParams.get('refresh') === 'true') });
+            return;
+          }
+          if (method === 'POST' && !req.headers['content-type']?.startsWith('application/json')) throw new HttpRouteError(415, 'INVALID_ARGUMENT', 'Expected application/json');
+          if (method === 'POST' && pathname === '/api/integrations/install') {
+            const { clients } = await readJsonBody(req);
+            if (!Array.isArray(clients) || !clients.length || !clients.every(c => parseClientKind(c) === c && typeof c === 'string')) {
+              throw new HttpRouteError(400, 'INVALID_ARGUMENT', 'Select valid clients');
+            }
+            sendJson(req, res, 200, { results: await Promise.all([...new Set(clients)].map(c => integrations.change(c, 'install'))) });
+            return;
+          }
+          const client = parseClientKind(/^\/api\/integrations\/([^/]+)\/uninstall$/.exec(pathname)?.[1]);
+          if (method === 'POST' && client) {
+            sendJson(req, res, 200, await integrations.change(client, 'uninstall'));
+            return;
+          }
+        }
         // GET /api/bootstrap (atomic snapshot + revision watermark in 1 SQLite read tx)
         if (method === 'GET' && pathname === '/api/bootstrap') {
           const requestedRunId = url.searchParams.get('runId') ?? undefined;
@@ -723,6 +812,7 @@ export function createHttpServer(
             activeRunDetail: snap.activeRunDetail,
             projection: snap.projection,
             standaloneSessions: snap.standaloneSessions,
+            liveActivities: options.liveActivity?.listSnapshot() ?? [],
             serverInfo: {
               dbPath,
               uptimeMs: Date.now() - startedAtMs,
@@ -1053,6 +1143,7 @@ export function createHttpServer(
           const body = await readJsonBody(req);
           const updated = engine.updateRun(runId, body);
           if (updated.run.status === 'paused' || updated.run.status === 'archived') {
+            options.liveActivity?.clearRun(runId);
             await options.onStopRun?.(runId);
           }
           sendJson(req, res, 200, updated);
@@ -1060,6 +1151,7 @@ export function createHttpServer(
         }
         if (runDetailMatch && method === 'DELETE') {
           const runId = decodeURIComponent(runDetailMatch[1]);
+          options.liveActivity?.clearRun(runId);
           await options.onStopRun?.(runId);
           sendJson(req, res, 200, await deleteWithMirrors(() => engine.deleteRun(runId)));
           return;
@@ -1347,12 +1439,14 @@ export function createHttpServer(
         server.once('listening', onListening);
         server.listen(boundPort, host);
       }),
-    close: () =>
-      new Promise((resolve) => {
+    close: async () => {
+      await ownedMirror?.close();
+      return new Promise<void>((resolve) => {
         clearInterval(keepaliveTimer);
         clearInterval(walPollTimer);
         clearInterval(inboxTimer);
         unsubscribeEngine();
+        unsubscribeLiveActivity?.();
         for (const entry of sseClients) {
           try {
             entry.res.end();
@@ -1367,6 +1461,7 @@ export function createHttpServer(
         }
         server.closeAllConnections?.();
         server.close(() => resolve());
-      }),
+      });
+    },
   };
 }

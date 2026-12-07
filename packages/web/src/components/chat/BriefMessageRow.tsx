@@ -368,7 +368,9 @@ export function BriefMessageRow({
                     {hasAttachments && (
                       <div className="pl-2">
                         <AttachmentGallery
+                          key={`${runDetail.run.runId}:${post.seq}`}
                           runId={runDetail.run.runId}
+                          postSeq={post.seq}
                           attachments={post.attachments}
                           reducedMotion={reducedMotion}
                         />
@@ -649,7 +651,9 @@ export function BriefMessageRow({
                                 }
                               >
                                 <AttachmentGallery
+                                  key={`${runDetail.run.runId}:${post.seq}`}
                                   runId={runDetail.run.runId}
+                                  postSeq={post.seq}
                                   attachments={post.attachments}
                                   isOnPrimaryContainer={isUserPost}
                                   reducedMotion={reducedMotion}

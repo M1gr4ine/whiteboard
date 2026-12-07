@@ -378,3 +378,54 @@ test('rehydrateIdleSessions lets a completed run wake its previously bound idle 
     engine2.close();
   }
 });
+
+test('a new post arriving during an unread review turn triggers another review when the prior pullAckToken is acknowledged', async t => {
+  const { start, engine, driver, errors } = await fixture(t);
+  const runId = start('Concurrent updates during review');
+  await waitUntil(() => engine.store.getMember(runId, 'backend')!.lastPulledSeq === 1);
+
+  engine.post({ runId, text: 'first concurrent update' });
+  driver.turns[0].finish(output('first try', { action: 'post', statusTag: 'done' }));
+  await waitUntil(() => driver.turns.length === 2);
+  const token1 = /"pullAckToken":"([^"]+)"/.exec(driver.turns[1].request.prompt)![1];
+  assert.match(driver.turns[1].request.prompt, /first concurrent update/);
+
+  // A second update arrives while the agent is reviewing the first update
+  engine.post({ runId, text: 'second update during review' });
+  driver.turns[1].finish(output('reviewed first', { action: 'post', statusTag: 'done', pullAckToken: token1 }));
+  await waitUntil(() => driver.turns.length === 3);
+  const token2 = /"pullAckToken":"([^"]+)"/.exec(driver.turns[2].request.prompt)![1];
+  assert.notEqual(token2, token1);
+  assert.match(driver.turns[2].request.prompt, /second update during review/);
+  assert.doesNotMatch(driver.turns[2].request.prompt, /first concurrent update/);
+
+  driver.turns[2].finish(output('reviewed second', { action: 'post', statusTag: 'done', pullAckToken: token2 }));
+  await waitUntil(() => engine.store.listPosts(runId).some(p => p.body === 'reviewed second'));
+  assert.deepEqual(errors, []);
+});
+
+test('Swarm initial prompts instruct coordinator to triage/veto review feedback and instruct reviewer to report only to coordinator', async t => {
+  const { cwd, engine, driver, errors } = await fixture(t);
+  const runId = engine.startRun({
+    title: 'Swarm review triage prompts',
+    requirement: 'Verify coordinator audit gate',
+    project: cwd,
+    presetId: 'swarm-auto',
+    rolesOverride: {
+      'tech-lead': { client: 'codex', model: 'mock' },
+      reviewer: { client: 'codex', model: 'mock', sandboxMode: 'read-only' },
+    },
+  }).run.runId;
+  await waitUntil(() => driver.turns.length === 1);
+  const leadPrompt = driver.turns[0].request.prompt;
+  assert.match(leadPrompt, /独立审核/);
+  assert.match(leadPrompt, /有权直接驳回/);
+
+  driver.turns[0].finish(output('@reviewer 请审查交付结果', { action: 'post', kind: 'note', mentions: ['@reviewer'] }));
+  await waitUntil(() => driver.turns.length === 2);
+  const reviewerPrompt = driver.turns[1].request.prompt;
+  assert.match(reviewerPrompt, /一律直接汇报给主导人 @tech-lead/);
+  assert.match(reviewerPrompt, /阻断项/);
+  assert.match(reviewerPrompt, /非阻断备注/);
+  assert.deepEqual(errors, []);
+});

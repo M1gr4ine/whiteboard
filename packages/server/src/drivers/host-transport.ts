@@ -1,15 +1,17 @@
 import { setImmediate as nextEventLoop } from 'node:timers/promises';
-import { isPostAddressedToRole, type BoardEngine, type DoorbellDeliveryPayload as Delivery, type DoorbellTransport, type SpawnResult } from '@whiteboard/engine';
+import { isPostAddressedToRole, isSwarmReviewRole, type BoardEngine, type DoorbellDeliveryPayload as Delivery, type DoorbellTransport, type SpawnResult } from '@whiteboard/engine';
 import type { BoardPost, ClientKind, ProviderCapability, RecoverRunResponse, RoleProfile } from '@whiteboard/protocol';
 import { resolveDriverAttachments } from '../attachments.js';
+import { LiveActivityHub } from './live-activity.js';
 import { renderBoardPost, WorkspaceBoardMirror, type MirrorSnapshot } from './mirror.js';
 import { parseAgentTurnOutput } from './receipt.js';
-import type { AgentDriver, DriverTurnCompletion, DriverTurnRequest } from './types.js';
+import type { AgentDriver, DriverProgressEvent, DriverTurnCompletion, DriverTurnRequest } from './types.js';
 
 type Slot = { eventId?: string; runId: string; client: ClientKind; sessionId?: string; accepted: Promise<SpawnResult> };
 
 export interface HostTransportOptions {
   drivers: AgentDriver[];
+  liveActivity?: LiveActivityHub;
   onError?: (error: Error) => void;
 }
 
@@ -55,21 +57,28 @@ function initialPrompt(p: Delivery, snapshot: MirrorSnapshot, roleProfiles: Role
           'Swarm 智能编排规则：',
           '1. 直接点名负责岗位派工，并说明交给哪位下游同事。需要并发时可点名同岗位的独立编号实例（-1 至 -6）；为各可写实例指定互不重叠的文件。用 #帖号引用结论。',
           '2. 每次拆解或推进任务时，请在正文后的 whiteboard-receipt 围栏 JSON 中附带最新的 swarmPlan（含 goal 与 groups 数组，每组含 id/title/ownerRoleIds/status/summary 具体工作内容），看板会实时可视化呈现任务组与消息流转。',
-          '3. 若有专家仍在「工作中」而你只需等待其回报，发一条不含 @ 提及的 kind="note" 即可回到待命，不要提前标记 done。',
-          '4. 仅在所有必要子任务均已核验收敛并可向用户交付时，再在回执输出 {"action":"post","kind":"deliverable","statusTag":"done","swarmPlan":{...}}；遇方向分歧或需用户拍板用 {"action":"ask_user","question":"...","whyAsking":"...","options":[{"id":"a","label":"..."}]}。',
+          '3. 审查与测试（如 @reviewer）的意见和所有 changes-requested 都会先汇总给你裁决，不会直接唤醒研发。你必须结合需求范围与工程性价比独立审核，切忌照单全收：只将真实功能缺陷、契约破坏、数据/安全风险或核心回归失败派发给研发修复；对脱离真实场景的极端假想边界、过度防御性代码或高负载下的偶发计时抖动，你有权直接驳回或在交付中记录为后续项并放行。同一任务返工超过 2 轮仍只剩次要边缘问题时，应主动收口交付或用 ask_user 请用户拍板，避免陷入无限拉锯。',
+          '4. 若有专家仍在「工作中」而你只需等待其回报，发一条不含 @ 提及的 kind="note" 即可回到待命，不要提前标记 done。',
+          '5. 仅在所有必要子任务均已核验收敛并可向用户交付时，再在回执输出 {"action":"post","kind":"deliverable","statusTag":"done","swarmPlan":{...}}；遇方向分歧或需用户拍板用 {"action":"ask_user","question":"...","whyAsking":"...","options":[{"id":"a","label":"..."}]}。',
         ].join('\n'),
       ].join('\n\n');
     }
 
     const myMember = detail.members.find(m => m.roleId === p.roleId)!;
     const myProf = profileMap.get(myMember.templateRoleId ?? p.roleId);
+    const isReviewRole = isSwarmReviewRole(p.roleId, myMember);
+    const collabRule = isReviewRole
+      ? `你的所有审查与测试结论一律直接汇报给主导人 @${coordinator}（系统会强制只路由给 @${coordinator} 裁决，请勿在正文或 mentions 中直接 @ 其他研发岗位触发返工）。请严格区分「阻断项」（真实功能缺陷、契约破坏、数据/安全风险、核心回归失败）与「非阻断备注」（极端假想边界、过度防御性建议、高负载下的毫秒级计时抖动），不要用极端假设或偶发环境抖动阻断放行。`
+      : `完成主导人或同事指派给 @${p.roleId} 的工作。常规资料交接或单点核查可直接 @对应同事并用 #帖号引用依据；但提出代码审查意见、测试不通过或要求返工（changes-requested）时，一律汇报给 @${coordinator} 裁决。遇阻塞、最终交付或没有下一位接手人时，汇报给 @${coordinator}。`;
     return [
       `你是 Whiteboard Swarm 团队中的 @${p.roleId}（${myProf?.title ?? p.roleId}），主导人为 @${coordinator}，工作区为 ${p.workspaceCwd}。`,
       myProf?.responsibilities ? `你的擅长与职责：${myProf.responsibilities}` : '',
       `团队成员：${detail.members.map(m => '@' + m.roleId).join(' ')}。可在工作期间读取最新镜像 ${snapshot.file}，请勿自行修改镜像。`,
       ...agySandboxNote,
-      `完成主导人或同事指派给 @${p.roleId} 的工作。需要交接、核查或返工时，直接 @对应同事，并用 #帖号引用依据。遇阻塞、最终交付或没有下一位接手人时，汇报给 @${coordinator}。`,
-      '正文后以 whiteboard-receipt 围栏代码块提交 JSON。完成用 {"action":"post","kind":"deliverable","statusTag":"done"}；交接或询问用 kind="note" 并在 mentions 中指定接收岗位；审查通过用 approved，需修订用 changes-requested，需用户拍板用 ask_user。',
+      collabRule,
+      isReviewRole
+        ? `正文后以 whiteboard-receipt 围栏代码块提交 JSON。审查/验收通过用 {"action":"post","kind":"deliverable","statusTag":"approved","mentions":["@${coordinator}"]}；发现真实阻断问题需主导人裁决返工用 {"action":"post","kind":"deliverable","statusTag":"changes-requested","mentions":["@${coordinator}"]}；阶段性汇报用 kind="note" 且仅提及 @${coordinator}；需用户拍板用 ask_user。`
+        : '正文后以 whiteboard-receipt 围栏代码块提交 JSON。完成用 {"action":"post","kind":"deliverable","statusTag":"done"}；交接或询问用 kind="note" 并在 mentions 中指定接收岗位；审查通过用 approved，需修订用 changes-requested，需用户拍板用 ask_user。',
     ].filter(Boolean).join('\n\n');
   }
 
@@ -96,6 +105,7 @@ async function turnInput(delivery: Delivery, introduction: string[], posts: Boar
 
 export class HostAgentTransport implements DoorbellTransport {
   readonly mirror: WorkspaceBoardMirror;
+  readonly liveActivity: LiveActivityHub;
   private readonly drivers: Map<ClientKind, AgentDriver>;
   private readonly slots = new Map<string, Slot>();
   private readonly running = new Set<Promise<void>>();
@@ -106,13 +116,14 @@ export class HostAgentTransport implements DoorbellTransport {
     this.onError = options.onError ?? (err => process.emitWarning(err));
     this.drivers = new Map(options.drivers.map(driver => [driver.client, driver]));
     this.mirror = new WorkspaceBoardMirror(engine, this.onError);
+    this.liveActivity = options.liveActivity ?? new LiveActivityHub();
   }
 
   private hostedBindings(runId?: string) {
     const members = runId ? this.engine.store.listMembers(runId) : this.engine.store.listAllBoundMembers();
     return members.flatMap(member => {
       // A matching CLI prefix can also belong to an independently bound MCP session.
-      if (member.materialization !== 'bound' || !member.spawnRequestId || !this.drivers.has(member.effectiveClient) ||
+      if (member.executionMode === 'external' || member.materialization !== 'bound' || !member.spawnRequestId || !this.drivers.has(member.effectiveClient) ||
           !member.participantKey?.startsWith(`${member.effectiveClient}:`) || this.engine.store.isDemoRun(member.runId)) return [];
       return [{ runId: member.runId, roleId: member.roleId, participantKey: member.participantKey }];
     });
@@ -169,6 +180,7 @@ export class HostAgentTransport implements DoorbellTransport {
     }
     // Register the slot before launch records the session ID, including on resume.
     const accepted = Promise.resolve().then(() => this.launch(key, p)).catch(error => {
+      this.liveActivity.clear(p.runId, p.roleId);
       this.releaseSlot(key, p.runId);
       if (!this.closed) this.onError(new Error(`${p.runId}/@${p.roleId}: ${String(error)}`, { cause: error }));
       throw error;
@@ -178,6 +190,7 @@ export class HostAgentTransport implements DoorbellTransport {
   }
 
   async stopRun(runId: string): Promise<void> {
+    this.liveActivity.clearRun(runId);
     const cancellations: Promise<void>[] = [];
     for (const slot of this.slots.values()) {
       if (slot.runId !== runId || !slot.sessionId) continue;
@@ -190,12 +203,17 @@ export class HostAgentTransport implements DoorbellTransport {
   }
 
   private async launch(key: string, p: Delivery): Promise<SpawnResult> {
+    const binding = this.engine.store.getMember(p.runId, p.roleId);
+    if (!binding || binding.executionMode === 'external' || (!p.isLazySpawn && !binding.spawnRequestId)) {
+      throw new Error('Refusing to launch a session not managed by the Whiteboard host');
+    }
     const driver = this.drivers.get(p.client);
     if (!driver) throw new Error(`No host driver for ${p.client}`);
     const settings = { workspaceCwd: p.workspaceCwd, model: p.model, reasoningEffort: p.reasoningEffort,
       sandboxMode: p.sandboxMode ?? (p.roleId === 'reviewer' || p.roleId === 'fact-checker' ? 'read-only' : 'workspace-write') } as const;
     const prefix = p.client + ':';
     if (!p.isLazySpawn && !p.participantKey?.startsWith(prefix)) throw new Error(`Missing ${p.client} session binding`);
+    this.liveActivity.beginTurn(p.runId, p.roleId, p.workspaceCwd);
     const sessionId = p.isLazySpawn ? await driver.startSession(settings) : p.participantKey!.slice(prefix.length);
     const activeSlot = this.slots.get(key);
     if (activeSlot) activeSlot.sessionId = sessionId;
@@ -210,12 +228,13 @@ export class HostAgentTransport implements DoorbellTransport {
     const pointReads = new Set(member.pointPulledSeqs);
     const authors = new Map(snapshot.detail.posts.map(post => [post.seq, post.authorRole]));
     const enrolled = new Set(members.map(m => m.roleId));
+    const templateByRoleId = new Map(members.map(m => [m.roleId, m.templateRoleId ?? null]));
     const sentPosts = snapshot.livePosts.filter(post => {
       if (!p.isLazySpawn && (post.seq <= member.lastPulledSeq || pointReads.has(post.seq))) return false;
       // Pipeline handoffs can wake the next role without an explicit mention, including parallel deliverables.
       const stageHandoff = takesHandoff && post.authorRole !== p.roleId && post.stageEpoch === run.stageEpoch - 1
         && (post.seq === run.stageStartedSeq || post.statusTag === 'done' || post.statusTag === 'approved');
-      return stageHandoff || isPostAddressedToRole(post, p.roleId, coordinator, post.replyToSeq === null ? null : authors.get(post.replyToSeq), enrolled);
+      return stageHandoff || isPostAddressedToRole(post, p.roleId, coordinator, post.replyToSeq === null ? null : authors.get(post.replyToSeq), enrolled, templateByRoleId.get(post.authorRole) ?? null);
     });
     const intro = p.isLazySpawn
       ? initialPrompt(p, snapshot, this.engine.store.listRoleProfiles(true))
@@ -227,7 +246,10 @@ export class HostAgentTransport implements DoorbellTransport {
       ...autoTitleHint,
       `当前阶段：${stage?.title ?? run.status}（epoch ${run.stageEpoch}）`,
       sentPosts.length ? '本轮相关看板消息：' : '当前没有新的相关帖子。请接续本岗位已有任务，所需历史可查阅完整看板。'], sentPosts);
-    const request = { ...settings, sessionId, ...input };
+    const onProgress = (event: DriverProgressEvent) => {
+      this.liveActivity.applyProgress(p.runId, p.roleId, event);
+    };
+    const request: DriverTurnRequest = { ...settings, sessionId, ...input, onProgress };
     const workingActivity = describeWorkingActivity(p, snapshot, sentPosts.at(-1));
     if (this.closed) throw new Error('Host transport is closed');
     const handle = await driver.sendTurn(request);
@@ -246,6 +268,7 @@ export class HostAgentTransport implements DoorbellTransport {
         throw new Error(`Delivery of ${p.eventId ?? key} was not acknowledged`);
       }
       observe('working', workingActivity);
+      this.liveActivity.markThinking(p.runId, p.roleId, workingActivity);
       this.engine.store.withWriteTransaction(() => {
         const seqs = sentPosts.filter(post => this.engine.store.getPost(p.runId, post.seq)?.globalRevision === post.globalRevision)
           .map(post => post.seq);
@@ -256,16 +279,22 @@ export class HostAgentTransport implements DoorbellTransport {
       if (binding.status === 'rejected') throw binding.reason;
       const runNow = this.engine.store.getRun(p.runId);
       if (!runNow || runNow.status === 'paused' || runNow.status === 'archived') {
+        this.liveActivity.clear(p.runId, p.roleId);
         this.releaseSlot(key, p.runId);
         if (!this.closed) observe('idle', null);
         return;
       }
       if (turn.status === 'rejected') throw turn.reason;
       const tokens = await this.publish(p, request, snapshot.detail.run.stageEpoch, turn.value, driver, caller,
-        effort => observe('working', '正在复核完成前的未读更新', undefined, effort));
+        effort => {
+          this.liveActivity.setReviewing(p.runId, p.roleId);
+          observe('working', '正在复核完成前的未读更新', undefined, effort);
+        });
+      this.liveActivity.clear(p.runId, p.roleId);
       this.releaseSlot(key, p.runId);
       if (!this.closed) observe('idle', null, tokens);
     }).catch(error => {
+      this.liveActivity.clear(p.runId, p.roleId);
       this.releaseSlot(key, p.runId);
       if (this.closed) return;
       const runNow = this.engine.store.getRun(p.runId);
@@ -314,12 +343,16 @@ export class HostAgentTransport implements DoorbellTransport {
       }
       const { kind, statusTag, mentions, replyTo, summary, swarmPlan, sessionTitle } = receipt;
       const text = body.trim() ? body : statusTag ? `已提交 ${statusTag} 回执。` : '已提交回执。';
+      const ackedPrevious = Boolean(reviewedToken && reviewedToken === receipt.pullAckToken);
       const result = this.engine.post({ ...identity, text, kind, statusTag, mentions, replyTo, summary,
         ...(swarmPlan ? { swarmPlan } : {}),
         ...(sessionTitle ? { sessionTitle } : {}),
-        expectedStageEpoch: epoch, pullAckToken: reviewedToken === receipt.pullAckToken ? reviewedToken : undefined }, caller);
+        expectedStageEpoch: epoch, pullAckToken: ackedPrevious ? reviewedToken : undefined }, caller);
       if (result.posted) return turn.tokensTotal;
-      if (result.code !== 'UNREAD_BOARD_UPDATES' || attempt > 0) throw new Error(`${result.code}: ${result.message}`);
+      const canRetryNewUnread =
+        result.code === 'UNREAD_BOARD_UPDATES' &&
+        (attempt === 0 || (ackedPrevious && result.pullAckToken !== reviewedToken && attempt < 3));
+      if (!canRetryNewUnread) throw new Error(`${result.code}: ${result.message}`);
       reviewedToken = result.pullAckToken;
       const input = await turnInput(p, [
         '完成回执尚未入板。请审阅以下更新，按需调整工作并重新输出完整正文和回执。',
@@ -338,6 +371,7 @@ export class HostAgentTransport implements DoorbellTransport {
     await Promise.all([...this.drivers.values()].map(driver => driver.close()));
     await Promise.allSettled(launches);
     await Promise.allSettled(this.running);
+    this.liveActivity.close();
     await this.mirror.close();
   }
 }

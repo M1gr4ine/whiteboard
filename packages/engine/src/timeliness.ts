@@ -10,6 +10,7 @@ import {
   type StoredBoardPost,
   stripStoredPostMeta,
 } from './store.js';
+import { isSwarmCoordinatorGatedPost } from './workflow.js';
 
 export interface SupersedeChainAnalysis {
   bySeq: Map<number, StoredBoardPost>;
@@ -337,20 +338,43 @@ export function isRelevantPostForRole(
   analysis: SupersedeChainAnalysis,
   swarmCoordinatorRoleId?: string | null,
   enrolledRoleIds?: ReadonlySet<string>,
+  authorTemplateRoleId?: string | null,
 ): boolean {
   const replyAuthor = post.replyToSeq === null ? null : analysis.bySeq.get(post.replyToSeq)?.authorRole;
-  return analysis.isLiveLeaf(post) && isPostAddressedToRole(post, roleId, swarmCoordinatorRoleId, replyAuthor, enrolledRoleIds);
+  return (
+    analysis.isLiveLeaf(post) &&
+    isPostAddressedToRole(
+      post,
+      roleId,
+      swarmCoordinatorRoleId,
+      replyAuthor,
+      enrolledRoleIds,
+      authorTemplateRoleId,
+    )
+  );
 }
 
 export function isPostAddressedToRole(
-  post: Pick<BoardPost, 'authorRole' | 'kind' | 'mentions'>,
+  post: Pick<BoardPost, 'authorRole' | 'kind' | 'mentions'> & Partial<Pick<BoardPost, 'statusTag'>>,
   roleId: string,
   swarmCoordinatorRoleId?: string | null,
   replyToAuthorRole?: string | null,
   enrolledRoleIds?: ReadonlySet<string>,
+  authorTemplateRoleId?: string | null,
 ): boolean {
   if (post.authorRole === roleId) {
     return false;
+  }
+  if (
+    swarmCoordinatorRoleId &&
+    isSwarmCoordinatorGatedPost({
+      authorRole: post.authorRole,
+      statusTag: post.statusTag,
+      coordinatorRoleId: swarmCoordinatorRoleId,
+      authorMember: authorTemplateRoleId ? { templateRoleId: authorTemplateRoleId } : null,
+    })
+  ) {
+    return roleId === swarmCoordinatorRoleId;
   }
   if (swarmCoordinatorRoleId && roleId === swarmCoordinatorRoleId) {
     return true;
@@ -379,6 +403,7 @@ export function collectUnreadRelevantPosts(
   const threshold = member.lastPulledSeq;
   const pointSet = new Set(member.pointPulledSeqs);
   const enrolledRoleIds = new Set(members.map(m => m.roleId));
+  const templateByRoleId = new Map(members.map(m => [m.roleId, m.templateRoleId ?? null]));
   const unread: BoardPost[] = [];
 
   for (const post of posts) {
@@ -388,7 +413,7 @@ export function collectUnreadRelevantPosts(
     if (pointSet.has(post.seq)) {
       continue;
     }
-    if (!isRelevantPostForRole(post, member.roleId, analysis, swarmCoordinatorRoleId, enrolledRoleIds)) {
+    if (!isRelevantPostForRole(post, member.roleId, analysis, swarmCoordinatorRoleId, enrolledRoleIds, templateByRoleId.get(post.authorRole) ?? null)) {
       continue;
     }
     const supersedesPulledSeq = analysis.findPulledAncestorSeq(

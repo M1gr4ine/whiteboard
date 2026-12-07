@@ -1,9 +1,20 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import type { ProviderCapability } from '@whiteboard/protocol';
+import type { LiveStepKind, ProviderCapability } from '@whiteboard/protocol';
 import { attachmentPrompt, selectReasoningEffort } from './types.js';
 import type { AgentDriver, DriverSessionRequest, DriverTurnCompletion, DriverTurnHandle, DriverTurnRequest } from './types.js';
+
+type ClaudeContentBlock = {
+  type?: string;
+  thinking?: string;
+  text?: string;
+  id?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+  tool_use_id?: string;
+  is_error?: boolean;
+};
 
 type ClaudeEvent = {
   type: string;
@@ -11,8 +22,32 @@ type ClaudeEvent = {
   session_id?: string;
   result?: string;
   is_error?: boolean;
+  message?: { role?: string; content?: ClaudeContentBlock[] };
+  content?: ClaudeContentBlock[];
   usage?: { input_tokens?: number; output_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };
 };
+
+function classifyClaudeTool(name: string | undefined, input: Record<string, unknown> | undefined): { kind: LiveStepKind; target: string } {
+  const toolName = name?.trim() || 'tool';
+  const lower = toolName.toLowerCase();
+  let kind: LiveStepKind = 'tool';
+  if (['read', 'view', 'notebookread'].includes(lower)) kind = 'read';
+  else if (['grep', 'glob', 'websearch', 'webfetch', 'ls', 'search'].includes(lower)) kind = 'search';
+  else if (['edit', 'write', 'multiedit', 'notebookedit'].includes(lower)) kind = 'edit';
+  else if (['bash', 'killshell'].includes(lower)) kind = 'command';
+
+  const candidate =
+    input?.file_path ??
+    input?.path ??
+    input?.notebook_path ??
+    input?.command ??
+    input?.description ??
+    input?.pattern ??
+    input?.query ??
+    input?.url ??
+    toolName;
+  return { kind, target: typeof candidate === 'string' && candidate.trim() ? candidate : toolName };
+}
 
 export class ClaudeStreamDriver implements AgentDriver {
   readonly client = 'claude' as const;
@@ -113,6 +148,7 @@ export class ClaudeStreamDriver implements AgentDriver {
     let result: DriverTurnCompletion | undefined;
     let failure: Error | undefined;
     let sawResult = false;
+    let stepSeq = 0;
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
     child.stdin.on('error', error => { failure = error; });
     const lines = createInterface({ input: child.stdout });
@@ -127,6 +163,38 @@ export class ClaudeStreamDriver implements AgentDriver {
           return;
         }
         if (event.type === 'system' && event.subtype === 'init') this.newSessions.delete(request.sessionId);
+        if (event.type === 'assistant' && request.onProgress) {
+          const blocks = Array.isArray(event.message?.content)
+            ? event.message!.content!
+            : Array.isArray(event.content)
+              ? event.content!
+              : [];
+          for (const block of blocks) {
+            if (!block || typeof block !== 'object') continue;
+            if (block.type === 'thinking') {
+              const text = block.thinking ?? block.text ?? '';
+              if (text) request.onProgress({ type: 'thought', text });
+            } else if (block.type === 'tool_use') {
+              const { kind, target } = classifyClaudeTool(block.name, block.input);
+              const stepId = typeof block.id === 'string' && block.id ? block.id : `claude-step-${++stepSeq}`;
+              request.onProgress({ type: 'step_started', stepId, kind, target });
+            } else if (block.type === 'text' && block.text?.trim()) {
+              request.onProgress({ type: 'composing' });
+            }
+          }
+        }
+        if (event.type === 'user' && request.onProgress) {
+          const blocks = Array.isArray(event.message?.content)
+            ? event.message!.content!
+            : Array.isArray(event.content)
+              ? event.content!
+              : [];
+          for (const block of blocks) {
+            if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string' && block.tool_use_id) {
+              request.onProgress({ type: 'step_updated', stepId: block.tool_use_id, status: block.is_error ? 'error' : 'done' });
+            }
+          }
+        }
         if (event.type !== 'result') return;
         sawResult = true;
         const previousTokens = this.sessionTokens.get(request.sessionId);

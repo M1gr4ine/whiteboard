@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "whiteboard": {
+      "command": "node",
+      "args": [
+        "./shared/whiteboard-plugin-mcp.mjs",
+        "codex"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "WHITEBOARD_APP_DATA_DIR",
+        "WHITEBOARD_DB_PATH"
+      ]
+    }
+  }
+}

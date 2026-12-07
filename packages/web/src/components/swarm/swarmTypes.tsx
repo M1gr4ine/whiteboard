@@ -16,6 +16,7 @@ import {
 import {
   cleanHumanBriefText,
   extractHumanBrief,
+  getAwaitingExternalSeq,
   getMemberBotActivity,
 } from '../chat/chatUtils';
 
@@ -41,6 +42,8 @@ export interface DerivedThreadGroup {
   ownerRoleIds: string[];
   doneCount: number;
   totalCount: number;
+  /** Optional explicit board filter chip label (e.g. when multiple tasks share the same member) */
+  filterLabel?: string;
 }
 
 export interface SquareBotAvatarProps {
@@ -238,7 +241,9 @@ export function getMemberDotStatus(
   if (member.statusReason?.trim()) return 'error';
   const act = getMemberBotActivity(member, runDetail);
   if (act === 'working') return 'working';
-  if (act === 'waiting') return 'waiting';
+  if (act === 'waiting' || getAwaitingExternalSeq(member) !== null) {
+    return 'waiting';
+  }
   if (act === 'done') return 'done';
   return null;
 }
@@ -278,6 +283,8 @@ export function deriveThreadGroups(
     }
   }
 
+  const memberMap = new Map(members.map((m) => [m.roleId, m]));
+
   if (isSwarm && run.swarmPlan && run.swarmPlan.groups.length > 0) {
     return run.swarmPlan.groups.map((g) => {
       const owners = g.ownerRoleIds.length > 0 ? g.ownerRoleIds : [coordinatorRoleId];
@@ -291,19 +298,34 @@ export function deriveThreadGroups(
         const ownersTouched = owners.some(
           (r) => activeDispatchedRoles.has(r) || doneRoles.has(r),
         );
-        doneCount = ownersDone;
-        if (ownersDone >= total) {
+        if (g.status === 'pending' && !ownersTouched) {
+          effectiveStatus = 'pending';
+          doneCount = 0;
+        } else if (ownersDone >= total && g.status === 'done') {
           effectiveStatus = 'done';
+          doneCount = total;
         } else if (ownersTouched) {
-          effectiveStatus = 'in_progress';
+          effectiveStatus =
+            ownersDone >= total && total === 1 && g.status !== 'done'
+              ? 'in_progress'
+              : ownersDone >= total
+                ? 'done'
+                : 'in_progress';
+          doneCount =
+            effectiveStatus === 'done'
+              ? total
+              : Math.min(Math.max(0, total - 1), ownersDone);
         } else {
           effectiveStatus = 'pending';
+          doneCount = 0;
         }
       } else if (g.status === 'done') {
         doneCount = total;
+      } else if (g.status === 'pending') {
+        doneCount = 0;
       } else {
         doneCount = Math.min(
-          total,
+          Math.max(0, total - 1),
           owners.filter((r) => doneRoles.has(r)).length,
         );
       }
@@ -313,7 +335,11 @@ export function deriveThreadGroups(
         title: g.title,
         summary:
           g.summary ||
-          `由 ${owners.map((r) => getRoleDisplayName(r, roles)).join('、')} 负责推进`,
+          `由 ${owners
+            .map((r) =>
+              getRoleDisplayName(r, roles, memberMap.get(r)?.templateRoleId),
+            )
+            .join('、')} 负责推进`,
         status: effectiveStatus,
         ownerRoleIds: owners,
         doneCount,

@@ -281,7 +281,7 @@ export class DoorbellManager {
       });
       if (change) this.emit(change);
 
-      if (!isVerifiedIdle(state)) {
+      if (member.executionMode === 'external' || !isVerifiedIdle(state)) {
         continue;
       }
 
@@ -366,6 +366,7 @@ export class DoorbellManager {
       });
     }) : [];
     for (const change of changes) this.emit(change);
+    for (const change of this.store.retireDeadExternalNotices(now, runId, roleId)) this.emit(change);
     return this.store.listReadyOutbox(this.now(), runId, roleId).map(record => {
       const result = this.dispatchOutboxRecord(record);
       if (result.status === 'hold_confirm' || result.status === 'turn_budget_exceeded') {
@@ -391,15 +392,19 @@ export class DoorbellManager {
     const claim = this.store.withWriteTransaction(() => {
       const now = this.now();
       const demo = this.store.isDemoRun(runId);
-      if (!demo && !this.hasHostTransport) return { outcome: {status:'deferred',reason:'host_transport_unavailable'} as DoorbellNotifyOutcome };
-      const token = this.store.leaseOutboxRecord(eventId, now + 60000, now);
-      if (!token) return { outcome: {status:'skipped',reason:'already_leased_or_delivered'} as DoorbellNotifyOutcome };
-      const run = this.store.getRun(runId);
       const member = this.store.getMember(runId,roleId);
+      if (member?.executionMode !== 'external' && !demo && !this.hasHostTransport) return { outcome: {status:'deferred',reason:'host_transport_unavailable'} as DoorbellNotifyOutcome };
+      const unavailable = { outcome: { status: 'skipped', reason: 'already_leased_or_delivered' } as const };
+      const retire = (reason: string) => {
+        const token = this.store.leaseOutboxRecord(eventId, now + 60000, now);
+        if (!token) return unavailable;
+        this.store.markOutboxDelivered(eventId, token, now);
+        return { outcome: { status: 'skipped', reason } as const, change: this.appendRunChange(runId, now) };
+      };
+      const run = this.store.getRun(runId);
       if (!run || !member || run.status === 'completed' || run.status === 'archived' ||
           (record.kind !== 'manual_retry' && ((record.kind !== 'edit_redelivery' && member.doorbellSeq >= targetSeq) || member.lastPulledSeq >= targetSeq || member.pointPulledSeqs.includes(targetSeq)))) {
-        this.store.markOutboxDelivered(eventId,token,now);
-        return {outcome:{status:'skipped',reason:'already_handled_or_terminal'} as DoorbellNotifyOutcome, change: this.appendRunChange(runId, now)};
+        return retire('already_handled_or_terminal');
       }
       if (record.kind !== 'manual_retry' && record.kind !== 'decision_resume') {
         const post = this.store.getPost(runId, targetSeq);
@@ -410,24 +415,33 @@ export class DoorbellManager {
                const explicit = post.mentions.filter(m => m.startsWith('@') && roles.has(m.slice(1).toLowerCase()) && m.slice(1).toLowerCase() !== post.authorRole);
                return explicit.length > 0 && !explicit.some(m => m.slice(1).toLowerCase() === roleId);
              })()))) {
-          this.store.markOutboxDelivered(eventId,token,now);
-          return {outcome:{status:'skipped',reason:'no_longer_targeted'} as DoorbellNotifyOutcome, change: this.appendRunChange(runId, now)};
+          return retire('no_longer_targeted');
         }
       }
-      const defer = (outcome:DoorbellNotifyOutcome) => {
-        this.store.releaseOutboxLease(eventId,token,now);
-        return {outcome};
-      };
-      if (run.status !== 'running') return defer({status:'deferred',reason:run.status});
-      const activeDelivery = this.store.db.prepare("SELECT 1 FROM board_doorbell_outbox WHERE run_id=? AND role_id=? AND event_id<>? AND status='leased' AND lease_until_ms>? LIMIT 1")
-        .get(runId,roleId,eventId,now);
-      if (activeDelivery) return defer({status:'deferred',reason:'delivery_in_flight'});
+      if (member.executionMode === 'external') {
+        const token = this.store.leaseOutboxRecord(eventId, now + 60000, now);
+        if (!token) return unavailable;
+        this.store.db.prepare(`UPDATE board_doorbell_outbox SET status='awaiting_external', lease_until_ms=NULL, lease_token=NULL
+          WHERE event_id=? AND lease_token=?`).run(eventId, token);
+        const change = this.store.appendChange(runId, {
+          type: 'MemberUpdated', runId, timestampMs: now, globalRevision: this.store.nextGlobalRevision(),
+          member: stripStoredMemberMeta(this.store.getMember(runId, roleId)!),
+        }, now);
+        return { outcome: { status: 'deferred', reason: 'awaiting_external' } as DoorbellNotifyOutcome, change };
+      }
+      if (run.status !== 'running') return { outcome: { status: 'deferred', reason: run.status } as const };
       const spawn = member.materialization === 'standby' || (member.materialization === 'spawning' && !member.participantKey);
       const observed = member.participantKey ? (demo ? this.observedSessions.get(`${runId}/${member.participantKey}`) : undefined) ??
         this.observedSessions.get(member.participantKey) : undefined;
       if (!spawn && (!member.participantKey || member.sessionState !== 'idle' || !isVerifiedIdle(observed))) {
-        return defer({status:'deferred',reason:'requires_verified_idle'});
+        return { outcome: { status: 'deferred', reason: 'requires_verified_idle' } as const };
       }
+      const token = this.store.leaseOutboxRecord(eventId, now + 60000, now);
+      if (!token) return unavailable;
+      const defer = (outcome:DoorbellNotifyOutcome) => {
+        this.store.releaseOutboxLease(eventId,token,now);
+        return {outcome};
+      };
       const provider = this.providers.get(member.effectiveClient);
       if (provider && provider.available === false) {
         return defer({status:'deferred',reason:'provider_unavailable'});
@@ -462,7 +476,7 @@ export class DoorbellManager {
       };
       return {token, payload, demo, change: this.appendRunChange(runId, now)};
     });
-    if (claim.change) this.emit(claim.change);
+    if ('change' in claim && claim.change) this.emit(claim.change);
     if (claim.outcome) return claim.outcome;
     const {token, payload} = claim;
     const requeue = () => {

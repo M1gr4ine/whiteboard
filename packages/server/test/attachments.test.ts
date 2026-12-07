@@ -68,9 +68,12 @@ test('workspace listing honors git ignores, internal directories, symlinks and t
     assert.deepEqual(files.map(file => file.path).sort(), ['tracked.txt', 'untracked.txt']);
     await writeFile(path.join(cwd, 'later.txt'), 'later');
     assert.deepEqual(await listWorkspaceFiles(cwd, 'later', 100), []);
-    const now = Date.now();
-    t.mock.method(Date, 'now', () => now + 5001);
+    let now = Date.now() + 5001;
+    t.mock.method(Date, 'now', () => now);
     assert.deepEqual(await listWorkspaceFiles(cwd, 'later', 100), [{ path: 'later.txt', name: 'later.txt' }]);
+    await writeFile(path.join(cwd, '.git/index'), 'invalid index');
+    now += 5001;
+    await assert.rejects(listWorkspaceFiles(cwd, 'ignored.txt', 100), /index/);
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 

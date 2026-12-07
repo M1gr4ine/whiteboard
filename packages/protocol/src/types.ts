@@ -20,6 +20,7 @@ export type ClientKind =
 
 export type OriginSurface =
   | `mcp:${ClientKind}`
+  | `plugin:${ClientKind}`
   | 'hub_sheet'
   | 'inspect_clip'
   | `trigger:${string}`
@@ -28,6 +29,7 @@ export type OriginSurface =
 
 export type DecisionSurface =
   | 'hub'
+  | 'embed'
   | 'hud'
   | 'bridge:feishu'
   | 'mcp'
@@ -102,6 +104,41 @@ export interface SwarmPlan {
 }
 
 export type SessionRunState = 'idle' | 'working' | 'unverified' | 'offline';
+export type MemberExecutionMode = 'host' | 'external';
+export type MemberModelSource = 'explicit' | 'host_hook' | 'host_transcript' | 'host_auto' | 'host_unreported';
+export type DoorbellOutboxStatus = 'pending' | 'leased' | 'awaiting_external' | 'delivered' | 'failed';
+
+export type IntegrationSupportTier = 'full' | 'skill_only' | 'roadmap' | 'unsupported';
+export type IntegrationInstallStatus = 'not_installed' | 'installed' | 'outdated' | 'partial' | 'unsupported';
+
+export interface AgentIntegrationCapabilities {
+  skill: boolean;
+  sidePanel: boolean;
+  autoModelDetect: boolean;
+  hooks: boolean;
+}
+
+export interface AgentIntegrationStatus {
+  client: ClientKind;
+  displayName: string;
+  cliAvailable: boolean;
+  configDirDetected: boolean;
+  detectedPath: string | null;
+  cliVersion: string | null;
+  supportTier: IntegrationSupportTier;
+  capabilities: AgentIntegrationCapabilities;
+  installStatus: IntegrationInstallStatus;
+  installedVersion: string | null;
+  bundledVersion: string | null;
+  targetPaths: string[];
+  /** null when the host has not reported the current session or trust state. */
+  loadedInSession: boolean | null;
+  hooksTrusted: boolean | null;
+  requiresHostRestart: boolean;
+  requiresUserTrustConfirm: boolean;
+  postInstallSteps: string[];
+  notice: string | null;
+}
 
 export interface WorkflowStage {
   id: string;
@@ -333,6 +370,10 @@ export interface BoardPost {
 }
 
 export interface BoardRunMember {
+  executionMode?: MemberExecutionMode;
+  modelSource?: MemberModelSource | null;
+  /** Highest outbox sequence still awaiting a pull by the external session. */
+  awaitingExternalSeq?: number | null;
   templateRoleId?: string | null;
   effectiveSandboxMode?: SandboxMode | null;
   effectiveReasoningEffort?: ReasoningEffort | null;
@@ -437,6 +478,7 @@ export interface RunSummaryCard {
   stageIndex: number;
   stageCount: number;
   activeRoleIds: string[];
+  workingRoleIds?: string[];
   completedRoleIds: string[];
   autonomousWakesSinceUser: number;
   maxAutonomousTurns: number;
@@ -643,3 +685,31 @@ export type BoardDeltaEvent =
       reason: 'demo_reset' | 'external_wal_sync' | 'reconnect';
       projection?: BoardSnapshotProjection;
     });
+
+export type LiveStepKind = 'read' | 'search' | 'edit' | 'command' | 'tool';
+export type LiveStepStatus = 'running' | 'done' | 'error';
+export type MemberLivePhase = 'spawning' | 'thinking' | 'tool' | 'composing';
+
+export interface MemberLiveStep {
+  id: string;
+  kind: LiveStepKind;
+  label: string;
+  target: string;
+  status: LiveStepStatus;
+  updatedAtMs: number;
+}
+
+export interface MemberLiveActivity {
+  runId: string;
+  roleId: string;
+  startedAtMs: number;
+  updatedAtMs: number;
+  phase: MemberLivePhase;
+  thoughtLine: string;
+  steps: MemberLiveStep[];
+  totalSteps: number;
+}
+
+export type LiveActivitySseEvent =
+  | { type: 'upsert'; activity: MemberLiveActivity }
+  | { type: 'clear'; runId: string; roleId: string };

@@ -90,8 +90,8 @@ test('pipeline recovery wakes only the unfinished role of the current parallel s
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ transport });
   t.after(() => engine.close());
-  const { run } = engine.startRun({ title: 'parallel recovery', requirement: 'test', presetId: 'parallel-feature', bindCallerAs: 'architect' }, { participantKey: 'codex:arch' });
-  const design = engine.post({ runId: run.runId, asRoleId: 'architect', text: 'design done', statusTag: 'done', expectedStageEpoch: 1, callId: 'recovery-design' });
+  const { run } = engine.startRun({ title: 'parallel recovery', requirement: 'test', presetId: 'parallel-feature', bindCallerAs: 'tech-lead' }, { participantKey: 'codex:lead' });
+  const design = engine.post({ runId: run.runId, asRoleId: 'tech-lead', text: 'design done', statusTag: 'done', expectedStageEpoch: 1, callId: 'recovery-design' });
   assert.ok(design.posted && design.stageAdvanced?.toStageId === 'parallel-build');
   engine.read({ runId: run.runId, asRoleId: 'backend' });
   const backendDone = engine.post({ runId: run.runId, asRoleId: 'backend', text: 'backend done', statusTag: 'done', expectedStageEpoch: 2, callId: 'recovery-backend' });

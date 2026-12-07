@@ -19,7 +19,7 @@ export async function collectProviderUsage(): Promise<UsageByClient> {
 
 function quota(window?: QuotaWindowInfo) {
   return window && {
-    left: Math.max(0, Math.min(100, window.leftPercent)),
+    left: Math.round(Math.max(0, Math.min(100, window.leftPercent))),
     resetsAt: window.resetsAt ?? '',
     windowLabel: window.shortLabel ?? window.label,
   };

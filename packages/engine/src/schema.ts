@@ -161,6 +161,8 @@ CREATE TABLE IF NOT EXISTS board_doorbell_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_board_doorbell_outbox_pending
     ON board_doorbell_outbox(status, run_id, created_at_ms ASC);
+CREATE INDEX IF NOT EXISTS idx_outbox_awaiting_external
+    ON board_doorbell_outbox(run_id, role_id, target_seq) WHERE status = 'awaiting_external';
 
 CREATE TABLE IF NOT EXISTS board_demo_runs (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES board_runs(run_id) ON DELETE CASCADE
@@ -246,6 +248,13 @@ export function initDatabase(dbPath: string): DatabaseSync {
 
     if (!roleCols.has('reasoning_effort')) db.exec('ALTER TABLE board_role_profiles ADD COLUMN reasoning_effort TEXT');
     const memberCols = new Set((db.prepare('PRAGMA table_info(board_run_members)').all() as {name: string}[]).map(c => c.name));
+    if (!memberCols.has('execution_mode')) {
+      db.exec(`ALTER TABLE board_run_members ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'host'`);
+      db.exec(`UPDATE board_run_members SET execution_mode = 'external'
+        WHERE materialization = 'bound' AND participant_key IS NOT NULL AND spawn_request_id IS NULL
+          AND run_id NOT IN (SELECT run_id FROM board_demo_runs)`);
+    }
+    if (!memberCols.has('model_source')) db.exec('ALTER TABLE board_run_members ADD COLUMN model_source TEXT');
     if (!memberCols.has('effective_reasoning_effort')) db.exec('ALTER TABLE board_run_members ADD COLUMN effective_reasoning_effort TEXT');
     if (!memberCols.has('applied_reasoning_effort')) db.exec('ALTER TABLE board_run_members ADD COLUMN applied_reasoning_effort TEXT');
     if (!memberCols.has('effective_sandbox_mode')) db.exec('ALTER TABLE board_run_members ADD COLUMN effective_sandbox_mode TEXT');
@@ -259,10 +268,10 @@ export function initDatabase(dbPath: string): DatabaseSync {
 
     const insertRole = db.prepare(`
       INSERT OR IGNORE INTO board_role_profiles (
-        role_id, title, responsibilities, client, model,
+        role_id, title, responsibilities, client, model, reasoning_effort,
         codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, accent_color,
         avatar_url, builtin
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     for (const role of DEFAULT_ROLE_PROFILES) {
@@ -272,6 +281,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
         role.responsibilities,
         role.client,
         role.model,
+        role.reasoningEffort ?? null,
         role.codexLaunchMode,
         role.workspaceMode,
         role.sandboxMode ?? (role.roleId === 'reviewer' || role.roleId === 'fact-checker' ? 'read-only' : 'workspace-write'),
@@ -347,6 +357,98 @@ export function initDatabase(dbPath: string): DatabaseSync {
         ...(row.coordinator_role_id ? {coordinatorRoleId: String(row.coordinator_role_id)} : {}),
         ...(row.include_all_enabled_roles ? {includeAllEnabledRoles: true} : {}),
         maxAutonomousTurns: row.max_autonomous_turns, stages: JSON.parse(String(row.stages_json))}), String(row.run_id));
+    }
+
+    const migratedMergedRoles = db.prepare("SELECT value FROM board_meta WHERE key = 'migrated_merged_default_roles_v1'").get();
+    if (!migratedMergedRoles) {
+      const removedRoleIds = (
+        db.prepare(`SELECT role_id FROM board_role_profiles WHERE builtin = 1 AND role_id IN ('architect', 'fact-checker', 'qa')`).all() as { role_id: string }[]
+      ).map(r => r.role_id);
+
+      if (removedRoleIds.length > 0) {
+        db.prepare(`DELETE FROM board_role_profiles WHERE builtin = 1 AND role_id IN ('architect', 'fact-checker', 'qa')`).run();
+
+        const leadDef = DEFAULT_ROLE_PROFILES.find(r => r.roleId === 'tech-lead');
+        if (leadDef) {
+          db.prepare(`
+            UPDATE board_role_profiles
+            SET title = ?, responsibilities = ?, client = ?, model = ?, reasoning_effort = ?, sort_order = ?
+            WHERE role_id = 'tech-lead' AND builtin = 1
+          `).run(
+            leadDef.title,
+            leadDef.responsibilities,
+            leadDef.client,
+            leadDef.model,
+            leadDef.reasoningEffort ?? null,
+            leadDef.sortOrder,
+          );
+        }
+
+        const reviewerDef = DEFAULT_ROLE_PROFILES.find(r => r.roleId === 'reviewer');
+        if (reviewerDef) {
+          db.prepare(`
+            UPDATE board_role_profiles
+            SET title = ?, responsibilities = ?, sort_order = ?
+            WHERE role_id = 'reviewer' AND builtin = 1
+          `).run(
+            reviewerDef.title,
+            reviewerDef.responsibilities,
+            reviewerDef.sortOrder,
+          );
+        }
+
+        const updateOrder = db.prepare(`UPDATE board_role_profiles SET sort_order = ? WHERE role_id = ? AND builtin = 1`);
+        for (const role of DEFAULT_ROLE_PROFILES) {
+          updateOrder.run(role.sortOrder, role.roleId);
+        }
+
+        const removedSet = new Set(removedRoleIds);
+        const roleRemap: Record<string, string> = {
+          architect: 'tech-lead',
+          'fact-checker': 'reviewer',
+          qa: 'reviewer',
+        };
+        const defaultPresetsById = new Map(DEFAULT_WORKFLOW_PRESETS.map(p => [p.presetId, p]));
+        const allPresets = db.prepare(`SELECT preset_id, builtin, description, coordinator_role_id, stages_json FROM board_workflow_presets`).all() as {
+          preset_id: string;
+          builtin: number;
+          description: string | null;
+          coordinator_role_id: string | null;
+          stages_json: string;
+        }[];
+        const updatePreset = db.prepare(`UPDATE board_workflow_presets SET description = ?, coordinator_role_id = ?, stages_json = ? WHERE preset_id = ?`);
+        for (const row of allPresets) {
+          const stages = JSON.parse(String(row.stages_json)) as { id: string; title: string; description?: string; roleIds: string[]; handoff: string }[];
+          const referencesRemoved =
+            (row.coordinator_role_id !== null && removedSet.has(row.coordinator_role_id)) ||
+            stages.some(stage => stage.roleIds.some(id => removedSet.has(id)));
+          if (!referencesRemoved) continue;
+          const canonical = row.builtin !== 0 ? defaultPresetsById.get(row.preset_id) : undefined;
+          if (canonical) {
+            const preservedCoordinator =
+              row.coordinator_role_id && !removedSet.has(row.coordinator_role_id)
+                ? row.coordinator_role_id
+                : (canonical.coordinatorRoleId ?? null);
+            updatePreset.run(
+              canonical.description ?? row.description,
+              preservedCoordinator,
+              JSON.stringify(canonical.stages),
+              row.preset_id,
+            );
+          } else {
+            const nextCoordinator = row.coordinator_role_id && removedSet.has(row.coordinator_role_id)
+              ? roleRemap[row.coordinator_role_id]
+              : row.coordinator_role_id;
+            const nextStages = stages.map(stage => ({
+              ...stage,
+              roleIds: Array.from(new Set(stage.roleIds.map(id => (removedSet.has(id) ? roleRemap[id] : id)))),
+            }));
+            updatePreset.run(row.description, nextCoordinator, JSON.stringify(nextStages), row.preset_id);
+          }
+        }
+      }
+
+      db.prepare("INSERT OR REPLACE INTO board_meta (key, value) VALUES ('migrated_merged_default_roles_v1', '1')").run();
     }
 
     db.exec('COMMIT');

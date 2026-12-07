@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
-import type { ProviderCapability } from '@whiteboard/protocol';
+import type { LiveStepKind, ProviderCapability } from '@whiteboard/protocol';
 import { StdioRpc } from './rpc.js';
 import { attachmentPrompt, selectReasoningEffort } from './types.js';
-import type { AgentDriver, DriverSessionRequest, DriverTurnCompletion, DriverTurnHandle, DriverTurnRequest } from './types.js';
+import type { AgentDriver, DriverProgressEvent, DriverSessionRequest, DriverTurnCompletion, DriverTurnHandle, DriverTurnRequest } from './types.js';
 
 type Model = { model: string; displayName: string; isDefault: boolean; supportedReasoningEfforts?: (string | { reasoningEffort: string; description?: string })[]; defaultReasoningEffort?: string | null };
 type TurnState = {
@@ -12,10 +12,78 @@ type TurnState = {
   finalText?: string;
   lastUnphasedText?: string;
   tokensTotal?: number;
+  onProgress?: (event: DriverProgressEvent) => void;
+  reasoningByItem: Map<string, string>;
+  commentaryItemIds: Set<string>;
+  commentaryByItem: Map<string, string>;
+  stepCounter: number;
   resolve: (value: DriverTurnCompletion) => void;
   reject: (error: Error) => void;
 };
 type ThreadResponse = { thread: { id: string }; model: string; sandbox: { type: string } };
+
+function inferCodexToolKind(name: string): LiveStepKind {
+  const lower = name.toLowerCase();
+  if (/(?:read|view|get_file|cat)/.test(lower)) return 'read';
+  if (/(?:search|grep|glob|find|list|query)/.test(lower)) return 'search';
+  if (/(?:write|edit|patch|replace|create|delete)/.test(lower)) return 'edit';
+  if (/(?:exec|cmd|command|shell|bash|pwsh|run)/.test(lower)) return 'command';
+  return 'tool';
+}
+
+function extractCodexReasoningText(item: Record<string, unknown>): string {
+  const summary = item.summary;
+  if (typeof summary === 'string') return summary;
+  if (Array.isArray(summary)) {
+    const joined = summary
+      .map((part) => (typeof part === 'string' ? part : typeof (part as { text?: unknown })?.text === 'string' ? (part as { text: string }).text : ''))
+      .filter(Boolean)
+      .join('\n');
+    if (joined) return joined;
+  }
+  if (typeof item.text === 'string') return item.text;
+  if (typeof item.content === 'string') return item.content;
+  return '';
+}
+
+function describeCodexItemStep(
+  item: Record<string, unknown>,
+  state: TurnState,
+): { stepId: string; kind: LiveStepKind; target: string } | null {
+  const type = typeof item.type === 'string' ? item.type : '';
+  const stepId = typeof item.id === 'string' && item.id ? item.id : `codex-step-${++state.stepCounter}`;
+  if (type === 'commandExecution') {
+    const rawCmd = item.command ?? item.cmd ?? item.parsedCmd;
+    const target = Array.isArray(rawCmd)
+      ? rawCmd.map(String).join(' ')
+      : typeof rawCmd === 'string'
+        ? rawCmd
+        : 'command';
+    return { stepId, kind: 'command', target: target || 'command' };
+  }
+  if (type === 'fileChange') {
+    const changes = Array.isArray(item.changes) ? item.changes : [];
+    const paths = changes
+      .map((c) => (c && typeof c === 'object' ? (c as { path?: unknown }).path : undefined))
+      .filter((p): p is string => typeof p === 'string' && p.length > 0);
+    const fallback = typeof item.path === 'string' ? item.path : typeof item.file === 'string' ? item.file : '';
+    const target = paths.length > 0 ? paths.slice(0, 2).join(', ') : fallback || 'file';
+    return { stepId, kind: 'edit', target };
+  }
+  if (type === 'webSearch') {
+    const query = typeof item.query === 'string' && item.query.trim() ? item.query : 'Web search';
+    return { stepId, kind: 'search', target: query };
+  }
+  if (type === 'mcpToolCall') {
+    const tool = typeof item.tool === 'string' ? item.tool : typeof item.name === 'string' ? item.name : 'tool';
+    const args = item.arguments && typeof item.arguments === 'object' ? (item.arguments as Record<string, unknown>) : null;
+    const rawTarget = args?.path ?? args?.file_path ?? args?.AbsolutePath ?? args?.TargetFile ?? args?.query ?? args?.pattern ?? args?.command;
+    const serverPrefix = typeof item.server === 'string' && item.server ? `${item.server}.${tool}` : tool;
+    const target = typeof rawTarget === 'string' && rawTarget.trim() ? rawTarget : serverPrefix;
+    return { stepId, kind: inferCodexToolKind(tool), target };
+  }
+  return null;
+}
 
 function recordCompletedItem(state: TurnState, item: { type: string; phase?: string | null; text?: string }) {
   if (item.type !== 'agentMessage' || typeof item.text !== 'string') return;
@@ -25,7 +93,7 @@ function recordCompletedItem(state: TurnState, item: { type: string; phase?: str
 
 let cachedWindowsAppxCodex: string | null | undefined;
 
-function findCodex(env: NodeJS.ProcessEnv = process.env): string {
+export function findCodex(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.WHITEBOARD_CODEX_BIN?.trim();
   if (explicit && existsSync(explicit)) return explicit;
 
@@ -151,8 +219,73 @@ export class CodexAppServerDriver implements AgentDriver {
     if (!state) return;
     if (state.turnId && params.turnId && state.turnId !== params.turnId) return;
     if (method === 'turn/started') state.turnId = params.turn.id;
-    if (method === 'item/completed') {
+    if (method === 'item/started' && params?.item && typeof params.item === 'object') {
+      const item = params.item as Record<string, unknown>;
+      if (item.type === 'reasoning') {
+        const id = typeof item.id === 'string' ? item.id : '__default__';
+        const initial = extractCodexReasoningText(item);
+        state.reasoningByItem.set(id, initial);
+        if (initial) state.onProgress?.({ type: 'thought', text: initial });
+      } else if (item.type === 'agentMessage') {
+        if (item.phase === 'commentary' && typeof item.id === 'string') {
+          state.commentaryItemIds.add(item.id);
+          state.commentaryByItem.set(item.id, '');
+        } else if (item.phase === 'final_answer') {
+          state.onProgress?.({ type: 'composing' });
+        }
+      } else {
+        const step = describeCodexItemStep(item, state);
+        if (step) state.onProgress?.({ type: 'step_started', ...step });
+      }
+    } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      const id = typeof params?.itemId === 'string' ? params.itemId : '__default__';
+      const delta = typeof params?.delta === 'string' ? params.delta : typeof params?.text === 'string' ? params.text : '';
+      if (delta) {
+        const next = (state.reasoningByItem.get(id) ?? '') + delta;
+        state.reasoningByItem.set(id, next);
+        state.onProgress?.({ type: 'thought', text: next });
+      }
+    } else if (method === 'item/agentMessage/delta') {
+      const id = typeof params?.itemId === 'string' ? params.itemId : '';
+      const delta = typeof params?.delta === 'string' ? params.delta : typeof params?.text === 'string' ? params.text : '';
+      if (id && state.commentaryItemIds.has(id)) {
+        const next = (state.commentaryByItem.get(id) ?? '') + delta;
+        state.commentaryByItem.set(id, next);
+        state.onProgress?.({ type: 'thought', text: next });
+      } else {
+        state.onProgress?.({ type: 'composing' });
+      }
+    } else if (method === 'item/completed') {
       recordCompletedItem(state, params.item);
+      const item = params?.item as Record<string, unknown> | undefined;
+      if (item && typeof item === 'object') {
+        if (item.type === 'reasoning') {
+          const text = extractCodexReasoningText(item);
+          if (text) state.onProgress?.({ type: 'thought', text });
+        } else if (item.type === 'agentMessage') {
+          if (item.phase === 'commentary' && typeof item.text === 'string') {
+            state.onProgress?.({ type: 'thought', text: item.text });
+          } else if (item.phase === 'final_answer') {
+            state.onProgress?.({ type: 'composing' });
+          }
+        } else {
+          const step = describeCodexItemStep(item, state);
+          if (step) {
+            const failed =
+              item.status === 'failed' ||
+              item.status === 'declined' ||
+              item.status === 'error' ||
+              (typeof item.exitCode === 'number' && item.exitCode !== 0);
+            state.onProgress?.({
+              type: 'step_updated',
+              stepId: step.stepId,
+              kind: step.kind,
+              target: step.target,
+              status: failed ? 'error' : 'done',
+            });
+          }
+        }
+      }
     } else if (method === 'thread/tokenUsage/updated') {
       state.tokensTotal = params.tokenUsage.total.totalTokens;
     } else if (method === 'turn/completed') {
@@ -292,7 +425,17 @@ export class CodexAppServerDriver implements AgentDriver {
     const effort = selectReasoningEffort(request.reasoningEffort, model?.supportedReasoningEfforts?.map(item => typeof item === 'string' ? item : item.reasoningEffort) ?? []);
     if (this.turns.has(request.sessionId)) throw new Error('Codex thread already has an active turn');
     let state!: TurnState;
-    const completion = new Promise<DriverTurnCompletion>((resolve, reject) => { state = { resolve, reject }; });
+    const completion = new Promise<DriverTurnCompletion>((resolve, reject) => {
+      state = {
+        onProgress: request.onProgress,
+        reasoningByItem: new Map(),
+        commentaryItemIds: new Set(),
+        commentaryByItem: new Map(),
+        stepCounter: 0,
+        resolve,
+        reject,
+      };
+    });
     void completion.catch(() => {});
     this.turns.set(request.sessionId, state);
     try {

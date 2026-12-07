@@ -134,3 +134,32 @@ it('migrates legacy runs and preserves their workspace and workflow snapshot acr
     assert.equal(engine.listWorkflows().offeredProjects.find(p=>p.projectId===run.projectId)?.workspaceCwd,run.workspaceCwd);
   } finally { engine.close(); rmSync(dir,{recursive:true,force:true}); }
 });
+
+it('populates RunSummaryCard.workingRoleIds strictly from working or spawning members', () => {
+  const engine = new BoardEngine({ transport: null });
+  try {
+    const { run } = engine.startRun({ title: 'Working check', requirement: 'Check summary', presetId: 'quick-fix' });
+    // Before anyone is spawning or working, activeRoleIds is populated from current stage while workingRoleIds is empty.
+    const initial = engine.listRuns().runs.find((r) => r.runId === run.runId)!;
+    assert.ok(initial.activeRoleIds.length > 0);
+    assert.deepEqual(initial.workingRoleIds, []);
+
+    // Spawning counts as working.
+    engine.store.updateMember(run.runId, 'backend', { materialization: 'spawning', sessionState: 'offline' });
+    let card = engine.listRuns().runs.find((r) => r.runId === run.runId)!;
+    assert.deepEqual(card.workingRoleIds, ['backend']);
+
+    // Bound + working counts; bound + idle does not.
+    engine.store.updateMember(run.runId, 'backend', { materialization: 'bound', sessionState: 'working' });
+    engine.store.updateMember(run.runId, 'reviewer', { materialization: 'bound', sessionState: 'idle' });
+    card = engine.listRuns().runs.find((r) => r.runId === run.runId)!;
+    assert.deepEqual(card.workingRoleIds, ['backend']);
+
+    // Settled back to idle clears workingRoleIds.
+    engine.store.updateMember(run.runId, 'backend', { sessionState: 'idle' });
+    card = engine.listRuns().runs.find((r) => r.runId === run.runId)!;
+    assert.deepEqual(card.workingRoleIds, []);
+  } finally {
+    engine.close();
+  }
+});

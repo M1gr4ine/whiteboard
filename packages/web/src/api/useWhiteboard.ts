@@ -17,6 +17,8 @@ import type {
   DemoAction,
   DemoActionResponse,
   DispatcherSummary,
+  LiveActivitySseEvent,
+  MemberLiveActivity,
   OfferedProject,
   ProviderCapability,
   RoleProfile,
@@ -28,8 +30,20 @@ import type {
   WorkflowStage,
 } from '@whiteboard/protocol';
 import { whiteboardApi } from './client';
+import {
+  defaultHttpTransport,
+  type BoardDataTransport,
+  type EmbedPanelBindingState,
+  type TransportDeltaEvent,
+} from './transport';
 
 export type ConnectionState = 'connecting' | 'live' | 'reconnecting' | 'offline';
+
+export interface UseWhiteboardOptions {
+  transport?: BoardDataTransport;
+  initialRunId?: string | null;
+  disableAutoSelectRun?: boolean;
+}
 
 export type FlightDeltaEvent = Extract<BoardDeltaEvent, { type: 'FlightTriggered' }>;
 export type MemberPulledDeltaEvent = Extract<BoardDeltaEvent, { type: 'MemberPulled' }>;
@@ -86,14 +100,25 @@ export interface WhiteboardState {
   resetNonce: number;
   retractedUndoMap: Record<number, number>;
   recentEvents: BoardDeltaEvent[];
+  liveActivitiesByRun: Record<string, Record<string, MemberLiveActivity>>;
   toast: WhiteboardToast | null;
   busyDemoAction: DemoAction | null;
+  embedBinding: EmbedPanelBindingState | null;
+  isReconnectCatchup: boolean;
 }
 
-export function useWhiteboard() {
+export function useWhiteboard(options?: UseWhiteboardOptions) {
+  const transport = options?.transport ?? defaultHttpTransport;
+  const initialRunId = options?.initialRunId ?? null;
+  const disableAutoSelectRun = Boolean(options?.disableAutoSelectRun);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
+  const [embedBinding, setEmbedBinding] =
+    useState<EmbedPanelBindingState | null>(() =>
+      transport.getBindingState ? transport.getBindingState() : null,
+    );
 
   const [workflows, setWorkflows] = useState<WorkflowPreset[]>([]);
   const [roles, setRoles] = useState<RoleProfile[]>([]);
@@ -106,8 +131,10 @@ export function useWhiteboard() {
   const [standaloneSessions, setStandaloneSessions] = useState<StandaloneSessionInfo[]>([]);
   const [serverInfo, setServerInfo] = useState<BootstrapResponse['serverInfo'] | null>(null);
 
-  const [selectedRunId, setSelectedRunIdState] = useState<string | null>(null);
-  const selectedRunIdRef = useRef<string | null>(null);
+  const [selectedRunId, setSelectedRunIdState] = useState<string | null>(
+    initialRunId,
+  );
+  const selectedRunIdRef = useRef<string | null>(initialRunId);
   const activeRunDetailRef = useRef<RunDetail | null>(null);
   const [bootstrapSettled, setBootstrapSettled] = useState(false);
 
@@ -116,12 +143,19 @@ export function useWhiteboard() {
   }, [activeRunDetail]);
 
   const [flightEvents, setFlightEvents] = useState<FlightDeltaEvent[]>([]);
+  const [isReconnectCatchup, setIsReconnectCatchup] = useState(false);
+  const isReconnectCatchupRef = useRef(false);
+  const wasDisconnectedRef = useRef(false);
+  const reconnectLiveSinceRef = useRef(0);
   const [lastPulledEvent, setLastPulledEvent] = useState<MemberPulledDeltaEvent | null>(null);
   const [lastDecisionRequested, setLastDecisionRequested] =
     useState<DecisionRequestedDeltaEvent | null>(null);
   const [resetNonce, setResetNonce] = useState(0);
   const [retractedByRun, setRetractedByRun] = useState<Record<string, Record<number, number>>>({});
   const [recentEvents, setRecentEvents] = useState<BoardDeltaEvent[]>([]);
+  const [liveActivitiesByRun, setLiveActivitiesByRun] = useState<
+    Record<string, Record<string, MemberLiveActivity>>
+  >({});
   const [toast, setToast] = useState<WhiteboardToast | null>(null);
   const [busyDemoAction, setBusyDemoAction] = useState<DemoAction | null>(null);
 
@@ -144,6 +178,7 @@ export function useWhiteboard() {
     setLastPulledEvent(null);
     setLastDecisionRequested(null);
     setRetractedByRun({});
+    setLiveActivitiesByRun({});
     setResetNonce((n) => n + 1);
   }, []);
 
@@ -165,67 +200,111 @@ export function useWhiteboard() {
     setToast(null);
   }, []);
 
-  const applyBootstrap = useCallback((data: BootstrapResponse, preferredRunId?: string | null) => {
-    setWorkflows(data.workflows);
-    setRoles(data.roles);
-    setProviders(data.providers);
-    setOfferedProjects(data.offeredProjects ?? []);
-    setDispatcher(data.dispatcher);
-    setRuns(data.runs);
-    setProjection(data.projection);
-    setStandaloneSessions(data.standaloneSessions ?? []);
-    setServerInfo(data.serverInfo);
+  const applyBootstrap = useCallback(
+    (
+      data: BootstrapResponse & { boundRunId?: string | null },
+      preferredRunId?: string | null,
+    ) => {
+      setWorkflows(data.workflows);
+      setRoles(data.roles);
+      setProviders(data.providers);
+      setOfferedProjects(data.offeredProjects ?? []);
+      setDispatcher(data.dispatcher);
+      setRuns(data.runs);
+      setProjection(data.projection);
+      setStandaloneSessions(data.standaloneSessions ?? []);
+      setServerInfo(data.serverInfo);
 
-    const nextRev = data.revision ?? data.serverInfo?.globalRevision ?? 0;
-    hasBootstrapRevisionRef.current = true;
-    if (nextRev > lastRevisionRef.current) {
-      lastRevisionRef.current = nextRev;
-    }
+      if (Array.isArray(data.liveActivities)) {
+        const nextLiveMap: Record<string, Record<string, MemberLiveActivity>> = {};
+        for (const item of data.liveActivities) {
+          if (!nextLiveMap[item.runId]) nextLiveMap[item.runId] = {};
+          nextLiveMap[item.runId][item.roleId] = item;
+        }
+        setLiveActivitiesByRun(nextLiveMap);
+      } else if (transport.mode === 'http') {
+        setLiveActivitiesByRun({});
+      }
 
-    const targetId =
-      preferredRunId !== undefined
-        ? preferredRunId
-        : selectedRunIdRef.current ??
-          data.activeRunDetail?.run.runId ??
-          data.runs.find((r) => r.status !== 'archived')?.runId ??
-          data.runs[0]?.runId ??
-          null;
+      const nextRev = data.revision ?? data.serverInfo?.globalRevision ?? 0;
+      hasBootstrapRevisionRef.current = true;
+      if (nextRev > lastRevisionRef.current) {
+        lastRevisionRef.current = nextRev;
+      }
 
-    if (
-      data.activeRunDetail &&
-      (!targetId || data.activeRunDetail.run.runId === targetId)
-    ) {
-      setActiveRunDetail(data.activeRunDetail);
-      selectedRunIdRef.current = data.activeRunDetail.run.runId;
-      setSelectedRunIdState(data.activeRunDetail.run.runId);
-    } else if (targetId) {
-      const exists = data.runs.some((r) => r.runId === targetId);
-      if (!exists) {
-        const nextRun =
-          data.runs.find((r) => r.status !== 'archived') ?? data.runs[0] ?? null;
-        if (nextRun) {
-          selectedRunIdRef.current = nextRun.runId;
-          setSelectedRunIdState(nextRun.runId);
-          setActiveRunDetail(
-            data.activeRunDetail?.run.runId === nextRun.runId
-              ? data.activeRunDetail
-              : null,
-          );
-        } else {
-          selectedRunIdRef.current = null;
-          setSelectedRunIdState(null);
+      const explicitBound =
+        data.boundRunId !== undefined ? data.boundRunId : undefined;
+      if (
+        disableAutoSelectRun &&
+        !preferredRunId &&
+        !selectedRunIdRef.current &&
+        !explicitBound
+      ) {
+        setActiveRunDetail(null);
+        selectedRunIdRef.current = null;
+        setSelectedRunIdState(null);
+        return;
+      }
+
+      const targetId =
+        preferredRunId !== undefined
+          ? preferredRunId
+          : explicitBound !== undefined
+            ? explicitBound
+            : selectedRunIdRef.current ??
+              data.activeRunDetail?.run.runId ??
+              data.runs.find((r) => r.status !== 'archived')?.runId ??
+              data.runs[0]?.runId ??
+              null;
+
+      if (
+        data.activeRunDetail &&
+        (!targetId || data.activeRunDetail.run.runId === targetId)
+      ) {
+        setActiveRunDetail(data.activeRunDetail);
+        selectedRunIdRef.current = data.activeRunDetail.run.runId;
+        setSelectedRunIdState(data.activeRunDetail.run.runId);
+      } else if (targetId) {
+        const exists = data.runs.some((r) => r.runId === targetId);
+        if (!exists && !explicitBound) {
+          const nextRun =
+            data.runs.find((r) => r.status !== 'archived') ??
+            data.runs[0] ??
+            null;
+          if (nextRun) {
+            selectedRunIdRef.current = nextRun.runId;
+            setSelectedRunIdState(nextRun.runId);
+            setActiveRunDetail(
+              data.activeRunDetail?.run.runId === nextRun.runId
+                ? data.activeRunDetail
+                : null,
+            );
+          } else {
+            selectedRunIdRef.current = null;
+            setSelectedRunIdState(null);
+            setActiveRunDetail(null);
+          }
+        } else if (!exists) {
           setActiveRunDetail(null);
         }
+      } else {
+        setActiveRunDetail(null);
+        selectedRunIdRef.current = null;
+        setSelectedRunIdState(null);
       }
-    } else {
-      setActiveRunDetail(null);
-      selectedRunIdRef.current = null;
-      setSelectedRunIdState(null);
-    }
-  }, []);
+    },
+    [disableAutoSelectRun],
+  );
 
   const refreshAll = useCallback(
     async (explicitRunId?: string | null) => {
+      if (
+        transport.mode === 'mcp-app' &&
+        transport.getBindingState &&
+        transport.getBindingState().phase !== 'bound'
+      ) {
+        return;
+      }
       if (refreshInFlightRef.current) {
         pendingRefreshRef.current = true;
         return;
@@ -234,14 +313,14 @@ export function useWhiteboard() {
       try {
         const targetId =
           explicitRunId !== undefined ? explicitRunId : selectedRunIdRef.current;
-        const data = await whiteboardApi.getBootstrap(targetId);
+        const data = await transport.getBootstrap(targetId);
         applyBootstrap(data, targetId);
         if (
           targetId &&
           data.activeRunDetail?.run.runId !== targetId &&
           data.runs.some((r) => r.runId === targetId)
         ) {
-          const detail = await whiteboardApi.getRunDetail(targetId);
+          const detail = await transport.getRunDetail(targetId);
           setActiveRunDetail(detail);
         }
         setError(null);
@@ -257,7 +336,7 @@ export function useWhiteboard() {
         }
       }
     },
-    [applyBootstrap],
+    [applyBootstrap, transport],
   );
 
   const scheduleRefresh = useCallback(
@@ -274,7 +353,7 @@ export function useWhiteboard() {
   );
 
   const ingestDeltaEvent = useCallback(
-    (event: BoardDeltaEvent) => {
+    (event: TransportDeltaEvent) => {
       const evRev = event.revision ?? event.globalRevision ?? 0;
       if (evRev > lastRevisionRef.current) {
         lastRevisionRef.current = evRev;
@@ -289,6 +368,18 @@ export function useWhiteboard() {
             if (seenFlightIdsRef.current.size > 120) {
               const first = seenFlightIdsRef.current.values().next().value;
               if (first) seenFlightIdsRef.current.delete(first);
+            }
+            // Deterministic catch-up filter (#61 / #62): suppress replayed flights while
+            // transport catch-up is active, without dropping genuinely live 1.5s+ delayed events.
+            if ('isReconnectCatchup' in event && event.isReconnectCatchup) {
+              break;
+            }
+            if (
+              typeof event.timestampMs === 'number' &&
+              Number.isFinite(event.timestampMs) &&
+              Date.now() - event.timestampMs > 30_000
+            ) {
+              break;
             }
             setFlightEvents((prev) => [...prev.slice(-14), event]);
 
@@ -352,10 +443,146 @@ export function useWhiteboard() {
     [clearTransientMotionState, scheduleRefresh],
   );
 
-  // Initial load
+  const handleLiveActivity = useCallback((event: LiveActivitySseEvent) => {
+    if (event.type === 'upsert') {
+      setLiveActivitiesByRun((prev) => ({
+        ...prev,
+        [event.activity.runId]: {
+          ...(prev[event.activity.runId] ?? {}),
+          [event.activity.roleId]: event.activity,
+        },
+      }));
+      return;
+    }
+    setLiveActivitiesByRun((prev) => {
+      const runMap = prev[event.runId];
+      if (!runMap || !(event.roleId in runMap)) return prev;
+      const nextRunMap = { ...runMap };
+      delete nextRunMap[event.roleId];
+      if (Object.keys(nextRunMap).length === 0) {
+        const next = { ...prev };
+        delete next[event.runId];
+        return next;
+      }
+      return { ...prev, [event.runId]: nextRunMap };
+    });
+  }, []);
+
+  const handleLiveActivitiesSnapshot = useCallback(
+    (activities: MemberLiveActivity[]) => {
+      const boundRunId =
+        transport.getBindingState?.()?.panel?.runId ?? selectedRunIdRef.current;
+      if (!boundRunId) return;
+      setLiveActivitiesByRun((prev) => {
+        const nextRunMap: Record<string, MemberLiveActivity> = {};
+        for (const item of activities) {
+          if (item.runId === boundRunId) {
+            nextRunMap[item.roleId] = item;
+          }
+        }
+        if (Object.keys(nextRunMap).length === 0) {
+          if (!(boundRunId in prev)) return prev;
+          const next = { ...prev };
+          delete next[boundRunId];
+          return next;
+        }
+        return { ...prev, [boundRunId]: nextRunMap };
+      });
+    },
+    [transport],
+  );
+
+  // Prune stale live activities whenever a run terminates or a member settles back to idle
   useEffect(() => {
-    void refreshAll();
+    if (!activeRunDetail) return;
+    const { run, members } = activeRunDetail;
+    const isTerminalRun =
+      run.status === 'paused' ||
+      run.status === 'completed' ||
+      run.status === 'archived';
+    const memberMap = new Map(members.map((m) => [m.roleId, m]));
+
+    setLiveActivitiesByRun((prev) => {
+      const runMap = prev[run.runId];
+      if (!runMap) return prev;
+      if (isTerminalRun) {
+        const next = { ...prev };
+        delete next[run.runId];
+        return next;
+      }
+      let changed = false;
+      const nextRunMap: Record<string, MemberLiveActivity> = {};
+      for (const [roleId, activity] of Object.entries(runMap)) {
+        const member = memberMap.get(roleId);
+        const settledIdle =
+          member &&
+          member.materialization === 'bound' &&
+          member.sessionState === 'idle' &&
+          member.updatedAtMs >= activity.startedAtMs;
+        if (settledIdle) {
+          changed = true;
+        } else {
+          nextRunMap[roleId] = activity;
+        }
+      }
+      if (!changed) return prev;
+      if (Object.keys(nextRunMap).length === 0) {
+        const next = { ...prev };
+        delete next[run.runId];
+        return next;
+      }
+      return { ...prev, [run.runId]: nextRunMap };
+    });
+  }, [activeRunDetail]);
+
+  // Initial load & MCP App binding lifecycle
+  useEffect(() => {
+    let unsubscribeBinding: (() => void) | undefined;
+    if (transport.mode === 'mcp-app' && transport.subscribeBinding) {
+      unsubscribeBinding = transport.subscribeBinding((nextBinding) => {
+        setEmbedBinding(nextBinding);
+        if (nextBinding.phase === 'initializing') {
+          setLoading(true);
+          setError(null);
+          setConnectionState('connecting');
+          return;
+        }
+        if (nextBinding.phase === 'unattached') {
+          setLoading(false);
+          setBootstrapSettled(false);
+          setError(null);
+          setActiveRunDetail(null);
+          selectedRunIdRef.current = null;
+          setSelectedRunIdState(null);
+          setConnectionState('live');
+          return;
+        }
+        if (nextBinding.phase === 'bound' && nextBinding.panel) {
+          selectedRunIdRef.current = nextBinding.panel.runId;
+          setSelectedRunIdState(nextBinding.panel.runId);
+          setLoading(true);
+          setError(null);
+          void refreshAll(nextBinding.panel.runId);
+          return;
+        }
+        if (nextBinding.phase === 'teardown') {
+          setBootstrapSettled(false);
+          setConnectionState('offline');
+          return;
+        }
+        if (nextBinding.phase === 'error') {
+          setLoading(false);
+          setBootstrapSettled(false);
+          setError(nextBinding.message || 'MCP 面板连接失败');
+          setConnectionState('offline');
+        }
+      });
+    } else {
+      void refreshAll();
+    }
+
     return () => {
+      unsubscribeBinding?.();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
       for (const timerId of flightPruneTimersRef.current.values()) {
@@ -363,63 +590,52 @@ export function useWhiteboard() {
       }
       flightPruneTimersRef.current.clear();
     };
-  }, [refreshAll]);
+  }, [refreshAll, transport]);
 
-  // Live SSE EventSource subscription — opens AFTER initial GET /api/bootstrap populates lastRevisionRef
-  // so there is zero initial-load delta gap between bootstrap snapshot and SSE attach.
+  // Live delta subscription (SSE EventSource or MCP App incremental `changes` loop) —
+  // opens AFTER initial bootstrap populates lastRevisionRef so zero deltas are missed.
   useEffect(() => {
     if (!bootstrapSettled) return;
-    let closed = false;
-    let source: EventSource | null = null;
-    let reconnectTimer: number | null = null;
+    if (transport.mode === 'mcp-app' && embedBinding?.phase !== 'bound') {
+      return;
+    }
 
-    const connect = () => {
-      if (closed) return;
-      setConnectionState((prev) => (prev === 'live' ? 'live' : 'connecting'));
-
-      const sinceParam = hasBootstrapRevisionRef.current
-        ? `?since=${encodeURIComponent(String(lastRevisionRef.current))}`
-        : '';
-      source = new EventSource(`/events${sinceParam}`);
-
-      source.onopen = () => {
-        if (closed) return;
-        setConnectionState('live');
-      };
-
-      source.onmessage = (evt) => {
-        if (closed || !evt.data) return;
-        try {
-          const parsed = JSON.parse(evt.data) as BoardDeltaEvent;
-          if (parsed && typeof parsed === 'object' && 'type' in parsed) {
-            ingestDeltaEvent(parsed);
-          }
-        } catch {
-          // Ignore non-JSON keepalive comments or heartbeats
+    return transport.subscribeDeltas({
+      getSinceRevision: () =>
+        hasBootstrapRevisionRef.current ? lastRevisionRef.current : null,
+      onCatchupStateChange: (catchingUp) => {
+        isReconnectCatchupRef.current = catchingUp;
+        setIsReconnectCatchup(catchingUp);
+        if (catchingUp) {
+          setFlightEvents([]);
         }
-      };
-
-      source.onerror = () => {
-        if (closed) return;
-        setConnectionState('reconnecting');
-        source?.close();
-        source = null;
-        if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-        reconnectTimer = window.setTimeout(() => {
-          connect();
-          void refreshAll();
-        }, 2500);
-      };
-    };
-
-    connect();
-
-    return () => {
-      closed = true;
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      source?.close();
-    };
-  }, [bootstrapSettled, ingestDeltaEvent, refreshAll]);
+      },
+      onConnectionStateChange: (next) => {
+        if (next === 'reconnecting' || next === 'offline') {
+          wasDisconnectedRef.current = true;
+          setFlightEvents([]);
+        } else if (next === 'live' && wasDisconnectedRef.current) {
+          wasDisconnectedRef.current = false;
+          reconnectLiveSinceRef.current = Date.now();
+        }
+        setConnectionState(next);
+      },
+      onDelta: ingestDeltaEvent,
+      onLiveActivity: handleLiveActivity,
+      onLiveActivitiesSnapshot: handleLiveActivitiesSnapshot,
+      onReconnect: () => {
+        void refreshAll();
+      },
+    });
+  }, [
+    bootstrapSettled,
+    embedBinding?.phase,
+    handleLiveActivitiesSnapshot,
+    handleLiveActivity,
+    ingestDeltaEvent,
+    refreshAll,
+    transport,
+  ]);
 
   // Periodically prune expired 5s retract undo markers
   useEffect(() => {
@@ -448,24 +664,27 @@ export function useWhiteboard() {
   }, []);
 
   const selectRun = useCallback(async (runId: string) => {
+    if (!transport.canSwitchRuns && selectedRunIdRef.current && selectedRunIdRef.current !== runId) {
+      return;
+    }
     selectedRunIdRef.current = runId;
     setSelectedRunIdState(runId);
     const matching = runs.find((r) => r.runId === runId);
-    if (matching?.unread) {
+    if (matching?.unread && transport.canSwitchRuns) {
       setRuns((prev) =>
         prev.map((r) => (r.runId === runId ? { ...r, unread: false } : r)),
       );
-      void whiteboardApi.updateRun(runId, { unread: false }).catch(() => {});
+      void transport.updateRun(runId, { unread: false }).catch(() => {});
     }
     try {
-      const detail = await whiteboardApi.getRunDetail(runId);
+      const detail = await transport.getRunDetail(runId);
       if (selectedRunIdRef.current === runId) {
         setActiveRunDetail(detail);
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : '加载需求详情失败', 'rose');
     }
-  }, [runs, showToast]);
+  }, [runs, showToast, transport]);
 
   const startRun = useCallback(
     async (input: BoardStartRunRequest): Promise<BoardStartRunResponse> => {
@@ -490,7 +709,7 @@ export function useWhiteboard() {
       input: Omit<BoardPostRequest, 'runId'>,
     ): Promise<BoardPostResponse | null> => {
       try {
-        const res = await whiteboardApi.postMessage(runId, input);
+        const res = await transport.postMessage(runId, input);
         if (!res.posted) {
           if (
             res.code === 'UNREAD_BOARD_UPDATES' &&
@@ -508,7 +727,7 @@ export function useWhiteboard() {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [refreshAll, showToast, transport],
   );
 
   const editPost = useCallback(
@@ -623,7 +842,7 @@ export function useWhiteboard() {
       freeformText?: string,
     ): Promise<AnswerCardResponse | null> => {
       try {
-        const res = await whiteboardApi.answerDecision(runId, seq, {
+        const res = await transport.answerDecision(runId, seq, {
           selectedOptionIds,
           freeformText,
           surface,
@@ -645,7 +864,7 @@ export function useWhiteboard() {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [refreshAll, showToast, transport],
   );
 
   const updateRole = useCallback(
@@ -889,10 +1108,12 @@ export function useWhiteboard() {
       },
     ) => {
       try {
-        const res = await whiteboardApi.updateRun(runId, patch);
+        const res = await transport.updateRun(runId, patch);
         if (res.ok) {
-          if (patch.status === 'paused') showToast('已停止会话', 'amber');
-          else if (patch.status === 'running') showToast('已恢复会话运行', 'emerald');
+          if (patch.status === 'paused')
+            showToast(res.notice || '已停止会话', 'amber');
+          else if (patch.status === 'running')
+            showToast('已恢复会话运行', 'emerald');
           else if (patch.title !== undefined) showToast('已重命名会话', 'emerald');
           else if (patch.pinned !== undefined)
             showToast(patch.pinned ? '已置顶会话' : '已取消置顶', 'info');
@@ -908,7 +1129,7 @@ export function useWhiteboard() {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [refreshAll, showToast, transport],
   );
 
   const deleteRun = useCallback(
@@ -942,7 +1163,7 @@ export function useWhiteboard() {
   const retryMember = useCallback(
     async (runId: string, roleId: string) => {
       try {
-        const res = await whiteboardApi.retryMember(runId, roleId);
+        const res = await transport.retryMember(runId, roleId);
         if (res.ok) {
           showToast(`已提交 @${roleId} 重试`, 'emerald');
           await refreshAll(runId);
@@ -953,15 +1174,15 @@ export function useWhiteboard() {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [refreshAll, showToast, transport],
   );
 
   const recoverRun = useCallback(
     async (runId: string) => {
       try {
-        const res = await whiteboardApi.recoverRun(runId);
+        const res = await transport.recoverRun(runId);
         if (res.ok) {
-          showToast('已校准成员状态并唤醒负责人恢复进程', 'emerald');
+          showToast('已校准成员状态并恢复后台协作运行', 'emerald');
           await refreshAll(runId);
         }
         return res;
@@ -970,7 +1191,7 @@ export function useWhiteboard() {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [refreshAll, showToast, transport],
   );
 
   const updateWorkspace = useCallback(
@@ -1059,8 +1280,11 @@ export function useWhiteboard() {
     resetNonce,
     retractedUndoMap: currentRetractedUndoMap,
     recentEvents,
+    liveActivitiesByRun,
     toast,
     busyDemoAction,
+    embedBinding,
+    isReconnectCatchup,
   };
 
   return {

@@ -1,4 +1,23 @@
-import type { ClientKind, ProviderCapability, SandboxMode } from '@whiteboard/protocol';
+import type { ClientKind, LiveStepKind, LiveStepStatus, ProviderCapability, SandboxMode } from '@whiteboard/protocol';
+
+export type DriverProgressEvent =
+  | { type: 'thought'; text: string }
+  | {
+      type: 'step_started';
+      stepId: string;
+      kind: LiveStepKind;
+      target: string;
+      label?: string;
+    }
+  | {
+      type: 'step_updated';
+      stepId: string;
+      kind?: LiveStepKind;
+      target?: string;
+      label?: string;
+      status?: LiveStepStatus;
+    }
+  | { type: 'composing' };
 
 export interface DriverSessionRequest {
   workspaceCwd: string;
@@ -19,6 +38,7 @@ export interface DriverTurnRequest extends DriverSessionRequest {
   sessionId: string;
   prompt: string;
   attachments?: DriverTurnAttachment[];
+  onProgress?: (event: DriverProgressEvent) => void;
 }
 
 export interface DriverTurnCompletion {

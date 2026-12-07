@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PanelRightClose } from 'lucide-react';
 import type {
+  MemberLiveActivity,
   ProviderCapability,
   RoleProfile,
   RunDetail,
 } from '@whiteboard/protocol';
+import { safeStorage } from '../../api/safeStorage';
 import { getMemberBotActivity } from '../chat/chatUtils';
 import { SwarmBoardTab } from './SwarmBoardTab';
 import { SwarmGraphTab } from './SwarmGraphTab';
@@ -24,7 +26,7 @@ const MAX_SIDE_WIDTH = 620;
 
 function readInitialSideWidth(): number {
   if (typeof window === 'undefined') return DEFAULT_SIDE_WIDTH;
-  const raw = Number(window.localStorage.getItem(SIDE_WIDTH_STORAGE_KEY));
+  const raw = Number(safeStorage.getItem(SIDE_WIDTH_STORAGE_KEY));
   if (Number.isFinite(raw) && raw >= MIN_SIDE_WIDTH && raw <= MAX_SIDE_WIDTH) {
     return Math.round(raw);
   }
@@ -32,15 +34,19 @@ function readInitialSideWidth(): number {
 }
 
 export interface SwarmSidePanelProps {
+  layout?: 'docked' | 'embedded';
   runDetail: RunDetail;
   roles: RoleProfile[];
   providers: ProviderCapability[];
   userAvatarUrl?: string | null;
   flightEvents: FlightDeltaEvent[];
+  liveActivities?: Record<string, MemberLiveActivity>;
+  isReconnecting?: boolean;
   focusSeq?: { seq: number; nonce: number } | null;
+  requestedTab?: { tab: SwarmTabId; nonce: number } | null;
   theme: 'dark' | 'light';
   reducedMotion: boolean;
-  onClose: () => void;
+  onClose?: () => void;
   onSelectSeq?: (seq: number) => void;
   onMentionRole?: (roleId: string) => void;
   onRetryMember?: (roleId: string) => void;
@@ -54,12 +60,16 @@ const DEFAULT_BOARD_FILTER: BoardFilterState = {
 };
 
 export function SwarmSidePanel({
+  layout = 'docked',
   runDetail,
   roles,
   providers,
   userAvatarUrl,
   flightEvents,
+  liveActivities,
+  isReconnecting = false,
   focusSeq,
+  requestedTab,
   theme,
   reducedMotion,
   onClose,
@@ -67,18 +77,24 @@ export function SwarmSidePanel({
   onMentionRole,
   onRetryMember,
 }: SwarmSidePanelProps) {
+  const isEmbedded = layout === 'embedded';
   const { run, members, posts } = runDetail;
   const [activeTab, setActiveTab] = useState<SwarmTabId>('overview');
   const [boardFilter, setBoardFilter] =
     useState<BoardFilterState>(DEFAULT_BOARD_FILTER);
-  const [panelWidth, setPanelWidth] = useState<number>(readInitialSideWidth);
+  const [panelWidth, setPanelWidth] = useState<number>(() =>
+    isEmbedded ? DEFAULT_SIDE_WIDTH : readInitialSideWidth(),
+  );
   const [isDragging, setIsDragging] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 980 : false,
+    !isEmbedded && typeof window !== 'undefined'
+      ? window.innerWidth < 980
+      : false,
   );
 
   const prevRunIdRef = useRef<string>(run.runId);
   const lastFocusNonceRef = useRef<number>(0);
+  const lastTabNonceRef = useRef<number>(0);
 
   useEffect(() => {
     if (prevRunIdRef.current !== run.runId) {
@@ -96,16 +112,27 @@ export function SwarmSidePanel({
   }, [focusSeq]);
 
   useEffect(() => {
+    if (!requestedTab || requestedTab.nonce === lastTabNonceRef.current) return;
+    lastTabNonceRef.current = requestedTab.nonce;
+    setActiveTab(requestedTab.tab);
+  }, [requestedTab]);
+
+  useEffect(() => {
+    if (isEmbedded) {
+      setIsNarrowViewport(false);
+      return;
+    }
     const onResize = () => {
       setIsNarrowViewport(window.innerWidth < 980);
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, []);
+  }, [isEmbedded]);
 
-  // Drag-resize handler on left edge
+  // Drag-resize handler on left edge (docked mode only)
   const handleResizeStart = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
+      if (isEmbedded) return;
       e.preventDefault();
       const startX = e.clientX;
       const startW = panelWidth;
@@ -135,11 +162,7 @@ export function SwarmSidePanel({
           maxAllowed,
           Math.max(MIN_SIDE_WIDTH, Math.round(startW + delta)),
         );
-        try {
-          window.localStorage.setItem(SIDE_WIDTH_STORAGE_KEY, String(finalW));
-        } catch {
-          // Ignore storage errors
-        }
+        safeStorage.setItem(SIDE_WIDTH_STORAGE_KEY, String(finalW));
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
       };
@@ -147,7 +170,7 @@ export function SwarmSidePanel({
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
     },
-    [panelWidth],
+    [isEmbedded, panelWidth],
   );
 
   const boardCount = useMemo(
@@ -207,7 +230,7 @@ export function SwarmSidePanel({
     setBoardFilter({
       query: '',
       roleIds: group.ownerRoleIds,
-      label: `工作组：${group.title}`,
+      label: group.filterLabel ?? `工作组：${group.title}`,
       status: 'all',
     });
     setActiveTab('board');
@@ -261,16 +284,22 @@ export function SwarmSidePanel({
       data-testid="swarm-overview-panel"
       aria-label="协作编排侧边栏"
       style={{
-        width: isNarrowViewport ? 'min(440px, 92vw)' : `${panelWidth}px`,
+        width: isEmbedded
+          ? '100%'
+          : isNarrowViewport
+            ? 'min(440px, 92vw)'
+            : `${panelWidth}px`,
         backgroundColor: 'var(--md-sys-color-surface-container-low)',
         borderColor: 'var(--md-sys-color-outline-variant)',
       }}
-      className={`relative flex h-full shrink-0 flex-col overflow-hidden border-l ${
-        isNarrowViewport ? 'z-30 shadow-xl' : ''
+      className={`relative flex flex-col overflow-hidden ${
+        isEmbedded
+          ? 'min-h-0 flex-1 w-full'
+          : `h-full shrink-0 border-l ${isNarrowViewport ? 'z-30 shadow-xl' : ''}`
       }`}
     >
-      {/* Left Edge Resize Handle (Desktop) */}
-      {!isNarrowViewport && (
+      {/* Left Edge Resize Handle (Desktop Docked Only) */}
+      {!isEmbedded && !isNarrowViewport && (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -288,48 +317,54 @@ export function SwarmSidePanel({
         </div>
       )}
 
-      {/* Top Title + Live Indicator + Close */}
-      <div className="flex shrink-0 items-center justify-between gap-3 px-4 pb-1.5 pt-3.5">
-        <h2
-          className="min-w-0 truncate text-[14.5px] font-semibold tracking-tight"
-          style={{ color: 'var(--md-sys-color-on-surface)' }}
-          title={run.swarmPlan?.goal || run.title}
-        >
-          {run.swarmPlan?.goal || run.title}
-        </h2>
-
-        <div className="flex shrink-0 items-center gap-2">
-          <span
-            className="inline-flex items-center gap-1.5 text-[11.5px] font-medium"
-            style={{ color: liveBadge.color }}
+      {/* Top Title + Live Indicator + Close (Docked Only — EmbeddedBoardView provides unified header) */}
+      {!isEmbedded && (
+        <div className="flex shrink-0 items-center justify-between gap-3 px-4 pb-1.5 pt-3.5">
+          <h2
+            className="min-w-0 truncate text-[14.5px] font-semibold tracking-tight"
+            style={{ color: 'var(--md-sys-color-on-surface)' }}
+            title={run.swarmPlan?.goal || run.title}
           >
+            {run.swarmPlan?.goal || run.title}
+          </h2>
+
+          <div className="flex shrink-0 items-center gap-2">
             <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                liveBadge.pulse && !reducedMotion ? 'wb-animate-breathe' : ''
-              }`}
-              style={{ backgroundColor: liveBadge.color }}
-            />
-            <span>{liveBadge.label}</span>
-          </span>
+              className="inline-flex items-center gap-1.5 text-[11.5px] font-medium"
+              style={{ color: liveBadge.color }}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  liveBadge.pulse && !reducedMotion ? 'wb-animate-breathe' : ''
+                }`}
+                style={{ backgroundColor: liveBadge.color }}
+              />
+              <span>{liveBadge.label}</span>
+            </span>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="m3-interactive flex h-7 w-7 items-center justify-center rounded-[8px]"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-            title="收起协作侧边栏"
-            aria-label="收起协作侧边栏"
-          >
-            <PanelRightClose size={15} />
-          </button>
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="m3-interactive flex h-7 w-7 items-center justify-center rounded-[8px]"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                title="收起协作侧边栏"
+                aria-label="收起协作侧边栏"
+              >
+                <PanelRightClose size={15} />
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Secondary Underline Tabs (Overview | Board N | Members N | Graph) */}
       <div
         role="tablist"
         aria-label="协作视图切换"
-        className="flex shrink-0 items-center gap-5 border-b px-4"
+        className={`flex shrink-0 items-center gap-5 border-b px-4 ${
+          isEmbedded ? 'pt-1' : ''
+        }`}
         style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
       >
         {tabs.map((tab, idx) => {
@@ -394,6 +429,7 @@ export function SwarmSidePanel({
         />
       ) : activeTab === 'board' ? (
         <SwarmBoardTab
+          isEmbedded={isEmbedded}
           runDetail={runDetail}
           roles={roles}
           userAvatarUrl={userAvatarUrl}
@@ -409,6 +445,7 @@ export function SwarmSidePanel({
           runDetail={runDetail}
           roles={roles}
           providers={providers}
+          liveActivities={liveActivities}
           theme={theme}
           reducedMotion={reducedMotion}
           onFilterBoardByRole={handleFilterBoardByRole}
@@ -421,6 +458,7 @@ export function SwarmSidePanel({
           runDetail={runDetail}
           roles={roles}
           flightEvents={flightEvents}
+          isReconnecting={isReconnecting}
           theme={theme}
           reducedMotion={reducedMotion}
           onOpenThreadInBoard={handleOpenThreadInBoard}
@@ -430,7 +468,7 @@ export function SwarmSidePanel({
     </aside>
   );
 
-  if (isNarrowViewport) {
+  if (!isEmbedded && isNarrowViewport) {
     return (
       <div className="absolute inset-0 z-20 flex justify-end">
         <div

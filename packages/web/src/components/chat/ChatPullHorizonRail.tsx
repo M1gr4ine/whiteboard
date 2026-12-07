@@ -7,6 +7,7 @@ import type {
 } from '@whiteboard/protocol';
 import {
   ChatAvatar,
+  getAwaitingExternalSeq,
   getMemberBotActivity,
   getRoleAvatarUrl,
   getSpeakerName,
@@ -114,6 +115,7 @@ export function ChatPullHorizonCell({
             member.templateRoleId,
           );
           const hasUnread = latestSeq > member.lastPulledSeq;
+          const awaitingSeq = getAwaitingExternalSeq(member);
           const justPulled = recentlyPulledRoleIds.has(member.roleId);
 
           return (
@@ -131,9 +133,11 @@ export function ChatPullHorizonCell({
               }
               className="relative flex h-5 w-5 items-center justify-center rounded-full"
               title={
-                hasUnread
-                  ? `${name} · 已读至 #${member.lastPulledSeq}`
-                  : `${name} · 已读最新`
+                awaitingSeq !== null
+                  ? `${name} · 已读至 #${member.lastPulledSeq} · 待原会话拉取 (#${awaitingSeq})`
+                  : hasUnread
+                    ? `${name} · 已读至 #${member.lastPulledSeq}`
+                    : `${name} · 已读最新`
               }
             >
               {justPulled && !reducedMotion && (

@@ -1,4 +1,5 @@
 import type { HudEdge } from './hudPrefs';
+import { safeStorage } from './safeStorage';
 
 /**
  * Native Tauri v2 window bridge for transparent HUD window morphing & edge docking.
@@ -50,6 +51,11 @@ export function isTauriDesktop(): boolean {
 export function isDedicatedHudWindow(): boolean {
   if (typeof window === 'undefined') return false;
   return new URLSearchParams(window.location.search).get('mode') === 'hud';
+}
+
+export function isEmbedWindow(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('mode') === 'embed';
 }
 
 export async function syncNativeHudMode(
@@ -115,26 +121,15 @@ export const CLOSE_TO_TRAY_STORAGE_KEY = 'whiteboard.closeToTray';
 
 function readFallbackCloseToTray(): boolean {
   if (typeof window === 'undefined') return true;
-  try {
-    const raw = window.localStorage.getItem(CLOSE_TO_TRAY_STORAGE_KEY);
-    if (raw === 'false') return false;
-    if (raw === 'true') return true;
-  } catch {
-    // Ignore storage errors
-  }
+  const raw = safeStorage.getItem(CLOSE_TO_TRAY_STORAGE_KEY);
+  if (raw === 'false') return false;
+  if (raw === 'true') return true;
   return true;
 }
 
 function writeFallbackCloseToTray(enabled: boolean): void {
   if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(
-      CLOSE_TO_TRAY_STORAGE_KEY,
-      enabled ? 'true' : 'false',
-    );
-  } catch {
-    // Ignore storage errors
-  }
+  safeStorage.setItem(CLOSE_TO_TRAY_STORAGE_KEY, enabled ? 'true' : 'false');
 }
 
 export async function getCloseToTray(): Promise<boolean> {

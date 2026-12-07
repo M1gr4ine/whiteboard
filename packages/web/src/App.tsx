@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AlertTriangle, Loader2, Plus, X } from 'lucide-react';
 import type { DemoAction } from '@whiteboard/protocol';
 import { useWhiteboard } from './api/useWhiteboard';
+import { safeCopyToClipboard, safeStorage } from './api/safeStorage';
+import {
+  BoardTransportProvider,
+  createEmbedTransport,
+  defaultHttpTransport,
+} from './api/transport';
 import {
   getHudWindowMetrics,
   HUD_PREFS_STORAGE_KEY,
@@ -17,6 +23,7 @@ import {
 } from './api/hudPrefs';
 import {
   isDedicatedHudWindow,
+  isEmbedWindow,
   isTauriDesktop,
   syncNativeHudMode,
 } from './api/tauriHud';
@@ -24,22 +31,46 @@ import { Sidebar, type MainAreaRoute } from './components/Sidebar';
 import { SettingsView } from './components/SettingsView';
 import { NewSessionDialog } from './components/NewSessionDialog';
 import { HudModeView } from './components/HudModeView';
+import { EmbeddedBoardView } from './components/embed/EmbeddedBoardView';
 import { GroupChatPane } from './components/chat/GroupChatPane';
 
 type ThemeMode = 'dark' | 'light';
 
 function readInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'dark';
-  const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+  const saved = safeStorage.getItem(THEME_STORAGE_KEY);
   return saved === 'light' ? 'light' : 'dark';
 }
 
 function readInitialReducedMotion(): boolean {
   if (typeof window === 'undefined') return false;
-  return window.localStorage.getItem(REDUCED_MOTION_STORAGE_KEY) === 'true';
+  return safeStorage.getItem(REDUCED_MOTION_STORAGE_KEY) === 'true';
 }
 
 export function App() {
+  const dedicatedHud = isDedicatedHudWindow();
+  const embedMode = isEmbedWindow();
+  const inDesktop = isTauriDesktop();
+
+  const embedInit = useMemo(() => {
+    if (!embedMode || typeof window === 'undefined') {
+      return {
+        transport: defaultHttpTransport,
+        initialRunId: null as string | null,
+        disableAutoSelectRun: false,
+      };
+    }
+    const params = new URLSearchParams(window.location.search);
+    const runIdParam = params.get('runId');
+    const unboundParam = params.get('unbound') === '1';
+    const transport = createEmbedTransport();
+    return {
+      transport,
+      initialRunId: runIdParam && runIdParam.trim() ? runIdParam.trim() : null,
+      disableAutoSelectRun: unboundParam || transport.mode === 'mcp-app',
+    };
+  }, [embedMode]);
+
   const {
     state,
     refreshAll,
@@ -69,10 +100,11 @@ export function App() {
     runDemoAction,
     showToast,
     dismissToast,
-  } = useWhiteboard();
-
-  const dedicatedHud = isDedicatedHudWindow();
-  const inDesktop = isTauriDesktop();
+  } = useWhiteboard({
+    transport: embedInit.transport,
+    initialRunId: embedInit.initialRunId,
+    disableAutoSelectRun: embedInit.disableAutoSelectRun,
+  });
 
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [reducedMotion, setReducedMotion] = useState<boolean>(
@@ -102,23 +134,22 @@ export function App() {
     root.classList.remove('dark', 'light');
     root.classList.add(theme);
     root.dataset.theme = theme;
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch {
-      // Ignore storage errors
-    }
+    safeStorage.setItem(THEME_STORAGE_KEY, theme);
   }, [theme]);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        REDUCED_MOTION_STORAGE_KEY,
-        reducedMotion ? 'true' : 'false',
-      );
-    } catch {
-      // Ignore storage errors
-    }
+    safeStorage.setItem(
+      REDUCED_MOTION_STORAGE_KEY,
+      reducedMotion ? 'true' : 'false',
+    );
   }, [reducedMotion]);
+
+  useEffect(() => {
+    if (!embedInit.transport.subscribeTheme) return;
+    return embedInit.transport.subscribeTheme((hostTheme) => {
+      setTheme(hostTheme);
+    });
+  }, [embedInit.transport]);
 
   // Cross-window sync between "main" and dedicated transparent "hud" window
   useEffect(() => {
@@ -218,12 +249,10 @@ export function App() {
 
   const handleCopyText = useCallback(
     (label: string, value: string) => {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        void navigator.clipboard
-          .writeText(value)
-          .then(() => showToast(`已复制${label}`, 'emerald', 2000))
-          .catch(() => showToast(`复制${label}失败`, 'rose', 2200));
-      }
+      void safeCopyToClipboard(value).then((ok) => {
+        if (ok) showToast(`已复制${label}`, 'emerald', 2000);
+        else showToast(`复制${label}失败`, 'rose', 2200);
+      });
     },
     [showToast],
   );
@@ -311,19 +340,49 @@ export function App() {
   const showHudView = dedicatedHud || browserHudMode;
 
   return (
-    <MotionConfig reducedMotion={reducedMotion ? 'always' : 'user'}>
-      <div
-        data-theme={theme}
-        data-reduced-motion={reducedMotion ? 'true' : 'false'}
-        className="h-screen w-screen overflow-hidden"
-        style={{
-          backgroundColor: dedicatedHud
-            ? 'transparent'
-            : 'var(--md-sys-color-surface)',
-          color: 'var(--md-sys-color-on-surface)',
-        }}
-      >
-        {showHudView ? (
+    <BoardTransportProvider value={embedInit.transport}>
+      <MotionConfig reducedMotion={reducedMotion ? 'always' : 'user'}>
+        <div
+          data-theme={theme}
+          data-reduced-motion={reducedMotion ? 'true' : 'false'}
+          className="h-screen w-screen overflow-hidden"
+          style={{
+            backgroundColor: dedicatedHud
+              ? 'transparent'
+              : 'var(--md-sys-color-surface)',
+            color: 'var(--md-sys-color-on-surface)',
+          }}
+        >
+          {embedMode ? (
+            <EmbeddedBoardView
+              transport={embedInit.transport}
+              loading={state.loading}
+              error={state.error}
+              connectionState={state.connectionState}
+              isReconnectCatchup={state.isReconnectCatchup}
+              embedBinding={state.embedBinding}
+              runs={state.runs}
+              activeRunDetail={state.activeRunDetail}
+              roles={state.roles}
+              providers={state.providers}
+              userAvatarUrl={userAvatarUrl}
+              flightEvents={state.flightEvents}
+              liveActivities={
+                activeRunId ? state.liveActivitiesByRun[activeRunId] : undefined
+              }
+              theme={theme}
+              reducedMotion={reducedMotion}
+              onRefresh={refreshAll}
+              onSelectRun={selectRun}
+              onPauseRun={(runId) => updateRun(runId, { status: 'paused' })}
+              onRecoverRun={recoverRun}
+              onRetryMember={retryMember}
+              onAnswerDecision={(runId, seq, optionIds, freeformText) =>
+                answerDecision(runId, seq, optionIds, 'embed', freeformText)
+              }
+              onPostNote={postMessage}
+            />
+          ) : showHudView ? (
           <HudModeView
             providers={state.providers}
             roles={state.roles}
@@ -365,6 +424,7 @@ export function App() {
               offeredProjects={state.offeredProjects}
               runs={state.runs}
               pendingDecisionCount={standingApprovals.length}
+              reducedMotion={reducedMotion}
               onSelectRun={handleSelectRun}
               onOpenNewSession={handleOpenNewSession}
               onEnterHudMode={handleEnterHudMode}
@@ -425,6 +485,7 @@ export function App() {
                   onResetWorkflow={resetWorkflow}
                   onRefreshModels={refreshModels}
                   onRefreshUsage={refreshUsage}
+                  onShowToast={(msg, tone) => showToast(msg, tone)}
                 />
               ) : state.loading && !state.activeRunDetail ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-[13px]">
@@ -450,6 +511,16 @@ export function App() {
                   flightEvents={state.flightEvents.filter(
                     (f) => f.runId === state.activeRunDetail?.run.runId,
                   )}
+                  liveActivities={
+                    activeRunId
+                      ? state.liveActivitiesByRun[activeRunId]
+                      : undefined
+                  }
+                  isReconnecting={
+                    Boolean(state.isReconnectCatchup) ||
+                    state.connectionState === 'reconnecting' ||
+                    state.connectionState === 'offline'
+                  }
                   lastPulledEvent={activeRunLastPulled}
                   retractedUndoMap={state.retractedUndoMap}
                   busyDemoAction={state.busyDemoAction}
@@ -579,6 +650,7 @@ export function App() {
         </AnimatePresence>
       </div>
     </MotionConfig>
+  </BoardTransportProvider>
   );
 }
 

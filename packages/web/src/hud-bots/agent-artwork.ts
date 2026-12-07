@@ -1,4 +1,36 @@
 /** Components/AgentLogo.swift and Core/Models/Catalog/VendorMark.swift, shared by every UI surface. */
+import antigravityPng from "./assets/antigravity.png";
+import arkPng from "./assets/ark.png";
+import chatgptPng from "./assets/chatgpt.png";
+import claudePng from "./assets/claude.png";
+import clinePng from "./assets/cline.png";
+import codebuddyPng from "./assets/codebuddy.png";
+import copilotPng from "./assets/copilot.png";
+import cursorPng from "./assets/cursor.png";
+import deepseekPng from "./assets/deepseek.png";
+import devinPng from "./assets/devin.png";
+import glmPng from "./assets/glm.png";
+import goosePng from "./assets/goose.png";
+import grokBotPng from "./assets/grok-bot.png";
+import grokPng from "./assets/grok.png";
+import hermesPng from "./assets/hermes.png";
+import kilocodePng from "./assets/kilocode.png";
+import kimiPng from "./assets/kimi.png";
+import minimaxPng from "./assets/minimax.png";
+import openclawPng from "./assets/openclaw.png";
+import opencodeDarkPng from "./assets/opencode-dark.png";
+import opencodePng from "./assets/opencode.png";
+import piPng from "./assets/pi.png";
+import qoderDarkPng from "./assets/qoder-dark.png";
+import qoderPng from "./assets/qoder.png";
+import qwenPng from "./assets/qwen.png";
+import rooCodePng from "./assets/roo-code.png";
+import teleagentPng from "./assets/teleagent.png";
+import traePng from "./assets/trae.png";
+import workbuddyPng from "./assets/workbuddy.png";
+import xiaomimimoPng from "./assets/xiaomimimo.png";
+import zcodePng from "./assets/zcode.png";
+
 export const ORIGINAL_ARTWORK_FILES = {
   Claude: "claude",
   ChatGPT: "chatgpt",
@@ -124,37 +156,37 @@ export function agentVendorName(source: string): string {
     : (vendors[key] ?? unmarked[key] ?? source);
 }
 const ASSET_URLS: Readonly<Record<string, string>> = {
-  antigravity: new URL("./assets/antigravity.png", import.meta.url).href,
-  ark: new URL("./assets/ark.png", import.meta.url).href,
-  chatgpt: new URL("./assets/chatgpt.png", import.meta.url).href,
-  claude: new URL("./assets/claude.png", import.meta.url).href,
-  cline: new URL("./assets/cline.png", import.meta.url).href,
-  codebuddy: new URL("./assets/codebuddy.png", import.meta.url).href,
-  copilot: new URL("./assets/copilot.png", import.meta.url).href,
-  cursor: new URL("./assets/cursor.png", import.meta.url).href,
-  deepseek: new URL("./assets/deepseek.png", import.meta.url).href,
-  devin: new URL("./assets/devin.png", import.meta.url).href,
-  glm: new URL("./assets/glm.png", import.meta.url).href,
-  goose: new URL("./assets/goose.png", import.meta.url).href,
-  "grok-bot": new URL("./assets/grok-bot.png", import.meta.url).href,
-  grok: new URL("./assets/grok.png", import.meta.url).href,
-  hermes: new URL("./assets/hermes.png", import.meta.url).href,
-  kilocode: new URL("./assets/kilocode.png", import.meta.url).href,
-  kimi: new URL("./assets/kimi.png", import.meta.url).href,
-  minimax: new URL("./assets/minimax.png", import.meta.url).href,
-  openclaw: new URL("./assets/openclaw.png", import.meta.url).href,
-  "opencode-dark": new URL("./assets/opencode-dark.png", import.meta.url).href,
-  opencode: new URL("./assets/opencode.png", import.meta.url).href,
-  pi: new URL("./assets/pi.png", import.meta.url).href,
-  "qoder-dark": new URL("./assets/qoder-dark.png", import.meta.url).href,
-  qoder: new URL("./assets/qoder.png", import.meta.url).href,
-  qwen: new URL("./assets/qwen.png", import.meta.url).href,
-  "roo-code": new URL("./assets/roo-code.png", import.meta.url).href,
-  teleagent: new URL("./assets/teleagent.png", import.meta.url).href,
-  trae: new URL("./assets/trae.png", import.meta.url).href,
-  workbuddy: new URL("./assets/workbuddy.png", import.meta.url).href,
-  xiaomimimo: new URL("./assets/xiaomimimo.png", import.meta.url).href,
-  zcode: new URL("./assets/zcode.png", import.meta.url).href,
+  antigravity: antigravityPng,
+  ark: arkPng,
+  chatgpt: chatgptPng,
+  claude: claudePng,
+  cline: clinePng,
+  codebuddy: codebuddyPng,
+  copilot: copilotPng,
+  cursor: cursorPng,
+  deepseek: deepseekPng,
+  devin: devinPng,
+  glm: glmPng,
+  goose: goosePng,
+  "grok-bot": grokBotPng,
+  grok: grokPng,
+  hermes: hermesPng,
+  kilocode: kilocodePng,
+  kimi: kimiPng,
+  minimax: minimaxPng,
+  openclaw: openclawPng,
+  "opencode-dark": opencodeDarkPng,
+  opencode: opencodePng,
+  pi: piPng,
+  "qoder-dark": qoderDarkPng,
+  qoder: qoderPng,
+  qwen: qwenPng,
+  "roo-code": rooCodePng,
+  teleagent: teleagentPng,
+  trae: traePng,
+  workbuddy: workbuddyPng,
+  xiaomimimo: xiaomimimoPng,
+  zcode: zcodePng,
 };
 const asset = (file: string) => ASSET_URLS[file] ?? "";
 export interface AgentArtwork {

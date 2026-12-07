@@ -6,9 +6,11 @@
   "description": "白板 (Whiteboard) 4-zone Kanban + Group Chat + Master Dispatcher + GPU Motion Web UI",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "build:embed": "node scripts/build-embed.mjs",
+    "build": "tsc -p tsconfig.json --noEmit && vite build && node scripts/build-embed.mjs",
     "preview": "vite preview",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/web-embed.test.mjs"
   },
   "dependencies": {
     "@whiteboard/protocol": "workspace:*",

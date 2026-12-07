@@ -5,6 +5,7 @@
 
 import type {
   ActiveDecision,
+  AgentIntegrationStatus,
   BoardAttachment,
   BoardDecisionOption,
   BoardDecisionResolution,
@@ -19,6 +20,9 @@ import type {
   DecisionSurface,
   DispatcherSummary,
   JoinBarrierState,
+  MemberExecutionMode,
+  MemberLiveActivity,
+  MemberModelSource,
   OfferedProject,
   OriginSurface,
   PostKind,
@@ -52,6 +56,21 @@ export const MCP_TOOL_NAMES = [
 ] as const;
 
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
+
+export interface InstallIntegrationsRequest {
+  clients: ClientKind[];
+}
+
+export interface InstallIntegrationClientResult {
+  client: ClientKind;
+  ok: boolean;
+  status: AgentIntegrationStatus;
+  error?: string;
+}
+
+export interface InstallIntegrationsResponse {
+  results: InstallIntegrationClientResult[];
+}
 
 export type BoardErrorCode =
   | 'UNREAD_BOARD_UPDATES'
@@ -120,6 +139,8 @@ export interface BoardStartRunRequest {
   rolesOverride?: Record<string, RoleOverrideSpec>;
   /** Bind the calling session as this role (e.g. 'tech-lead') with last_pulled_seq = 1, or null */
   bindCallerAs?: string | null;
+  bindCallerExecutionMode?: MemberExecutionMode;
+  bindCallerModelSource?: MemberModelSource | null;
   originSurface?: OriginSurface;
   parentRunId?: string | null;
   attachments?: BoardAttachment[];
@@ -179,6 +200,7 @@ export interface BoardReadResponse {
   stageEpoch: number;
   roleId: string;
   prevLastPulledSeq: number;
+  membersStatus?: Pick<BoardRunMember, 'roleId' | 'sessionState' | 'currentActivity' | 'executionMode'>[];
   lastPulledSeq: number;
   latestSeq: number;
   pullAckToken?: string;
@@ -602,6 +624,7 @@ export interface BootstrapResponse {
   activeRunDetail: RunDetail | null;
   projection: BoardSnapshotProjection;
   standaloneSessions: StandaloneSessionInfo[];
+  liveActivities?: MemberLiveActivity[];
   serverInfo: {
     dbPath: string;
     uptimeMs: number;

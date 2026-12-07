@@ -3,6 +3,8 @@
  * cross-window storage sync, and client-side avatar image compression.
  */
 
+import { safeStorage } from './safeStorage';
+
 export type HudEdge = 'top' | 'bottom' | 'left' | 'right';
 export type HudScale = 'sm' | 'md' | 'lg';
 export type HudPanelMode = 'collapsed' | 'hover' | 'decision';
@@ -31,7 +33,7 @@ export const HUD_SCALE_FACTOR: Record<HudScale, number> = {
 export function readHudPrefs(): HudPrefs {
   if (typeof window === 'undefined') return DEFAULT_HUD_PREFS;
   try {
-    const raw = window.localStorage.getItem(HUD_PREFS_STORAGE_KEY);
+    const raw = safeStorage.getItem(HUD_PREFS_STORAGE_KEY);
     if (!raw) return DEFAULT_HUD_PREFS;
     const parsed = JSON.parse(raw) as Partial<HudPrefs>;
     const edge: HudEdge =
@@ -53,33 +55,21 @@ export function readHudPrefs(): HudPrefs {
 
 export function writeHudPrefs(prefs: HudPrefs): void {
   if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(HUD_PREFS_STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // Ignore storage quota errors
-  }
+  safeStorage.setItem(HUD_PREFS_STORAGE_KEY, JSON.stringify(prefs));
 }
 
 export function readUserAvatar(): string | null {
   if (typeof window === 'undefined') return null;
-  try {
-    const val = window.localStorage.getItem(USER_AVATAR_STORAGE_KEY);
-    return val && val.length > 0 ? val : null;
-  } catch {
-    return null;
-  }
+  const val = safeStorage.getItem(USER_AVATAR_STORAGE_KEY);
+  return val && val.length > 0 ? val : null;
 }
 
 export function writeUserAvatar(dataUrl: string | null): void {
   if (typeof window === 'undefined') return;
-  try {
-    if (dataUrl) {
-      window.localStorage.setItem(USER_AVATAR_STORAGE_KEY, dataUrl);
-    } else {
-      window.localStorage.removeItem(USER_AVATAR_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage quota errors
+  if (dataUrl) {
+    safeStorage.setItem(USER_AVATAR_STORAGE_KEY, dataUrl);
+  } else {
+    safeStorage.removeItem(USER_AVATAR_STORAGE_KEY);
   }
 }
 

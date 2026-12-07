@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CallerContext, ClientKind, OfferedProject } from '@whiteboard/protocol';
@@ -45,6 +46,32 @@ export function findWorkspaceRoot(startDir: string = MODULE_DIR): string {
 export function resolveWorkspaceRoot(): string {
   const envRoot = process.env.WHITEBOARD_WORKSPACE_ROOT?.trim();
   return envRoot ? path.resolve(envRoot) : findWorkspaceRoot(MODULE_DIR);
+}
+
+export function resolveAppDataDir(): string {
+  const base = process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
+    : path.join(os.homedir(), '.local', 'share');
+  return path.resolve(process.env.WHITEBOARD_APP_DATA_DIR || path.join(base, 'Whiteboard'));
+}
+
+export function normalizedPath(file: string): string {
+  const absolute = path.resolve(file);
+  let existing = absolute;
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) existing = path.dirname(existing);
+  const resolved = fs.existsSync(existing)
+    ? path.join(fs.realpathSync.native(existing), path.relative(existing, absolute)) : absolute;
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function resolvePluginAssetsDir(): string {
+  if (process.env.WHITEBOARD_PLUGINS_DIR) return path.resolve(process.env.WHITEBOARD_PLUGINS_DIR);
+  const sibling = path.resolve(MODULE_DIR, '../plugins');
+  return fs.existsSync(sibling) ? sibling : path.join(resolveWorkspaceRoot(), 'packages', 'plugins');
+}
+
+export function resolveEmbedHtmlPath(): string {
+  const bundled = path.join(resolvePluginAssetsDir(), 'whiteboard-embed.html');
+  return fs.existsSync(bundled) ? bundled : path.join(resolveWorkspaceRoot(), 'packages/web/dist-embed/whiteboard-embed.html');
 }
 
 export function resolveDbPath(overridePath?: string): string {

@@ -29,6 +29,7 @@ const ICONS_DIR = path.join(DESKTOP_TAURI_DIR, 'icons');
 const RESOURCES_DIR = path.join(DESKTOP_TAURI_DIR, 'resources');
 const RESOURCES_SERVER_DIR = path.join(RESOURCES_DIR, 'server');
 const RESOURCES_WEB_DIR = path.join(RESOURCES_DIR, 'web');
+const RESOURCES_PLUGINS_DIR = path.join(RESOURCES_DIR, 'plugins');
 
 const PACKAGES_SERVER_DIR = path.join(REPO_ROOT, 'packages', 'server');
 const PACKAGES_WEB_DIR = path.join(REPO_ROOT, 'packages', 'web');
@@ -717,6 +718,16 @@ function copyFileSafe(src, dst, label, allowWindowsHotSwap = false) {
   }
 }
 
+export function bundlePluginAssets(templatesDir, embedHtml, resourcesDir) {
+  const target = path.join(resourcesDir, 'plugins');
+  fs.rmSync(target, { recursive: true, force: true });
+  fs.mkdirSync(target, { recursive: true });
+  for (const name of ['shared', 'antigravity', 'codex', 'deepseek']) {
+    fs.cpSync(path.join(templatesDir, name), path.join(target, name), { recursive: true });
+  }
+  fs.copyFileSync(embedHtml, path.join(target, 'whiteboard-embed.html'));
+}
+
 function assemblePortableRelease() {
   console.log('\n==> 组装独立便携桌面端 release/Whiteboard/');
   const exeName = process.platform === 'win32' ? 'Whiteboard.exe' : 'Whiteboard';
@@ -747,6 +758,7 @@ function assemblePortableRelease() {
   fs.rmSync(releaseWebDir, { recursive: true, force: true });
   fs.mkdirSync(releaseWebDir, { recursive: true });
   fs.cpSync(RESOURCES_WEB_DIR, releaseWebDir, { recursive: true });
+  bundlePluginAssets(RESOURCES_PLUGINS_DIR, path.join(RESOURCES_PLUGINS_DIR, 'whiteboard-embed.html'), RELEASE_RESOURCES_DIR);
 
   const runtimeName = process.platform === 'win32' ? 'node.exe' : 'node';
   const dstNode = path.join(RELEASE_RESOURCES_DIR, 'runtime', runtimeName);
@@ -806,6 +818,7 @@ async function main() {
 
   await bundleServerEntrypoints();
   copyWebDistToResources();
+  bundlePluginAssets(path.join(REPO_ROOT, 'packages/plugins'), path.join(PACKAGES_WEB_DIR, 'dist-embed', 'whiteboard-embed.html'), RESOURCES_DIR);
 
   const { cargoExe, env } = prepareRustAndMsvcEnv();
   const forceOffline = process.env.WHITEBOARD_CARGO_OFFLINE === '1';
@@ -857,7 +870,7 @@ async function main() {
   console.log('==========================================================');
 }
 
-main().catch((err) => {
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) main().catch((err) => {
   console.error(`\n❌ 构建失败: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 });

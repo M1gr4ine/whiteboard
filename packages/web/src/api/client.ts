@@ -1,4 +1,5 @@
 import type {
+  AgentIntegrationStatus,
   AnswerCardRequest,
   AnswerCardResponse,
   BoardAttachment,
@@ -17,6 +18,7 @@ import type {
   BoardStartRunResponse,
   BoardUndoRetractResponse,
   BootstrapResponse,
+  ClientKind,
   CreateRoleProfileRequest,
   CreateRoleProfileResponse,
   CreateWorkflowPresetRequest,
@@ -29,6 +31,8 @@ import type {
   DemoActionResponse,
   DispatcherSummary,
   HealthResponse,
+  InstallIntegrationClientResult,
+  InstallIntegrationsResponse,
   ListModelsResponse,
   ListRunFilesResponse,
   RetryRunMemberResponse,
@@ -43,7 +47,7 @@ import type {
   WorkflowPresetMutationResponse,
   WorkspaceMutationResponse,
 } from '@whiteboard/protocol';
-import { makeCallId } from './format';
+import { makeCallId } from './format.ts';
 
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_POST = 8;
@@ -659,5 +663,38 @@ export const whiteboardApi = {
       throw new Error(`读取附件内容失败 (HTTP ${res.status})`);
     }
     return res.text();
+  },
+
+  fetchIntegrations(
+    refresh = false,
+  ): Promise<{ integrations: AgentIntegrationStatus[] }> {
+    const query = refresh ? '?refresh=true' : '';
+    return requestJson<{ integrations: AgentIntegrationStatus[] }>(
+      `/api/integrations${query}`,
+    );
+  },
+
+  installIntegrations(
+    clients: ClientKind[],
+  ): Promise<InstallIntegrationsResponse> {
+    return requestJson<InstallIntegrationsResponse>(
+      '/api/integrations/install',
+      {
+        method: 'POST',
+        body: JSON.stringify({ clients }),
+      },
+    );
+  },
+
+  uninstallIntegration(
+    client: ClientKind,
+  ): Promise<InstallIntegrationClientResult> {
+    return requestJson<InstallIntegrationClientResult>(
+      `/api/integrations/${encodeURIComponent(client)}/uninstall`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
   },
 };

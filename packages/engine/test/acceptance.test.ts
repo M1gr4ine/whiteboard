@@ -342,11 +342,11 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
         title: 'Run r2 â€” Dead Chain & Point Pull',
         requirement: 'Verify partial pull supersede, dead-chain elimination, and point-pull contiguity',
         presetId: 'parallel-feature',
-        bindCallerAs: 'architect',
+        bindCallerAs: 'tech-lead',
       },
       {
-        participantKey: 'antigravity:arch-1',
-        roleId: 'architect',
+        participantKey: 'antigravity:lead-1',
+        roleId: 'tech-lead',
         client: 'antigravity',
       },
     );
@@ -362,7 +362,7 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
         expectedStageEpoch: 1,
         callId: 'acceptance-350',
       },
-      { participantKey: 'antigravity:arch-1', client: 'antigravity' },
+      { participantKey: 'antigravity:lead-1', client: 'antigravity' },
     );
     assert.equal(archDone.posted, true);
     assert.equal(archDone.post.seq, 2);
@@ -374,7 +374,7 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     // Filler #3 so target post is literally #4 matching AGENT_SPEC.md Â§7.3
     engine.post({
       runId,
-      asRoleId: 'architect',
+      asRoleId: 'tech-lead',
       text: 'Note #3 before contract addendum',
       kind: 'note',
     });
@@ -523,13 +523,13 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     const start = engine.startRun(
       {
         title: 'Run r3 â€” Join Barrier & Decision Race',
-        requirement: 'Test parallel stage [backend, frontend] -> qa and atomic decision race',
+        requirement: 'Test parallel stage [backend, frontend] -> reviewer and atomic decision race',
         presetId: 'parallel-feature',
-        bindCallerAs: 'architect',
+        bindCallerAs: 'tech-lead',
       },
       {
-        participantKey: 'antigravity:arch-race',
-        roleId: 'architect',
+        participantKey: 'antigravity:lead-race',
+        roleId: 'tech-lead',
         client: 'antigravity',
       },
     );
@@ -546,17 +546,17 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
         expectedStageEpoch: 1,
         callId: 'acceptance-528',
       },
-      { participantKey: 'antigravity:arch-race', client: 'antigravity' },
+      { participantKey: 'antigravity:lead-race', client: 'antigravity' },
     );
     assert.equal(archDone.posted, true);
     assert.equal(archDone.stageAdvanced?.toStageId, 'parallel-build');
     assert.equal(archDone.stageAdvanced?.stageEpoch, 2);
     assert.equal(engine.store.getRun(runId)?.stageStartedSeq, archDone.post.seq);
 
-    // @backend and @frontend spawned; @qa MUST STILL BE standby!
+    // @backend and @frontend spawned; @reviewer MUST STILL BE standby!
     assert.equal(engine.store.getMember(runId, 'backend')?.materialization, 'bound');
     assert.equal(engine.store.getMember(runId, 'frontend')?.materialization, 'bound');
-    assert.equal(engine.store.getMember(runId, 'qa')?.materialization, 'standby');
+    assert.equal(engine.store.getMember(runId, 'reviewer')?.materialization, 'standby');
 
     // Post a stage-scoped TTL note in Stage 2 (epoch 2) to verify rollback NEVER resurrects it!
     const stageScopedNote = engine.post({
@@ -577,11 +577,11 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
 
     const spawnsBeforeBackendDone = transport.spawns.length;
 
-    // @backend posts [done] targeting @qa (before @frontend finishes)
+    // @backend posts [done] targeting @reviewer (before @frontend finishes)
     const beDone = engine.post({
       runId,
       asRoleId: 'backend',
-      text: 'Backend API complete. @qa will be notified once frontend joins.',
+      text: 'Backend API complete. @reviewer will be notified once frontend joins.',
       kind: 'deliverable',
       statusTag: 'done',
       callId: 'acceptance-567',
@@ -593,7 +593,7 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     assert.equal(beDone.joinBarrierState?.stageEpoch, 2);
     assert.deepEqual(beDone.joinBarrierState?.completedRoleIds, ['backend']);
     assert.deepEqual(beDone.joinBarrierState?.pendingRoleIds, ['frontend']);
-    assert.equal(engine.store.getMember(runId, 'qa')?.materialization, 'standby');
+    assert.equal(engine.store.getMember(runId, 'reviewer')?.materialization, 'standby');
     assert.equal(transport.spawns.length, spawnsBeforeBackendDone);
 
     // Peer non-interference: @frontend posts [done] WITHOUT reading @backend's post!
@@ -611,17 +611,17 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     assert.equal(feDone.stageAdvanced?.toStageId, 'verify');
     assert.equal(feDone.stageAdvanced?.stageEpoch, 3);
 
-    // Stage 3 (`verify`, epoch 3) unlocked -> @qa lazily spawned!
-    const qaMember = engine.store.getMember(runId, 'qa')!;
-    assert.equal(qaMember.materialization, 'bound');
-    assert.ok(qaMember.participantKey);
-    const qaSpawnPayload = transport.spawns.find((s) => s.roleId === 'qa');
-    assert.equal(qaSpawnPayload?.model, 'gemini-4-carbon');
+    // Stage 3 (`verify`, epoch 3) unlocked -> @reviewer lazily spawned!
+    const reviewerMember = engine.store.getMember(runId, 'reviewer')!;
+    assert.equal(reviewerMember.materialization, 'bound');
+    assert.ok(reviewerMember.participantKey);
+    const reviewerSpawnPayload = transport.spawns.find((s) => s.roleId === 'reviewer');
+    assert.equal(reviewerSpawnPayload?.model, 'gpt-6.2-sol');
 
     // Stage rollback via [changes-requested] -> back to parallel-build with stage_epoch = 4!
     const qaRework = engine.post({
       runId,
-      asRoleId: 'qa',
+      asRoleId: 'reviewer',
       text: '@backend Found edge case in refresh window; rolling back for quick fix.',
       kind: 'deliverable',
       statusTag: 'changes-requested',
@@ -672,7 +672,7 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
 
     const askRes = engine.askUser({
       runId,
-      asRoleId: 'qa',
+      asRoleId: 'reviewer',
       question: 'Should we ship with strict CSP headers enabled in dev preview?',
       whyAsking: 'Two legacy dev widgets inject inline scripts.',
       options: [
@@ -684,8 +684,8 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     assert.equal(engine.store.getRun(runId)?.status, 'waiting_decision');
 
     engine.observeSession({
-      participantKey: qaMember.participantKey!,
-      client: 'antigravity',
+      participantKey: reviewerMember.participantKey!,
+      client: 'codex',
       state: 'idle',
       openRequestCount: 0,
       activeSubagentCount: 0,
@@ -733,8 +733,8 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
 
     const newDeliveries = transport.deliveries.slice(deliveriesBeforeRace);
     assert.equal(newDeliveries.length, 1);
-    assert.equal(newDeliveries[0].roleId, 'qa');
-    assert.equal(newDeliveries[0].model, 'gemini-4-carbon');
+    assert.equal(newDeliveries[0].roleId, 'reviewer');
+    assert.equal(newDeliveries[0].model, 'gpt-6.2-sol');
 
     // ASTRA LOSER REPLAY BUDGET TEST:
     // Suppose autonomous_wakes_since_user re-grows to 5 after winner resolved.
@@ -785,13 +785,13 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     const badMention = engine.post({
       runId,
       asRoleId: 'user',
-      text: 'Please loop in @reviewer and @qa to inspect this.',
+      text: 'Please loop in @reviewer and @investigator to inspect this.',
       kind: 'note',
     });
     assert.equal(badMention.posted, false);
     assert.equal(badMention.code, 'ROLE_DISABLED_IN_WORKFLOW');
     assert.ok(badMention.disabledRoleIds.includes('reviewer'));
-    assert.ok(badMention.disabledRoleIds.includes('qa'));
+    assert.ok(badMention.disabledRoleIds.includes('investigator'));
 
     const backendMember = engine.store.getMember(runId, 'backend')!;
     const backendKey = backendMember.participantKey!;
