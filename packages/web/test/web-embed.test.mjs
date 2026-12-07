@@ -1863,3 +1863,255 @@ test('HttpSseTransport dispatches named live_activity SSE events and liveFolderM
   assert.equal(resolveNextFocusedRoleId('frontend', afterFrontendDone), 'backend');
   assert.equal(resolveNextFocusedRoleId('frontend', []), null);
 });
+
+test('Roadmap B: LiveWorkingFolderStack docks flush onto ChatComposer top edge, Swarm Hive/Flow channels never squish arrows, and CSS obeys zero-filter & reduced-motion laws', async () => {
+  const {
+    axialToPixel,
+    buildEdgeArcSampler,
+    buildHiveEdgePath,
+    evaluateSilkyArrowSweep,
+    HEX_R,
+    isPointInsideFlatHex,
+    resolvePostDirectedTargets,
+  } = await import('../src/components/swarm/hiveCluster.ts');
+
+  // Explicit empty mentions (`explicitMentions: true, mentions: []`) suppress implicit replyToSeq graph edges (P0-1 alignment)
+  assert.deepEqual(
+    resolvePostDirectedTargets(
+      {
+        seq: 12,
+        authorRole: 'frontend',
+        mentions: [],
+        explicitMentions: true,
+        replyToSeq: 3,
+      },
+      new Set(['tech-lead', 'frontend']),
+      new Map([[3, 'tech-lead']]),
+    ),
+    [],
+  );
+
+  // 1. Adjacent Hive cells maintain >= 34 SVG units of visible edge runway (fixing the old 5.2-unit squished triangle bug)
+  const center = { id: '__coordinator__', cx: 0, cy: 0 };
+  const ulPos = axialToPixel(-1, 0);
+  const upperLeft = { id: 'frontend', cx: ulPos.x, cy: ulPos.y };
+  const forwardEdge = buildHiveEdgePath(
+    center,
+    upperLeft,
+    [center, upperLeft],
+    HEX_R + 2.5,
+    { endTrimRadius: HEX_R + 4.5 },
+  );
+  const visibleLen = Math.hypot(
+    forwardEdge.x2 - forwardEdge.x1,
+    forwardEdge.y2 - forwardEdge.y1,
+  );
+  assert.equal(forwardEdge.occluded, false);
+  assert.ok(
+    visibleLen >= 34,
+    `Expected adjacent inter-hex runway >= 34 SVG units so arrows & streams never squish, got ${visibleLen.toFixed(2)}`,
+  );
+
+  // Bidirectional simultaneous edges bend to opposite lanes without penetrating either hexagon
+  const biForward = buildHiveEdgePath(
+    center,
+    upperLeft,
+    [center, upperLeft],
+    HEX_R + 2.5,
+    { endTrimRadius: HEX_R + 4.5, initialBend: 16 },
+  );
+  const biReverse = buildHiveEdgePath(
+    upperLeft,
+    center,
+    [center, upperLeft],
+    HEX_R + 2.5,
+    { endTrimRadius: HEX_R + 4.5, initialBend: 16 },
+  );
+  assert.equal(biForward.curved, true);
+  assert.equal(biReverse.curved, true);
+  const midGap = Math.hypot(
+    biForward.cx - biReverse.cx,
+    biForward.cy - biReverse.cy,
+  );
+  assert.ok(
+    midGap >= 28,
+    `Expected bidirectional control points to separate cleanly (>= 28 units), got ${midGap.toFixed(2)}`,
+  );
+  assert.equal(
+    isPointInsideFlatHex(biForward.x1, biForward.y1, HEX_R, 0),
+    false,
+  );
+  assert.equal(
+    isPointInsideFlatHex(
+      biForward.x2 - upperLeft.cx,
+      biForward.y2 - upperLeft.cy,
+      HEX_R,
+      0,
+    ),
+    false,
+  );
+
+  // 2. AST structural verification: LiveWorkingFolderStack is docked via ChatComposer.topDockSlot (never inside scrollRef)
+  const tsMod = await import('typescript');
+  const ts = tsMod.default ?? tsMod;
+  const chatPaneSrc = fs.readFileSync(
+    path.join(WEB_ROOT, 'src/components/chat/GroupChatPane.tsx'),
+    'utf8',
+  );
+  const folderSrc = fs.readFileSync(
+    path.join(WEB_ROOT, 'src/components/chat/LiveWorkingFolderStack.tsx'),
+    'utf8',
+  );
+  const composerSrc = fs.readFileSync(
+    path.join(WEB_ROOT, 'src/components/chat/ChatComposer.tsx'),
+    'utf8',
+  );
+  const graphSrc = fs.readFileSync(
+    path.join(WEB_ROOT, 'src/components/swarm/SwarmGraphTab.tsx'),
+    'utf8',
+  );
+  const cssSrc = fs.readFileSync(
+    path.join(WEB_ROOT, 'src/styles/index.css'),
+    'utf8',
+  );
+
+  const chatPaneSf = ts.createSourceFile(
+    'GroupChatPane.tsx',
+    chatPaneSrc,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+
+  const collectNodes = (root, pred, out = []) => {
+    if (pred(root)) out.push(root);
+    ts.forEachChild(root, (child) => {
+      collectNodes(child, pred, out);
+    });
+    return out;
+  };
+
+  const folderUsages = collectNodes(
+    chatPaneSf,
+    (n) =>
+      (ts.isJsxSelfClosingElement(n) || ts.isJsxOpeningElement(n)) &&
+      n.tagName.getText(chatPaneSf) === 'LiveWorkingFolderStack',
+  );
+  assert.equal(
+    folderUsages.length,
+    1,
+    'GroupChatPane should render LiveWorkingFolderStack strictly once in the bottom composer dock',
+  );
+
+  // Walk ancestors of `<LiveWorkingFolderStack />` to confirm it sits inside `topDockSlot` of `ChatComposer`
+  let hasTopDockAncestor = false;
+  for (let cur = folderUsages[0].parent; cur; cur = cur.parent) {
+    if (
+      ts.isJsxAttribute(cur) &&
+      cur.name.getText(chatPaneSf) === 'topDockSlot'
+    ) {
+      hasTopDockAncestor = true;
+      break;
+    }
+  }
+  assert.equal(
+    hasTopDockAncestor,
+    true,
+    'LiveWorkingFolderStack must be docked inside ChatComposer topDockSlot rather than floating inside scrollRef',
+  );
+
+  assert.match(composerSrc, /data-testid="composer-top-dock"/);
+  assert.match(folderSrc, /wb-folder-dock-accordion/);
+  assert.match(folderSrc, /wb-folder-ear-indicator/);
+  assert.match(folderSrc, /wb-folder-ear-strip[\s\S]*overflow-x-auto/);
+  assert.match(folderSrc, /className="group relative shrink-0"/);
+  assert.match(folderSrc, /rounded-b-none border border-b-0/);
+  assert.equal(
+    folderSrc.includes('live-folder-expand-chip'),
+    false,
+    'Collapsed folder must retain only composer-docked avatar tab ears without floating expand pill bar',
+  );
+
+  // 3. Silky Source-to-Target Extending Arrow Math (`buildEdgeArcSampler` + `evaluateSilkyArrowSweep`)
+  const curvedSampler = buildEdgeArcSampler(biForward);
+  assert.ok(curvedSampler.totalLength >= 34);
+  const s0 = curvedSampler.sampleAt(0);
+  const sMid = curvedSampler.sampleAt(0.5);
+  const s1 = curvedSampler.sampleAt(1);
+  assert.ok(Math.hypot(s0.x - biForward.x1, s0.y - biForward.y1) < 1e-4);
+  assert.ok(Math.hypot(s1.x - biForward.x2, s1.y - biForward.y2) < 1e-4);
+  // Half arc-length divides chord distances symmetrically on symmetric quadratic Bezier
+  const dStartMid = Math.hypot(sMid.x - s0.x, sMid.y - s0.y);
+  const dMidEnd = Math.hypot(s1.x - sMid.x, s1.y - sMid.y);
+  assert.ok(Math.abs(dStartMid - dMidEnd) < 0.25);
+
+  // Looping sweep: extends from Source (`0 -> 1`), holds full arrow (`dashOffset === 0`), then absorbs tail (`dashOffset < 0`)
+  const fStart = evaluateSilkyArrowSweep(0, true, curvedSampler.totalLength);
+  assert.equal(fStart.headFrac, 0);
+  assert.equal(fStart.dashOffset, 100);
+
+  const fExtending = evaluateSilkyArrowSweep(0.26, true, curvedSampler.totalLength);
+  assert.ok(fExtending.headFrac > 0.45 && fExtending.headFrac < 0.92);
+  assert.equal(fExtending.tailFrac, 0);
+  assert.ok(Math.abs(fExtending.dashOffset - 100 * (1 - fExtending.headFrac)) < 1e-6);
+
+  const fHold = evaluateSilkyArrowSweep(0.58, true, curvedSampler.totalLength);
+  assert.equal(fHold.headFrac, 1);
+  assert.equal(fHold.tailFrac, 0);
+  assert.equal(fHold.dashOffset, 0);
+  assert.ok(fHold.arrivalRingProgress !== null);
+
+  const fAbsorb = evaluateSilkyArrowSweep(0.8, true, curvedSampler.totalLength);
+  assert.equal(fAbsorb.headFrac, 1);
+  assert.ok(fAbsorb.tailFrac > 0.2 && fAbsorb.tailFrac < 1);
+  assert.ok(fAbsorb.dashOffset < -20);
+
+  // One-shot draw freezes cleanly as a full 100% arrow once progress >= 1
+  const fOneShotDone = evaluateSilkyArrowSweep(1.2, false, curvedSampler.totalLength);
+  assert.equal(fOneShotDone.headFrac, 1);
+  assert.equal(fOneShotDone.tailFrac, 0);
+  assert.equal(fOneShotDone.dashOffset, 0);
+  assert.equal(fOneShotDone.headOpacity, 1);
+
+  assert.match(graphSrc, /function SilkyDirectedEdge/);
+  assert.match(graphSrc, /strokeDasharray="100 200"/);
+  assert.match(graphSrc, /wb-hex-active-orbit/);
+  assert.match(graphSrc, /wb-node-active-orbit/);
+
+  // 4. Zero-Filter GPU Compositor Law & Reduced-Motion completeness in index.css
+  const stripCssComments = cssSrc.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(
+    /\b(?:backdrop-filter|filter)\s*:/i.test(stripCssComments),
+    false,
+    'index.css must never declare CSS filter or backdrop-filter',
+  );
+  assert.equal(
+    /transition[^;]*box-shadow/i.test(stripCssComments),
+    false,
+    'index.css must never animate box-shadow',
+  );
+  const folderCssBlocks = stripCssComments.match(/\.wb-folder-[^{]+\{[^}]*\}/g) ?? [];
+  for (const block of folderCssBlocks) {
+    assert.equal(
+      /transition\s*:[^;]*(?:grid-template-columns|border-color|background-color)/i.test(block),
+      false,
+      `Folder CSS must strictly stay within GPU compositor whitelist, got: ${block}`,
+    );
+  }
+
+  for (const requiredClass of [
+    'wb-folder-dock-accordion',
+    'wb-folder-dock-inner',
+    'wb-folder-ear-indicator',
+    'wb-edge-stream-active',
+    'wb-edge-stream-waiting',
+    'wb-hex-active-orbit',
+    'wb-node-active-orbit',
+    'wb-graph-arrival-ring',
+  ]) {
+    assert.ok(
+      cssSrc.includes(`[data-reduced-motion='true'] .${requiredClass}`),
+      `Expected [data-reduced-motion='true'] override for .${requiredClass}`,
+    );
+  }
+});

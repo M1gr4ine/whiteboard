@@ -175,6 +175,7 @@ export function GroupChatPane({
   >(() => new Set());
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const wasNearBottomRef = useRef<boolean>(true);
   const menuRef = useRef<HTMLDivElement>(null);
   const prevScrollRunIdRef = useRef<string | null>(null);
   const prevPullRunIdRef = useRef<string | null>(null);
@@ -257,16 +258,6 @@ export function GroupChatPane({
     [runDetail, liveActivities],
   );
   const hasWorkingFolder = workingFolderEntries.length > 0;
-  const workingFolderScrollSignature = useMemo(
-    () =>
-      workingFolderEntries
-        .map(
-          (e) =>
-            `${e.member.roleId}:${e.activity.phase}:${e.activity.totalSteps}:${e.activity.steps.length}:${e.activity.thoughtLine}`,
-        )
-        .join('|'),
-    [workingFolderEntries],
-  );
 
   const workingCount = useMemo(
     () =>
@@ -494,6 +485,7 @@ export function GroupChatPane({
     if (prevScrollRunIdRef.current === run.runId) return;
     prevScrollRunIdRef.current = run.runId;
     prevLatestSeqRef.current = latestSeq;
+    wasNearBottomRef.current = true;
 
     const snap = () => {
       if (scrollRef.current) {
@@ -504,6 +496,24 @@ export function GroupChatPane({
     const rafId = window.requestAnimationFrame(snap);
     return () => window.cancelAnimationFrame(rafId);
   }, [run.runId, latestSeq]);
+
+  // Keep latest message visible when bottom-docked LiveWorkingFolderStack / Composer resizes viewport
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    let prevClientHeight = container.clientHeight;
+    const ro = new ResizeObserver(() => {
+      const nextClientHeight = container.clientHeight;
+      if (nextClientHeight !== prevClientHeight) {
+        prevClientHeight = nextClientHeight;
+        if (wasNearBottomRef.current) {
+          container.scrollTop = container.scrollHeight;
+        }
+      }
+    });
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [run.runId]);
 
   // Auto-scroll smoothly on new messages or snap on reset
   useEffect(() => {
@@ -531,21 +541,6 @@ export function GroupChatPane({
     }
     prevLatestSeqRef.current = latestSeq;
   }, [latestSeq, effectiveReducedMotion]);
-
-  // Keep bottom-docked LiveWorkingFolderStack visible when user is near the bottom
-  useEffect(() => {
-    if (!hasWorkingFolder) return;
-    const container = scrollRef.current;
-    if (!container) return;
-    const distFromBottom =
-      container.scrollHeight - container.scrollTop - container.clientHeight;
-    if (distFromBottom < 480) {
-      container.scrollTo({
-        top: container.scrollHeight,
-        behavior: effectiveReducedMotion ? 'auto' : 'smooth',
-      });
-    }
-  }, [hasWorkingFolder, workingFolderScrollSignature, effectiveReducedMotion]);
 
   // Scroll swept brief into view when Pull-Horizon advances
   useEffect(() => {
@@ -1106,6 +1101,11 @@ export function GroupChatPane({
           {/* Scrollable Group Chat Stream + Right-Gutter Pull-Horizon Rail */}
           <div
             ref={scrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              wasNearBottomRef.current =
+                el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+            }}
             className="flex-1 overflow-y-auto"
             style={{ backgroundColor: 'var(--md-sys-color-surface)' }}
           >
@@ -1131,22 +1131,7 @@ export function GroupChatPane({
                   )}
 
                   {streamPosts.length === 0 ? (
-                    hasWorkingFolder ? (
-                      <div className="flex items-stretch pt-2">
-                        <div className="min-w-0 flex-1 pb-2">
-                          <LiveWorkingFolderStack
-                            runDetail={runDetail}
-                            roles={roles}
-                            providers={providers}
-                            liveActivities={liveActivities}
-                            isLight={isLight}
-                            reducedMotion={effectiveReducedMotion}
-                            onOpenMembersTab={handleOpenMembersInPanel}
-                          />
-                        </div>
-                        <div className="w-11 shrink-0" aria-hidden="true" />
-                      </div>
-                    ) : (
+                    hasWorkingFolder ? null : (
                       <div
                         className="my-12 rounded-[20px] px-6 py-10 text-center"
                         style={{
@@ -1175,83 +1160,67 @@ export function GroupChatPane({
                       </div>
                     )
                   ) : (
-                    <>
-                      {streamPosts.map((post, idx) => {
-                        const anchoredHere = pullAnchors.get(post.seq) ?? [];
-                        const isFirstRow =
-                          topAnchoredMembers.length === 0 && idx === 0;
-                        const isLastRow = idx === streamPosts.length - 1;
+                    streamPosts.map((post, idx) => {
+                      const anchoredHere = pullAnchors.get(post.seq) ?? [];
+                      const isFirstRow =
+                        topAnchoredMembers.length === 0 && idx === 0;
+                      const isLastRow = idx === streamPosts.length - 1;
 
-                        return (
-                          <div
-                            key={post.seq}
-                            data-post-seq={post.seq}
-                            className="flex items-stretch"
-                          >
-                            <div className="min-w-0 flex-1 pb-4">
-                              <BriefMessageRow
-                                post={post}
-                                runDetail={runDetail}
-                                roles={roles}
-                                userAvatarUrl={userAvatarUrl}
-                                isLatestByAuthor={
-                                  latestSeqByAuthor.get(post.authorRole) ===
-                                  post.seq
-                                }
-                                undoDeadlineMs={retractedUndoMap?.[post.seq]}
-                                isSwept={sweptSeqs.has(post.seq)}
-                                sweepTick={sweepTick}
-                                isLight={isLight}
-                                reducedMotion={effectiveReducedMotion}
-                                onEditPost={onEditPost}
-                                onRetractPost={onRetractPost}
-                                onUndoRetract={onUndoRetract}
-                                onRequestSupersede={setSupersedeTarget}
-                                onAnswerDecision={onAnswerDecision}
-                                onOpenInBoard={handleOpenPostInBoard}
-                              />
-                            </div>
-
-                            <ChatPullHorizonCell
+                      return (
+                        <div
+                          key={post.seq}
+                          data-post-seq={post.seq}
+                          className="flex items-stretch"
+                        >
+                          <div className="min-w-0 flex-1 pb-4">
+                            <BriefMessageRow
+                              post={post}
                               runDetail={runDetail}
                               roles={roles}
-                              anchoredMembers={anchoredHere}
-                              latestSeq={latestSeq}
-                              isFirst={isFirstRow}
-                              isLast={isLastRow}
+                              userAvatarUrl={userAvatarUrl}
+                              isLatestByAuthor={
+                                latestSeqByAuthor.get(post.authorRole) ===
+                                post.seq
+                              }
+                              undoDeadlineMs={retractedUndoMap?.[post.seq]}
+                              isSwept={sweptSeqs.has(post.seq)}
+                              sweepTick={sweepTick}
                               isLight={isLight}
-                              recentlyPulledRoleIds={recentlyPulledRoleIds}
                               reducedMotion={effectiveReducedMotion}
+                              onEditPost={onEditPost}
+                              onRetractPost={onRetractPost}
+                              onUndoRetract={onUndoRetract}
+                              onRequestSupersede={setSupersedeTarget}
+                              onAnswerDecision={onAnswerDecision}
+                              onOpenInBoard={handleOpenPostInBoard}
                             />
                           </div>
-                        );
-                      })}
 
-                      {hasWorkingFolder && (
-                        <div className="flex items-stretch pt-1">
-                          <div className="min-w-0 flex-1 pb-2">
-                            <LiveWorkingFolderStack
-                              runDetail={runDetail}
-                              roles={roles}
-                              providers={providers}
-                              liveActivities={liveActivities}
-                              isLight={isLight}
-                              reducedMotion={effectiveReducedMotion}
-                              onOpenMembersTab={handleOpenMembersInPanel}
-                            />
-                          </div>
-                          <div className="w-11 shrink-0" aria-hidden="true" />
+                          <ChatPullHorizonCell
+                            runDetail={runDetail}
+                            roles={roles}
+                            anchoredMembers={anchoredHere}
+                            latestSeq={latestSeq}
+                            isFirst={isFirstRow}
+                            isLast={isLastRow}
+                            isLight={isLight}
+                            recentlyPulledRoleIds={recentlyPulledRoleIds}
+                            reducedMotion={effectiveReducedMotion}
+                          />
                         </div>
-                      )}
-                    </>
+                      );
+                    })
                   )}
                 </div>
               </LayoutGroup>
             </div>
           </div>
 
-          {/* Clean M3 Bottom Composer (Stop button when working & input empty; Send button when typing) */}
-          <div className="mx-auto w-full max-w-[920px]">
+          {/* Unified M3 Bottom Dock: LiveWorkingFolderStack flush on top of ChatComposer */}
+          <div
+            data-testid="chat-bottom-dock"
+            className="mx-auto w-full max-w-[920px] shrink-0"
+          >
             <ChatComposer
               runId={run.runId}
               isSwarm={isSwarm}
@@ -1268,6 +1237,19 @@ export function GroupChatPane({
               onRecoverRun={onRecoverRun ?? onResumeRun}
               isLight={isLight}
               reducedMotion={effectiveReducedMotion}
+              topDockSlot={
+                hasWorkingFolder ? (
+                  <LiveWorkingFolderStack
+                    runDetail={runDetail}
+                    roles={roles}
+                    providers={providers}
+                    liveActivities={liveActivities}
+                    isLight={isLight}
+                    reducedMotion={effectiveReducedMotion}
+                    onOpenMembersTab={handleOpenMembersInPanel}
+                  />
+                ) : null
+              }
               onSubmitPost={onPostMessage}
             />
           </div>

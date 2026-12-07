@@ -7,7 +7,7 @@ import { getRoleDisplayName, parseRoleInstance } from '../../api/format.ts';
 
 export const HEX_R = 88;
 export const SQRT3 = Math.sqrt(3);
-export const HEX_STEP_R = HEX_R + 6; // Crisp ~10.4-unit channel between adjacent honeycomb faces
+export const HEX_STEP_R = HEX_R + 24; // Spacious ~41.6-unit channel so inter-hex arrows & streams never squish
 export const HEX_LOGICAL_WIDTH = HEX_R * 2;
 export const HEX_LOGICAL_HEIGHT = SQRT3 * HEX_R;
 
@@ -214,6 +214,10 @@ export function buildHiveEdgePath(
   to: { cx: number; cy: number; id: string },
   obstacles: ReadonlyArray<{ cx: number; cy: number; id: string }>,
   trimRadius = HEX_R + 3,
+  options?: {
+    endTrimRadius?: number;
+    initialBend?: number;
+  },
 ): HiveEdgeGeometry {
   const dx = to.cx - from.cx;
   const dy = to.cy - from.cy;
@@ -230,14 +234,21 @@ export function buildHiveEdgePath(
     (o) => o.id !== from.id && o.id !== to.id,
   );
 
+  // Seal each unrelated cell's honeycomb slot territory (`HEX_STEP_R - 2`) so cross-hive
+  // detours route cleanly around the outer perimeter instead of threading internal alleys.
+  const obstacleTerritoryRadius = Math.max(HEX_R + 1.5, HEX_STEP_R - 2);
+  const resolvedEndTrimRadius = options?.endTrimRadius ?? trimRadius;
+  const firstBend = options?.initialBend ?? 0;
+
   const candidateBends = [
-    0,
-    HEX_R * 1.45,
-    -HEX_R * 1.45,
-    HEX_R * 2.25,
-    -HEX_R * 2.25,
-    HEX_R * 3.1,
-    -HEX_R * 3.1,
+    firstBend,
+    ...(firstBend !== 0 ? [0] : []),
+    HEX_STEP_R * 1.45,
+    -HEX_STEP_R * 1.45,
+    HEX_STEP_R * 2.25,
+    -HEX_STEP_R * 2.25,
+    HEX_STEP_R * 3.1,
+    -HEX_STEP_R * 3.1,
   ];
 
   const evaluateCandidate = (bend: number) => {
@@ -253,7 +264,7 @@ export function buildHiveEdgePath(
       : Math.atan2(-dy, -dx);
 
     const startTrim = hexRayRadius(startAngle, trimRadius);
-    const endTrim = hexRayRadius(endAngle, trimRadius);
+    const endTrim = hexRayRadius(endAngle, resolvedEndTrimRadius);
 
     const x1 = from.cx + Math.cos(startAngle) * startTrim;
     const y1 = from.cy + Math.sin(startAngle) * startTrim;
@@ -270,7 +281,14 @@ export function buildHiveEdgePath(
         : y1 + (y2 - y1) * t;
 
       for (const obs of otherCells) {
-        if (isPointInsideFlatHex(bx - obs.cx, by - obs.cy, HEX_R + 1.5, 0)) {
+        if (
+          isPointInsideFlatHex(
+            bx - obs.cx,
+            by - obs.cy,
+            obstacleTerritoryRadius,
+            0,
+          )
+        ) {
           collides = true;
           break;
         }
@@ -455,9 +473,9 @@ export function clusterHiveThreadGroups<T extends HiveThreadInput>(
 /* Directional Message Flow & Flight Deduplication (#39 / #42 / #47)          */
 /* -------------------------------------------------------------------------- */
 
-export const HIVE_DOT_DURATION_MS = 700;
+export const HIVE_DOT_DURATION_MS = 1800;
 export const MENTIONS_DOT_DURATION_MS = 900;
-export const MENTIONS_HIGHLIGHT_DURATION_MS = 1600;
+export const MENTIONS_HIGHLIGHT_DURATION_MS = 1800;
 export const LIVE_BURST_SKIP_THRESHOLD = 3;
 export const STALE_LIVE_EVENT_MAX_AGE_MS = 30_000;
 const CLOCK_SKEW_TOLERANCE_MS = 20;
@@ -466,6 +484,7 @@ export interface GraphPostLike {
   seq: number;
   authorRole: string;
   mentions: readonly string[];
+  explicitMentions?: boolean;
   replyToSeq?: number | null;
   createdAtMs?: number;
   isReconnectCatchup?: boolean;
@@ -604,6 +623,7 @@ export function resolvePostDirectedTargets(
 
   if (
     !hasValidTargetRoleMention &&
+    !post.explicitMentions &&
     post.replyToSeq !== null &&
     post.replyToSeq !== undefined &&
     authorBySeq
@@ -876,4 +896,284 @@ export function stepReplaySeqTrigger(
     return false;
   }
   return prev !== currentSeq;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Silky Source-to-Target Sweeping Arrow Geometry & Easing                    */
+/* -------------------------------------------------------------------------- */
+
+export interface EdgeCurveControlPoints {
+  x1: number;
+  y1: number;
+  cx: number;
+  cy: number;
+  x2: number;
+  y2: number;
+  curved: boolean;
+}
+
+export interface EdgeArcSample {
+  x: number;
+  y: number;
+  angleDeg: number;
+}
+
+export interface EdgeArcSampler {
+  totalLength: number;
+  start: EdgeArcSample;
+  end: EdgeArcSample;
+  sampleAt: (arcFrac: number) => EdgeArcSample;
+}
+
+/**
+ * Builds an arc-length parameterized sampler for a straight or quadratic Bezier edge
+ * so a moving tip arrowhead stays sub-pixel locked to SVG `pathLength="100"` `stroke-dashoffset`.
+ */
+export function buildEdgeArcSampler(
+  geom: EdgeCurveControlPoints,
+): EdgeArcSampler {
+  const { x1, y1, cx, cy, x2, y2, curved } = geom;
+
+  if (!curved) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const totalLength = Math.hypot(dx, dy) || 1;
+    const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+    const start: EdgeArcSample = { x: x1, y: y1, angleDeg };
+    const end: EdgeArcSample = { x: x2, y: y2, angleDeg };
+    return {
+      totalLength,
+      start,
+      end,
+      sampleAt(rawFrac: number): EdgeArcSample {
+        const f = rawFrac <= 0 ? 0 : rawFrac >= 1 ? 1 : rawFrac;
+        return {
+          x: x1 + dx * f,
+          y: y1 + dy * f,
+          angleDeg,
+        };
+      },
+    };
+  }
+
+  const STEPS = 36;
+  const ts = new Float64Array(STEPS + 1);
+  const cum = new Float64Array(STEPS + 1);
+  let prevX = x1;
+  let prevY = y1;
+  let acc = 0;
+
+  for (let i = 1; i <= STEPS; i++) {
+    const t = i / STEPS;
+    const mt = 1 - t;
+    const bx = mt * mt * x1 + 2 * mt * t * cx + t * t * x2;
+    const by = mt * mt * y1 + 2 * mt * t * cy + t * t * y2;
+    acc += Math.hypot(bx - prevX, by - prevY);
+    ts[i] = t;
+    cum[i] = acc;
+    prevX = bx;
+    prevY = by;
+  }
+
+  const totalLength = acc || 1;
+  const evalAtT = (t: number): EdgeArcSample => {
+    const mt = 1 - t;
+    const x = mt * mt * x1 + 2 * mt * t * cx + t * t * x2;
+    const y = mt * mt * y1 + 2 * mt * t * cy + t * t * y2;
+    const tx = 2 * mt * (cx - x1) + 2 * t * (x2 - cx);
+    const ty = 2 * mt * (cy - y1) + 2 * t * (y2 - cy);
+    const angleDeg =
+      Math.abs(tx) + Math.abs(ty) > 1e-6
+        ? (Math.atan2(ty, tx) * 180) / Math.PI
+        : (Math.atan2(y2 - y1, x2 - x1) * 180) / Math.PI;
+    return { x, y, angleDeg };
+  };
+
+  const start = evalAtT(0);
+  const end = evalAtT(1);
+
+  return {
+    totalLength,
+    start,
+    end,
+    sampleAt(rawFrac: number): EdgeArcSample {
+      if (rawFrac <= 0) return start;
+      if (rawFrac >= 1) return end;
+      const target = rawFrac * totalLength;
+      let lo = 0;
+      let hi = STEPS;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] <= target) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      const segStart = cum[lo];
+      const segSpan = cum[hi] - segStart;
+      const local = segSpan > 1e-6 ? (target - segStart) / segSpan : 0;
+      const t = ts[lo] + (ts[hi] - ts[lo]) * local;
+      return evalAtT(t);
+    },
+  };
+}
+
+export function solveCubicBezier(
+  p1x: number,
+  p1y: number,
+  p2x: number,
+  p2y: number,
+  x: number,
+): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+
+  const cx = 3 * p1x;
+  const bx = 3 * (p2x - p1x) - cx;
+  const ax = 1 - cx - bx;
+
+  const cy = 3 * p1y;
+  const by = 3 * (p2y - p1y) - cy;
+  const ay = 1 - cy - by;
+
+  const sampleX = (t: number) => ((ax * t + bx) * t + cx) * t;
+  const sampleSlopeX = (t: number) => (3 * ax * t + 2 * bx) * t + cx;
+  const sampleY = (t: number) => ((ay * t + by) * t + cy) * t;
+
+  let t = x;
+  for (let i = 0; i < 6; i++) {
+    const err = sampleX(t) - x;
+    if (Math.abs(err) < 1e-6) break;
+    const slope = sampleSlopeX(t);
+    if (Math.abs(slope) < 1e-6) break;
+    t -= err / slope;
+  }
+
+  if (t < 0 || t > 1 || Math.abs(sampleX(t) - x) > 1e-4) {
+    let lo = 0;
+    let hi = 1;
+    t = x;
+    for (let i = 0; i < 10; i++) {
+      const cur = sampleX(t);
+      if (Math.abs(cur - x) < 1e-6) break;
+      if (cur < x) lo = t;
+      else hi = t;
+      t = 0.5 * (lo + hi);
+    }
+  }
+
+  return sampleY(t);
+}
+
+export interface SilkyArrowSweepFrame {
+  headFrac: number;
+  tailFrac: number;
+  /** SVG `stroke-dashoffset` for `<path pathLength="100" strokeDasharray="100 200">` */
+  dashOffset: number;
+  shaftOpacity: number;
+  headOpacity: number;
+  /** `[0..1]` arrival ring progress right when the arrowhead tip lands at Target, or `null` */
+  arrivalRingProgress: number | null;
+}
+
+/**
+ * Evaluates a silky source-to-target extending arrow frame:
+ * - `loop === false` (one-shot live completion or timeline replay): draws smoothly from
+ *   Source (`0%`) to Target (`100%`) with the arrowhead riding at the leading tip, then freezes at `100%`.
+ * - `loop === true` (active live flow / awaiting response): smoothly extends from Source (`0%`)
+ *   to Target (`100%`), holds the full arrow briefly so direction reads effortlessly, then
+ *   glides the tail smoothly into Target before starting the next sweep.
+ */
+export function evaluateSilkyArrowSweep(
+  progress: number,
+  loop: boolean,
+  totalLength = 40,
+): SilkyArrowSweepFrame {
+  const safeLen = Math.max(12, totalLength);
+
+  if (!loop) {
+    if (progress <= 0) {
+      return {
+        headFrac: 0,
+        tailFrac: 0,
+        dashOffset: 100,
+        shaftOpacity: 0,
+        headOpacity: 0,
+        arrivalRingProgress: null,
+      };
+    }
+    const clamped = progress >= 1 ? 1 : progress;
+    const u =
+      clamped >= 1 ? 1 : solveCubicBezier(0.26, 0.08, 0.16, 1.0, clamped);
+    const drawnUnits = u * safeLen;
+    const headOpacity = Math.min(1, drawnUnits / 6.5);
+    const shaftOpacity = Math.min(0.95, 0.22 + (drawnUnits / 5) * 0.73);
+    const arrivalRingProgress =
+      progress >= 0.9 && progress <= 1.62 ? (progress - 0.9) / 0.72 : null;
+
+    return {
+      headFrac: u,
+      tailFrac: 0,
+      dashOffset: 100 * (1 - u),
+      shaftOpacity,
+      headOpacity,
+      arrivalRingProgress,
+    };
+  }
+
+  const tau = ((progress % 1) + 1) % 1;
+
+  // Phase 1 (0.00 -> 0.52): Silky extension from Source (`这头`) to Target (`那头`)
+  if (tau <= 0.52) {
+    const p1 = tau / 0.52;
+    const u = solveCubicBezier(0.28, 0.06, 0.16, 1.0, p1);
+    const drawnUnits = u * safeLen;
+    return {
+      headFrac: u,
+      tailFrac: 0,
+      dashOffset: 100 * (1 - u),
+      shaftOpacity: Math.min(0.95, 0.2 + (drawnUnits / 5) * 0.75),
+      headOpacity: Math.min(1, drawnUnits / 6.5),
+      arrivalRingProgress: tau >= 0.48 ? (tau - 0.48) / 0.26 : null,
+    };
+  }
+
+  // Phase 2 (0.52 -> 0.65): Full-span arrow hold connecting Source directly to Target
+  if (tau <= 0.65) {
+    return {
+      headFrac: 1,
+      tailFrac: 0,
+      dashOffset: 0,
+      shaftOpacity: 0.95,
+      headOpacity: 1,
+      arrivalRingProgress: (tau - 0.48) / 0.26,
+    };
+  }
+
+  // Phase 3 (0.65 -> 0.96): Silky tail absorption into Target while head holds at Target
+  if (tau < 0.96) {
+    const p3 = (tau - 0.65) / 0.31;
+    const v = solveCubicBezier(0.4, 0.0, 0.2, 1.0, p3);
+    const rawFade = p3 <= 0.42 ? 1 : 1 - (p3 - 0.42) / 0.58;
+    const fade = rawFade * rawFade * (3 - 2 * rawFade);
+    return {
+      headFrac: 1,
+      tailFrac: v,
+      dashOffset: -100 * v,
+      shaftOpacity: 0.95 * fade,
+      headOpacity: fade,
+      arrivalRingProgress: tau <= 0.74 ? (tau - 0.48) / 0.26 : null,
+    };
+  }
+
+  // Phase 4 (0.96 -> 1.00): Calm breath before next sweep emerges from Source
+  return {
+    headFrac: 0,
+    tailFrac: 0,
+    dashOffset: 100,
+    shaftOpacity: 0,
+    headOpacity: 0,
+    arrivalRingProgress: null,
+  };
 }

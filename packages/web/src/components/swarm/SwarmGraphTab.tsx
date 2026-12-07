@@ -27,10 +27,12 @@ import {
 } from '../chat/chatUtils';
 import {
   axialToPixel,
+  buildEdgeArcSampler,
   buildHiveEdgePath,
   clusterHiveThreadGroups,
   compactHexTitle,
   createGraphMotionTracker,
+  evaluateSilkyArrowSweep,
   flatHexPoints,
   generateAxialRingOffsets,
   HEX_LOGICAL_HEIGHT,
@@ -46,6 +48,7 @@ import {
   SQRT3,
   stepLiveGraphDeliveries,
   stepReplaySeqTrigger,
+  type EdgeArcSampler,
   type HiveClusterGroup,
 } from './hiveCluster';
 import {
@@ -79,6 +82,247 @@ interface LiveRoleEdgeFlight {
   toRoleId: string;
   token: string;
   seq: number;
+}
+
+type SilkyEdgeAnimationMode =
+  | 'loop_active'
+  | 'loop_waiting'
+  | 'oneshot_draw'
+  | 'static';
+
+interface SilkyDirectedEdgeProps {
+  domId: string;
+  d: string;
+  sampler: EdgeArcSampler;
+  strokeColor: string;
+  strokeWidth: number;
+  mode: SilkyEdgeAnimationMode;
+  animToken: string | null;
+  phaseOffsetFrac?: number;
+  oneShotDurMs?: number;
+  dimmed?: boolean;
+  dashedWhenStatic?: boolean;
+  hasBurstAura?: boolean;
+  tipTestId?: string;
+}
+
+const ARROW_HEAD_CHEVRON_PATH = 'M -7.8 -4.0 L 2.2 0 L -7.8 4.0 L -5.0 0 Z';
+
+/**
+ * Renders a silky source-to-target extending arrow (`从这头指向那头`) at native display
+ * refresh rate (60/120fps) updating ONLY GPU-composited `stroke-dashoffset`, `transform`,
+ * and `opacity` — zero CSS blur filters, zero `<path d>` re-tessellation, and zero SMIL jitter.
+ */
+function SilkyDirectedEdge({
+  domId,
+  d,
+  sampler,
+  strokeColor,
+  strokeWidth,
+  mode,
+  animToken,
+  phaseOffsetFrac = 0,
+  oneShotDurMs = 760,
+  dimmed = false,
+  dashedWhenStatic = false,
+  hasBurstAura = false,
+  tipTestId,
+}: SilkyDirectedEdgeProps) {
+  const shaftRef = useRef<SVGPathElement | null>(null);
+  const headRef = useRef<SVGGElement | null>(null);
+  const ringRef = useRef<SVGCircleElement | null>(null);
+  const startedAtRef = useRef<number | null>(null);
+  const lastTokenRef = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    if (mode === 'static') {
+      startedAtRef.current = null;
+      lastTokenRef.current = animToken;
+      return;
+    }
+
+    const now =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    if (animToken !== null && animToken !== lastTokenRef.current) {
+      startedAtRef.current = now;
+      lastTokenRef.current = animToken;
+    } else {
+      if (animToken === null) {
+        lastTokenRef.current = null;
+      }
+      if (startedAtRef.current === null) {
+        const cycleMs = mode === 'loop_waiting' ? 2050 : 1720;
+        startedAtRef.current =
+          mode === 'oneshot_draw' ? now : now - phaseOffsetFrac * cycleMs;
+      }
+    }
+
+    const isLoop = mode === 'loop_active' || mode === 'loop_waiting';
+    const durationMs =
+      mode === 'oneshot_draw'
+        ? Math.max(240, oneShotDurMs)
+        : mode === 'loop_waiting'
+          ? 2050
+          : 1720;
+
+    let rafId = 0;
+    let cancelled = false;
+
+    const applyFrame = (ts: number) => {
+      if (cancelled) return;
+      const anchor = startedAtRef.current ?? ts;
+      const rawProgress = Math.max(0, (ts - anchor) / durationMs);
+      const frame = evaluateSilkyArrowSweep(
+        rawProgress,
+        isLoop,
+        sampler.totalLength,
+      );
+      const tip = sampler.sampleAt(frame.headFrac);
+
+      const shaftEl = shaftRef.current;
+      if (shaftEl) {
+        shaftEl.style.strokeDashoffset = frame.dashOffset.toFixed(2);
+        shaftEl.style.opacity = frame.shaftOpacity.toFixed(3);
+      }
+
+      const headEl = headRef.current;
+      if (headEl) {
+        headEl.setAttribute(
+          'transform',
+          `translate(${tip.x.toFixed(2)} ${tip.y.toFixed(2)}) rotate(${tip.angleDeg.toFixed(2)})`,
+        );
+        headEl.style.opacity = frame.headOpacity.toFixed(3);
+      }
+
+      const ringEl = ringRef.current;
+      if (ringEl) {
+        if (frame.arrivalRingProgress !== null) {
+          const rp = Math.min(1, Math.max(0, frame.arrivalRingProgress));
+          const ringScale = 0.55 + 1.45 * rp;
+          const ringOpacity = 0.72 * (1 - rp) * (1 - rp);
+          ringEl.style.opacity = ringOpacity.toFixed(3);
+          ringEl.style.transform = `scale(${ringScale.toFixed(3)})`;
+        } else {
+          ringEl.style.opacity = '0';
+        }
+      }
+
+      // Stop scheduling rAF once a one-shot draw and its arrival ring settle completely
+      if (!isLoop && rawProgress >= 1.65) {
+        return;
+      }
+      if (typeof window !== 'undefined' && window.requestAnimationFrame) {
+        rafId = window.requestAnimationFrame(applyFrame);
+      }
+    };
+
+    applyFrame(now);
+
+    return () => {
+      cancelled = true;
+      if (rafId && typeof window !== 'undefined' && window.cancelAnimationFrame) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [mode, animToken, sampler, phaseOffsetFrac, oneShotDurMs]);
+
+  const { end } = sampler;
+
+  if (mode === 'static') {
+    const restOpacity = dimmed ? 0.34 : 0.88;
+    return (
+      <g>
+        <path
+          id={domId}
+          d={d}
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          strokeDasharray={dashedWhenStatic ? '4 4' : undefined}
+          opacity={restOpacity}
+        />
+        <g
+          transform={`translate(${end.x.toFixed(2)} ${end.y.toFixed(2)}) rotate(${end.angleDeg.toFixed(2)})`}
+          opacity={dimmed ? 0.36 : 0.95}
+          className="pointer-events-none"
+        >
+          <path d={ARROW_HEAD_CHEVRON_PATH} fill={strokeColor} />
+        </g>
+      </g>
+    );
+  }
+
+  return (
+    <g>
+      {/* Subtle grounded guide rail + soft destination target cue */}
+      <path
+        id={domId}
+        d={d}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth={Math.max(1.25, strokeWidth - 0.3)}
+        strokeLinecap="round"
+        opacity={0.18}
+      />
+      <g
+        transform={`translate(${end.x.toFixed(2)} ${end.y.toFixed(2)}) rotate(${end.angleDeg.toFixed(2)})`}
+        opacity={0.22}
+        className="pointer-events-none"
+      >
+        <path d={ARROW_HEAD_CHEVRON_PATH} fill={strokeColor} />
+      </g>
+
+      {/* Silky extending solid arrow shaft (`pathLength=100`, `stroke-dasharray=100 200`) */}
+      <path
+        ref={shaftRef}
+        d={d}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth={strokeWidth + (hasBurstAura ? 0.45 : 0.25)}
+        strokeLinecap="round"
+        pathLength={100}
+        strokeDasharray="100 200"
+        style={{ strokeDashoffset: 100, opacity: 0 }}
+        className="pointer-events-none"
+      />
+
+      {/* Synchronized destination arrival pulse ring (fires right when tip touches Target) */}
+      <circle
+        ref={ringRef}
+        cx={end.x}
+        cy={end.y}
+        r={5}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth={1.45}
+        style={{
+          transformBox: 'fill-box',
+          transformOrigin: 'center',
+          opacity: 0,
+        }}
+        className="pointer-events-none"
+      />
+
+      {/* Leading tip arrowhead riding smoothly from Source (`这头`) to Target (`那头`) */}
+      <g
+        ref={headRef}
+        data-testid={tipTestId}
+        style={{ opacity: 0 }}
+        className="pointer-events-none"
+      >
+        <circle
+          cx={-1.6}
+          cy={0}
+          r={5.4}
+          fill={strokeColor}
+          opacity={hasBurstAura ? 0.22 : 0.13}
+        />
+        <path d={ARROW_HEAD_CHEVRON_PATH} fill={strokeColor} />
+      </g>
+    </g>
+  );
 }
 
 export function SwarmGraphTab({
@@ -124,8 +368,6 @@ export function SwarmGraphTab({
   const [selectedCellId, setSelectedCellId] = useState<string | null>(null);
 
   const hiveStageRef = useRef<HTMLDivElement | null>(null);
-  const graphSvgRef = useRef<SVGSVGElement | null>(null);
-  const startedAnimNodesRef = useRef<WeakSet<Element>>(new WeakSet());
   const motionTrackerRef = useRef(createGraphMotionTracker());
   const motionTimersRef = useRef<Set<number>>(new Set());
   const replayNonceRef = useRef(0);
@@ -214,7 +456,6 @@ export function SwarmGraphTab({
     setLiveHiveRoleFlights([]);
     setLiveMentionHighlights({});
     setActiveReplayMotion(null);
-    startedAnimNodesRef.current = new WeakSet();
   }, [run.runId]);
 
   useEffect(() => {
@@ -342,27 +583,6 @@ export function SwarmGraphTab({
     }, dur + 40);
     motionTimersRef.current.add(timer);
   }, [graphMode, currentPost, isLive, effectiveReducedMotion]);
-
-  // Explicitly start newly mounted SVG `<animateMotion begin="indefinite">` elements
-  // on the current document clock (tracking actual DOM nodes via WeakSet so stable edges
-  // play once without restarting, while any genuinely new DOM node never gets stuck) (#47 P1-3)
-  useLayoutEffect(() => {
-    if (effectiveReducedMotion) return;
-    const svg = graphSvgRef.current;
-    if (!svg) return;
-    const animNodes = svg.querySelectorAll<
-      SVGAnimationElement & { beginElement?: () => void }
-    >('animateMotion[data-anim-token]');
-    animNodes.forEach((node) => {
-      if (startedAnimNodesRef.current.has(node)) return;
-      startedAnimNodesRef.current.add(node);
-      try {
-        node.beginElement?.();
-      } catch {
-        // Ignore in non-SMIL test stubs
-      }
-    });
-  });
 
   const coordinatorMember =
     memberMap.get(coordinatorRoleId) ?? members[0] ?? null;
@@ -528,7 +748,7 @@ export function SwarmGraphTab({
       maxY = Math.max(maxY, c.cy + halfH);
     }
 
-    const pad = 10;
+    const pad = 14;
     minX -= pad;
     maxX += pad;
     minY -= pad;
@@ -545,18 +765,39 @@ export function SwarmGraphTab({
     const coordCell = cells[0];
     cellByRole.set(coordinatorRoleId, coordCell);
 
+    const busyCellIds = new Set<string>();
+    if (isLive) {
+      for (const m of members) {
+        const isBusy =
+          getMemberBotActivity(m, runDetail) === 'working' ||
+          getAwaitingExternalSeq(m) !== null;
+        if (!isBusy) continue;
+        const c = cellByRole.get(m.roleId);
+        if (c) busyCellIds.add(c.id);
+      }
+    }
+
+    interface PlannedHexEdge {
+      fromCell: HexCell;
+      toCell: HexCell;
+      seqForIdentity: number;
+      kind: 'just_sent' | 'waiting' | 'done';
+      animToken: string | null;
+      isContinuousFlow: boolean;
+    }
+
     interface HexEdge {
       key: string;
       domId: string;
       pairKey: string;
       d: string;
-      x2: number;
-      y2: number;
+      sampler: EdgeArcSampler;
       kind: 'just_sent' | 'waiting' | 'done';
       animToken: string | null;
+      isContinuousFlow: boolean;
     }
 
-    const edges: HexEdge[] = [];
+    const planned: PlannedHexEdge[] = [];
     const seenPairs = new Set<string>();
 
     // Map live in-flight role pairs to stable cell-pair identities (#47 P1-3)
@@ -578,42 +819,41 @@ export function SwarmGraphTab({
       }
     }
 
-    const tryPushEdge = (
+    const tryPlanEdge = (
       fromCell: HexCell | undefined,
       toCell: HexCell | undefined,
       seqForIdentity: number,
       kind: HexEdge['kind'],
       animToken: string | null,
-    ) => {
-      if (!fromCell || !toCell || fromCell.id === toCell.id) return;
-      const identity = makeStableHiveEdgeIdentity(
-        svgScopeId,
-        run.runId,
-        fromCell.id,
-        toCell.id,
-        seqForIdentity,
-      );
-      const { pairKey } = identity;
+      allowBidirectional = false,
+    ): boolean => {
+      if (!fromCell || !toCell || fromCell.id === toCell.id) return false;
+      const pairKey = `${fromCell.id}->${toCell.id}`;
       const reverseKey = `${toCell.id}->${fromCell.id}`;
       if (
         seenPairs.has(pairKey) ||
-        (kind === 'waiting' && seenPairs.has(reverseKey))
+        (!allowBidirectional && seenPairs.has(reverseKey))
       ) {
-        return;
+        return false;
       }
-      const geom = buildHiveEdgePath(fromCell, toCell, cells, HEX_R + 3);
-      if (geom.occluded) return;
+      const targetBusy = busyCellIds.has(toCell.id);
+      const isContinuousFlow =
+        !effectiveReducedMotion &&
+        isLive &&
+        (kind === 'waiting' ||
+          (kind === 'just_sent' &&
+            (targetBusy || run.status === 'running')));
+
       seenPairs.add(pairKey);
-      edges.push({
-        key: identity.key,
-        domId: identity.domId,
-        pairKey,
-        d: geom.d,
-        x2: geom.x2,
-        y2: geom.y2,
+      planned.push({
+        fromCell,
+        toCell,
+        seqForIdentity,
         kind,
         animToken,
+        isContinuousFlow,
       });
+      return true;
     };
 
     // 1. Current post directed message edges (supports multi-recipient, `at-all`, & replyToSeq fallback)
@@ -649,12 +889,19 @@ export function SwarmGraphTab({
               ? `replay-hive-${currentPost.seq}-${activeReplayMotion.nonce}-${identity.pairKey}`
               : null;
 
-        tryPushEdge(fromCell, toCell, currentPost.seq, edgeKind, animToken);
+        tryPlanEdge(
+          fromCell,
+          toCell,
+          currentPost.seq,
+          edgeKind,
+          animToken,
+          true,
+        );
       }
     }
 
     // 1b. In Live mode, also surface any SSE FlightTriggered edge whose post hasn't arrived in `posts` yet.
-    // Uses the EXACT same `key`, `domId`, and `liveAnimToken` as Step 1 so the 0.7s dot continues uninterrupted
+    // Uses the EXACT same `key`, `domId`, and `liveAnimToken` as Step 1 so the live shuttle continues uninterrupted
     // when the post snapshot lands (#47 P1-3).
     if (isLive) {
       for (const fl of liveHiveRoleFlights) {
@@ -669,17 +916,18 @@ export function SwarmGraphTab({
           fl.seq,
         );
         if (seenPairs.has(identity.pairKey)) continue;
-        tryPushEdge(
+        tryPlanEdge(
           fromCell,
           toCell,
           fl.seq,
           'just_sent',
           effectiveReducedMotion ? null : identity.liveAnimToken,
+          true,
         );
       }
     }
 
-    // 2. Evidence-backed waiting edges when live
+    // 2. Evidence-backed active waiting / execution stream edges when live
     if (isLive) {
       const lastAddresserByRole = new Map<string, string>();
       for (const p of validPosts) {
@@ -694,7 +942,7 @@ export function SwarmGraphTab({
       }
 
       const crowdLimit =
-        cells.length >= 9 && !selectedCellId ? 3 : cells.length;
+        cells.length >= 9 && !selectedCellId ? 4 : cells.length;
       let waitingAdded = 0;
 
       for (const m of members) {
@@ -711,16 +959,78 @@ export function SwarmGraphTab({
           (m.roleId !== coordinatorRoleId ? coordinatorRoleId : null);
         if (!senderRole) continue;
         const fromCell = cellByRole.get(senderRole);
-        const beforeLen = edges.length;
-        tryPushEdge(fromCell, targetCell, 0, 'waiting', null);
-        if (edges.length > beforeLen) {
+        if (tryPlanEdge(fromCell, targetCell, 0, 'waiting', null, false)) {
           waitingAdded += 1;
+        }
+      }
+
+      // 3. Surface recent completed deliverables (`done` / `approved`) from finished outer cells
+      // so parallel wave completions remain legible alongside active flowing branches.
+      let doneAdded = 0;
+      for (let i = validPosts.length - 1; i >= 0 && doneAdded < 3; i--) {
+        const p = validPosts[i];
+        if (
+          p.seq <= 1 ||
+          (p.statusTag !== 'done' && p.statusTag !== 'approved')
+        ) {
+          continue;
+        }
+        const fromCell = cellByRole.get(p.authorRole);
+        if (!fromCell || fromCell.kind !== 'group' || fromCell.status !== 'done') {
+          continue;
+        }
+        for (const targetRole of resolvePostDirectedTargets(
+          p,
+          validGraphRoles,
+          authorBySeq,
+        )) {
+          const toCell = cellByRole.get(targetRole);
+          if (tryPlanEdge(fromCell, toCell, p.seq, 'done', null, false)) {
+            doneAdded += 1;
+            break;
+          }
         }
       }
     }
 
+    const edges: HexEdge[] = [];
+    for (const item of planned) {
+      const identity = makeStableHiveEdgeIdentity(
+        svgScopeId,
+        run.runId,
+        item.fromCell.id,
+        item.toCell.id,
+        item.seqForIdentity,
+      );
+      const hasReverse = seenPairs.has(
+        `${item.toCell.id}->${item.fromCell.id}`,
+      );
+      const geom = buildHiveEdgePath(
+        item.fromCell,
+        item.toCell,
+        cells,
+        HEX_R + 2.5,
+        {
+          endTrimRadius: HEX_R + 6.2,
+          initialBend: hasReverse ? 16 : 0,
+        },
+      );
+      if (geom.occluded) continue;
+      edges.push({
+        key: identity.key,
+        domId: identity.domId,
+        pairKey: identity.pairKey,
+        d: geom.d,
+        sampler: buildEdgeArcSampler(geom),
+        kind: item.kind,
+        animToken: item.animToken,
+        isContinuousFlow: item.isContinuousFlow,
+      });
+    }
+
     return {
       cells,
+      busyCellIds,
       edges,
       minX,
       minY,
@@ -810,7 +1120,7 @@ export function SwarmGraphTab({
       { roleId: coordinatorRoleId, x: 0, y: 0, isCoord: true },
     ];
 
-    const ringR = ringRoles.length <= 2 ? 98 : 116;
+    const ringR = ringRoles.length <= 2 ? 112 : 130;
     ringRoles.forEach((rid, idx) => {
       const angle =
         -Math.PI / 2 + (2 * Math.PI * idx) / Math.max(1, ringRoles.length);
@@ -828,13 +1138,13 @@ export function SwarmGraphTab({
       key: string;
       domId: string;
       d: string;
-      x2: number;
-      y2: number;
+      sampler: EdgeArcSampler;
       kind: 'done' | 'just_sent' | 'waiting';
       count: number;
       isCurrentReplayEdge: boolean;
       replayAnimToken: string | null;
       liveHighlightToken: string | null;
+      isContinuousFlow: boolean;
     }
 
     const pairMap = new Map<
@@ -897,7 +1207,7 @@ export function SwarmGraphTab({
       a: MentionNode,
       b: MentionNode,
       hasReverse: boolean,
-    ): { d: string; x2: number; y2: number } => {
+    ): { d: string; sampler: EdgeArcSampler } => {
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const len = Math.hypot(dx, dy) || 1;
@@ -905,22 +1215,36 @@ export function SwarmGraphTab({
       const uy = dy / len;
       const nx = -uy;
       const ny = ux;
-      const bend = hasReverse ? 16 : 0;
+      const bend = hasReverse ? 24 : 0;
+      const curved = bend !== 0;
       const cx = (a.x + b.x) / 2 + nx * bend;
       const cy = (a.y + b.y) / 2 + ny * bend;
 
-      const trimA = a.isCoord ? 30 : 27;
-      const trimB = b.isCoord ? 30 : 27;
-      const sAng = bend ? Math.atan2(cy - a.y, cx - a.x) : Math.atan2(dy, dx);
-      const eAng = bend ? Math.atan2(cy - b.y, cx - b.x) : Math.atan2(-dy, -dx);
+      const trimA = a.isCoord ? 31 : 27;
+      const trimB = b.isCoord ? 35 : 31;
+      const sAng = curved ? Math.atan2(cy - a.y, cx - a.x) : Math.atan2(dy, dx);
+      const eAng = curved
+        ? Math.atan2(cy - b.y, cx - b.x)
+        : Math.atan2(-dy, -dx);
       const sx = a.x + Math.cos(sAng) * trimA;
       const sy = a.y + Math.sin(sAng) * trimA;
       const ex = b.x + Math.cos(eAng) * trimB;
       const ey = b.y + Math.sin(eAng) * trimB;
-      const d = bend
+      const d = curved
         ? `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`
         : `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`;
-      return { d, x2: ex, y2: ey };
+      return {
+        d,
+        sampler: buildEdgeArcSampler({
+          x1: sx,
+          y1: sy,
+          cx,
+          cy,
+          x2: ex,
+          y2: ey,
+          curved,
+        }),
+      };
     };
 
     const edges: MentionEdge[] = [];
@@ -929,10 +1253,13 @@ export function SwarmGraphTab({
       const b = nodeMap.get(info.to)!;
       const hasReverse = pairMap.has(`${info.to}->${info.from}`);
       const targetMember = memberMap.get(info.to);
-      const isWaiting =
+      const isTargetBusy =
         isLive &&
-        targetMember &&
-        getMemberBotActivity(targetMember, runDetail) === 'working';
+        Boolean(
+          targetMember &&
+            (getMemberBotActivity(targetMember, runDetail) === 'working' ||
+              getAwaitingExternalSeq(targetMember) !== null),
+        );
       const arc = buildMentionArc(a, b, hasReverse);
       const isCurrentReplayEdge =
         !isLive &&
@@ -953,29 +1280,44 @@ export function SwarmGraphTab({
           ? (liveMentionHighlights[k] ?? null)
           : null;
 
+      const isLatestPostEdge = Boolean(
+        currentPost && info.lastSeq === currentPost.seq,
+      );
+      const isDoneTag =
+        info.lastTag === 'done' || info.lastTag === 'approved';
+      const kind: MentionEdge['kind'] = isDoneTag && isLatestPostEdge
+        ? 'done'
+        : isTargetBusy && !isLatestPostEdge
+          ? 'waiting'
+          : isLatestPostEdge
+            ? 'just_sent'
+            : isDoneTag
+              ? 'done'
+              : 'just_sent';
+
+      const isContinuousFlow =
+        !effectiveReducedMotion &&
+        isLive &&
+        (isTargetBusy ||
+          Boolean(liveHighlightToken) ||
+          (isLatestPostEdge && !isDoneTag && run.status === 'running'));
+
       const safePairId = k.replace(/[^a-zA-Z0-9_-]/g, '_');
       edges.push({
         key: k,
         domId: `${svgScopeId}_me_${safePairId}`,
         d: arc.d,
-        x2: arc.x2,
-        y2: arc.y2,
+        sampler: arc.sampler,
         count: info.count,
         isCurrentReplayEdge,
         replayAnimToken,
         liveHighlightToken,
-        kind:
-          currentPost && info.lastSeq === currentPost.seq
-            ? 'just_sent'
-            : isWaiting
-              ? 'waiting'
-              : info.lastTag === 'done' || info.lastTag === 'approved'
-                ? 'done'
-                : 'just_sent',
+        isContinuousFlow,
+        kind,
       });
     }
 
-    const extent = ringRoles.length > 0 ? ringR + 54 : 84;
+    const extent = ringRoles.length > 0 ? ringR + 56 : 88;
     return {
       nodes,
       edges,
@@ -1046,13 +1388,6 @@ export function SwarmGraphTab({
       filterLabel: `岗位成员：${membersLabel}`,
     });
   };
-
-  const hiveWaitMarkerId = `${svgScopeId}_hive_wait`;
-  const hiveMsgMarkerId = `${svgScopeId}_hive_msg`;
-  const hiveDoneMarkerId = `${svgScopeId}_hive_done`;
-  const mentionWaitMarkerId = `${svgScopeId}_mention_wait`;
-  const mentionMsgMarkerId = `${svgScopeId}_mention_msg`;
-  const mentionDoneMarkerId = `${svgScopeId}_mention_done`;
 
   return (
     <div
@@ -1281,60 +1616,15 @@ export function SwarmGraphTab({
               }}
             >
               <svg
-                ref={graphSvgRef}
                 viewBox={`${hiveLayout.minX} ${hiveLayout.minY} ${hiveLayout.vbW} ${hiveLayout.vbH}`}
                 className="h-full w-full"
               >
-                <defs>
-                  <marker
-                    id={hiveWaitMarkerId}
-                    viewBox="0 0 8 8"
-                    refX="6.5"
-                    refY="4"
-                    markerWidth="5"
-                    markerHeight="5"
-                    orient="auto-start-reverse"
-                  >
-                    <path
-                      d="M 0 1 L 7 4 L 0 7 z"
-                      fill="var(--m3-status-waiting)"
-                    />
-                  </marker>
-                  <marker
-                    id={hiveMsgMarkerId}
-                    viewBox="0 0 8 8"
-                    refX="6.5"
-                    refY="4"
-                    markerWidth="5"
-                    markerHeight="5"
-                    orient="auto-start-reverse"
-                  >
-                    <path
-                      d="M 0 1 L 7 4 L 0 7 z"
-                      fill="var(--md-sys-color-primary)"
-                    />
-                  </marker>
-                  <marker
-                    id={hiveDoneMarkerId}
-                    viewBox="0 0 8 8"
-                    refX="6.5"
-                    refY="4"
-                    markerWidth="5"
-                    markerHeight="5"
-                    orient="auto-start-reverse"
-                  >
-                    <path
-                      d="M 0 1 L 7 4 L 0 7 z"
-                      fill="var(--m3-status-done)"
-                    />
-                  </marker>
-                </defs>
-
                 {/* Hexagon Cells */}
                 {hiveLayout.cells.map((cell) => {
                   const pts = flatHexPoints(cell.cx, cell.cy, HEX_R);
                   const isSelected =
                     cell.kind === 'group' && cell.id === activeClusterId;
+                  const isCellWorking = hiveLayout.busyCellIds.has(cell.id);
                   const progressPct = Math.round(
                     Math.min(1, Math.max(0, cell.doneRatio)) * 100,
                   );
@@ -1352,13 +1642,17 @@ export function SwarmGraphTab({
                         fill={
                           isSelected
                             ? 'var(--md-sys-color-surface-container-high)'
-                            : 'var(--md-sys-color-surface-container)'
+                            : isCellWorking
+                              ? 'color-mix(in srgb, var(--md-sys-color-primary) 5%, var(--md-sys-color-surface-container))'
+                              : 'var(--md-sys-color-surface-container)'
                         }
                         stroke={
                           isSelected
                             ? 'var(--md-sys-color-primary)'
-                            : cell.status === 'in_progress' && progressPct === 0
-                              ? 'color-mix(in srgb, var(--md-sys-color-primary) 65%, var(--md-sys-color-outline-variant))'
+                            : isCellWorking ||
+                                (cell.status === 'in_progress' &&
+                                  progressPct === 0)
+                              ? 'color-mix(in srgb, var(--md-sys-color-primary) 52%, var(--md-sys-color-outline-variant))'
                               : 'var(--md-sys-color-outline-variant)'
                         }
                         strokeWidth={isSelected ? 2.2 : 1.5}
@@ -1378,72 +1672,73 @@ export function SwarmGraphTab({
                           } 100`}
                         />
                       )}
+
+                      {/* Pure-GPU SVG stroke-dashoffset orbiting energy runner on actively working cells */}
+                      {isCellWorking &&
+                        cell.status !== 'done' &&
+                        !effectiveReducedMotion && (
+                          <polygon
+                            points={pts}
+                            fill="none"
+                            stroke="var(--md-sys-color-primary)"
+                            strokeWidth={2.2}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            pathLength={100}
+                            strokeDasharray="18 82"
+                            className="wb-hex-active-orbit pointer-events-none"
+                            opacity={0.92}
+                          />
+                        )}
                     </g>
                   );
                 })}
 
-                {/* Collision-Free Directional Edges + 0.7s Travelling Message Dots (#23 / #39 / #42) */}
-                {hiveLayout.edges.map((edge) => {
+                {/* Silky Source-to-Target Extending Directional Arrows (`从这头指向那头`) */}
+                {hiveLayout.edges.map((edge, idx) => {
                   const strokeColor =
                     edge.kind === 'done'
                       ? 'var(--m3-status-done)'
                       : edge.kind === 'waiting'
                         ? 'var(--m3-status-waiting)'
                         : 'var(--md-sys-color-primary)';
-                  const isWaiting = edge.kind === 'waiting';
+                  const hasBurst = Boolean(
+                    edge.animToken && !effectiveReducedMotion,
+                  );
+
+                  let mode: SilkyEdgeAnimationMode = 'static';
+                  if (!effectiveReducedMotion) {
+                    if (!isLive) {
+                      mode = hasBurst ? 'oneshot_draw' : 'static';
+                    } else if (edge.kind === 'waiting') {
+                      mode = 'loop_waiting';
+                    } else if (edge.kind === 'done') {
+                      mode = hasBurst ? 'oneshot_draw' : 'static';
+                    } else if (edge.isContinuousFlow || hasBurst) {
+                      mode = 'loop_active';
+                    }
+                  }
 
                   return (
-                    <g key={edge.key}>
-                      <path
-                        id={edge.domId}
-                        d={edge.d}
-                        fill="none"
-                        stroke={strokeColor}
-                        strokeWidth={1.7}
-                        strokeDasharray={isWaiting ? '4 4' : undefined}
-                        className={
-                          isWaiting && !effectiveReducedMotion
-                            ? 'wb-hive-wait-flow'
-                            : undefined
-                        }
-                        markerEnd={
-                          isWaiting
-                            ? `url(#${hiveWaitMarkerId})`
-                            : edge.kind === 'done'
-                              ? `url(#${hiveDoneMarkerId})`
-                              : `url(#${hiveMsgMarkerId})`
-                        }
-                        opacity={0.92}
-                      />
-
-                      {/* Message direction dot: travels 0.7s along path, then rests at destination */}
-                      {!isWaiting &&
-                        (edge.animToken && !effectiveReducedMotion ? (
-                          <circle
-                            key={edge.animToken}
-                            r={3.8}
-                            fill={strokeColor}
-                            data-testid="swarm-hive-msg-dot"
-                          >
-                            <animateMotion
-                              data-anim-token={edge.animToken}
-                              dur="0.7s"
-                              begin="indefinite"
-                              fill="freeze"
-                            >
-                              <mpath href={`#${edge.domId}`} />
-                            </animateMotion>
-                          </circle>
-                        ) : (
-                          <circle
-                            cx={edge.x2}
-                            cy={edge.y2}
-                            r={3.3}
-                            fill={strokeColor}
-                            data-testid="swarm-hive-msg-dot-rest"
-                          />
-                        ))}
-                    </g>
+                    <SilkyDirectedEdge
+                      key={edge.key}
+                      domId={edge.domId}
+                      d={edge.d}
+                      sampler={edge.sampler}
+                      strokeColor={strokeColor}
+                      strokeWidth={1.85}
+                      mode={mode}
+                      animToken={edge.animToken}
+                      phaseOffsetFrac={(idx * 0.23) % 1}
+                      oneShotDurMs={
+                        !isLive ? (speed === 2 ? 440 : 720) : 780
+                      }
+                      dashedWhenStatic={
+                        edge.kind === 'waiting' && effectiveReducedMotion
+                      }
+                      hasBurstAura={hasBurst}
+                      tipTestId={hasBurst ? 'swarm-hive-msg-dot' : undefined}
+                    />
                   );
                 })}
               </svg>
@@ -1843,138 +2138,67 @@ export function SwarmGraphTab({
             )}
           </div>
         ) : (
-          /* Mentions Network Mode: 1.6s live directional highlight + 0.9s replay travelling dots (#42) */
+          /* Flow / Mentions Network Mode: silky source-to-target extending arrows (`从这头指向那头`) */
           <div
-            className="relative mx-auto w-full max-w-[380px] select-none"
+            className="relative mx-auto w-full max-w-[396px] select-none"
             style={{
               aspectRatio: `${mentionsLayout.vbW} / ${mentionsLayout.vbH}`,
             }}
           >
             <svg
-              ref={graphSvgRef}
               viewBox={`${mentionsLayout.minX} ${mentionsLayout.minY} ${mentionsLayout.vbW} ${mentionsLayout.vbH}`}
               className="h-full w-full"
             >
-              <defs>
-                <marker
-                  id={mentionWaitMarkerId}
-                  viewBox="0 0 8 8"
-                  refX="6.5"
-                  refY="4"
-                  markerWidth="5"
-                  markerHeight="5"
-                  orient="auto-start-reverse"
-                >
-                  <path
-                    d="M 0 1 L 7 4 L 0 7 z"
-                    fill="var(--m3-status-waiting)"
-                  />
-                </marker>
-                <marker
-                  id={mentionMsgMarkerId}
-                  viewBox="0 0 8 8"
-                  refX="6.5"
-                  refY="4"
-                  markerWidth="5"
-                  markerHeight="5"
-                  orient="auto-start-reverse"
-                >
-                  <path
-                    d="M 0 1 L 7 4 L 0 7 z"
-                    fill="var(--md-sys-color-primary)"
-                  />
-                </marker>
-                <marker
-                  id={mentionDoneMarkerId}
-                  viewBox="0 0 8 8"
-                  refX="6.5"
-                  refY="4"
-                  markerWidth="5"
-                  markerHeight="5"
-                  orient="auto-start-reverse"
-                >
-                  <path
-                    d="M 0 1 L 7 4 L 0 7 z"
-                    fill="var(--m3-status-done)"
-                  />
-                </marker>
-              </defs>
-
-              {mentionsLayout.edges.map((edge) => {
+              {mentionsLayout.edges.map((edge, idx) => {
                 const strokeColor =
                   edge.kind === 'done'
                     ? 'var(--m3-status-done)'
                     : edge.kind === 'waiting'
                       ? 'var(--m3-status-waiting)'
                       : 'var(--md-sys-color-primary)';
-                const baseWidth = Math.min(2.6, 1.2 + edge.count * 0.25);
-                const isWaiting = edge.kind === 'waiting';
+                const baseWidth = Math.min(2.4, 1.45 + edge.count * 0.2);
+                const activeShuttleToken = !effectiveReducedMotion
+                  ? (edge.liveHighlightToken ?? edge.replayAnimToken)
+                  : null;
+                const hasBurst = Boolean(activeShuttleToken);
+
+                let mode: SilkyEdgeAnimationMode = 'static';
+                if (!effectiveReducedMotion) {
+                  if (!isLive) {
+                    mode =
+                      edge.isCurrentReplayEdge && hasBurst
+                        ? 'oneshot_draw'
+                        : 'static';
+                  } else if (edge.kind === 'waiting') {
+                    mode = 'loop_waiting';
+                  } else if (edge.kind === 'done') {
+                    mode = hasBurst ? 'oneshot_draw' : 'static';
+                  } else if (edge.isContinuousFlow || hasBurst) {
+                    mode = 'loop_active';
+                  }
+                }
 
                 return (
-                  <g key={edge.key}>
-                    <path
-                      id={edge.domId}
-                      d={edge.d}
-                      fill="none"
-                      stroke={strokeColor}
-                      strokeWidth={baseWidth}
-                      strokeDasharray={isWaiting ? '4 4' : undefined}
-                      className={
-                        isWaiting && !effectiveReducedMotion
-                          ? 'wb-hive-wait-flow'
-                          : undefined
-                      }
-                      markerEnd={
-                        isWaiting
-                          ? `url(#${mentionWaitMarkerId})`
-                          : edge.kind === 'done'
-                            ? `url(#${mentionDoneMarkerId})`
-                            : `url(#${mentionMsgMarkerId})`
-                      }
-                      opacity={!isLive && !edge.isCurrentReplayEdge ? 0.36 : 0.85}
-                    />
-
-                    {/* Live 1.6s transient directional highlight on newly arrived message/flight */}
-                    {edge.liveHighlightToken && !effectiveReducedMotion && (
-                      <path
-                        key={edge.liveHighlightToken}
-                        d={edge.d}
-                        fill="none"
-                        stroke="var(--md-sys-color-primary)"
-                        strokeWidth={baseWidth + 1.3}
-                        markerEnd={`url(#${mentionMsgMarkerId})`}
-                        className="wb-mention-edge-highlight pointer-events-none"
-                      />
-                    )}
-
-                    {/* Timeline replay 0.9s directional travelling dot (parallel across recipients) */}
-                    {edge.isCurrentReplayEdge &&
-                      (edge.replayAnimToken && !effectiveReducedMotion ? (
-                        <circle
-                          key={edge.replayAnimToken}
-                          r={4}
-                          fill={strokeColor}
-                          data-testid="swarm-mention-msg-dot"
-                        >
-                          <animateMotion
-                            data-anim-token={edge.replayAnimToken}
-                            dur="0.9s"
-                            begin="indefinite"
-                            fill="freeze"
-                          >
-                            <mpath href={`#${edge.domId}`} />
-                          </animateMotion>
-                        </circle>
-                      ) : (
-                        <circle
-                          cx={edge.x2}
-                          cy={edge.y2}
-                          r={3.5}
-                          fill={strokeColor}
-                          data-testid="swarm-mention-msg-dot-rest"
-                        />
-                      ))}
-                  </g>
+                  <SilkyDirectedEdge
+                    key={edge.key}
+                    domId={edge.domId}
+                    d={edge.d}
+                    sampler={edge.sampler}
+                    strokeColor={strokeColor}
+                    strokeWidth={baseWidth}
+                    mode={mode}
+                    animToken={activeShuttleToken}
+                    phaseOffsetFrac={(idx * 0.21) % 1}
+                    oneShotDurMs={
+                      !isLive ? (speed === 2 ? 450 : 740) : 780
+                    }
+                    dimmed={!isLive && !edge.isCurrentReplayEdge}
+                    dashedWhenStatic={
+                      edge.kind === 'waiting' && effectiveReducedMotion
+                    }
+                    hasBurstAura={hasBurst}
+                    tipTestId={hasBurst ? 'swarm-mention-msg-dot' : undefined}
+                  />
                 );
               })}
             </svg>
@@ -1992,6 +2216,8 @@ export function SwarmGraphTab({
                 ((node.x - mentionsLayout.minX) / mentionsLayout.vbW) * 100;
               const topPct =
                 ((node.y - mentionsLayout.minY) / mentionsLayout.vbH) * 100;
+              const avatarSize = node.isCoord ? 42 : 34;
+              const orbitSize = avatarSize + 8;
 
               return (
                 <div
@@ -1999,22 +2225,50 @@ export function SwarmGraphTab({
                   style={{ left: `${leftPct}%`, top: `${topPct}%` }}
                   className="absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-1"
                 >
-                  <SquareBotAvatar
-                    client={m?.effectiveClient ?? 'antigravity'}
-                    avatarUrl={getRoleAvatarUrl(
-                      node.roleId,
-                      roles,
-                      m?.templateRoleId,
+                  <div className="relative inline-flex items-center justify-center">
+                    {act === 'working' && !effectiveReducedMotion && (
+                      <svg
+                        width={orbitSize}
+                        height={orbitSize}
+                        viewBox={`0 0 ${orbitSize} ${orbitSize}`}
+                        aria-hidden="true"
+                        className="pointer-events-none absolute -inset-1"
+                      >
+                        <rect
+                          x={1}
+                          y={1}
+                          width={orbitSize - 2}
+                          height={orbitSize - 2}
+                          rx={13}
+                          fill="none"
+                          stroke="var(--md-sys-color-primary)"
+                          strokeWidth={1.6}
+                          strokeLinecap="round"
+                          pathLength={100}
+                          strokeDasharray="24 76"
+                          className="wb-node-active-orbit"
+                          opacity={0.9}
+                        />
+                      </svg>
                     )}
-                    name={rName}
-                    size={node.isCoord ? 42 : 34}
-                    botSize={node.isCoord ? 26 : 20}
-                    radius={10}
-                    activity={act}
-                    isLight={isLight}
-                    reducedMotion={effectiveReducedMotion}
-                    selected={node.isCoord}
-                  />
+
+                    <SquareBotAvatar
+                      client={m?.effectiveClient ?? 'antigravity'}
+                      avatarUrl={getRoleAvatarUrl(
+                        node.roleId,
+                        roles,
+                        m?.templateRoleId,
+                      )}
+                      name={rName}
+                      size={avatarSize}
+                      botSize={node.isCoord ? 26 : 20}
+                      radius={10}
+                      activity={act}
+                      isLight={isLight}
+                      reducedMotion={effectiveReducedMotion}
+                      selected={node.isCoord}
+                    />
+                  </div>
                   <span
                     className="max-w-[66px] truncate text-[10px] font-medium"
                     style={{ color: 'var(--md-sys-color-on-surface)' }}
@@ -2075,32 +2329,39 @@ export function SwarmGraphTab({
         </span>
 
         <span className="inline-flex items-center gap-1.5">
-          <svg width="16" height="8" viewBox="0 0 16 8" aria-hidden="true">
+          <svg width="18" height="8" viewBox="0 0 18 8" aria-hidden="true">
             <line
               x1="0"
               y1="4"
-              x2="12"
+              x2="13"
               y2="4"
               stroke="var(--md-sys-color-primary)"
-              strokeWidth="1.6"
+              strokeWidth="1.7"
+              strokeLinecap="round"
             />
-            <circle cx="12" cy="4" r="2.5" fill="var(--md-sys-color-primary)" />
+            <path
+              d="M 10.5 1.2 L 16.5 4 L 10.5 6.8 L 12.2 4 Z"
+              fill="var(--md-sys-color-primary)"
+            />
           </svg>
-          <span>消息流向</span>
+          <span>消息流转</span>
         </span>
 
         <span className="inline-flex items-center gap-1.5">
-          <svg width="16" height="8" viewBox="0 0 16 8" aria-hidden="true">
+          <svg width="18" height="8" viewBox="0 0 18 8" aria-hidden="true">
             <line
               x1="0"
               y1="4"
-              x2="11"
+              x2="13"
               y2="4"
               stroke="var(--m3-status-waiting)"
               strokeWidth="1.6"
               strokeDasharray="2.5 2.5"
             />
-            <path d="M10 1.5 L15 4 L10 6.5 Z" fill="var(--m3-status-waiting)" />
+            <path
+              d="M 10.5 1.2 L 16.5 4 L 10.5 6.8 L 12.2 4 Z"
+              fill="var(--m3-status-waiting)"
+            />
           </svg>
           <span>等待响应</span>
         </span>

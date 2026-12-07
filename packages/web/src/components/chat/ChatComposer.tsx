@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -107,6 +114,7 @@ export interface ChatComposerProps {
   onRecoverRun?: () => Promise<unknown> | void;
   isLight: boolean;
   reducedMotion: boolean;
+  topDockSlot?: ReactNode;
   onSubmitPost: (input: Omit<BoardPostRequest, 'runId'>) => Promise<unknown>;
 }
 
@@ -126,6 +134,7 @@ export function ChatComposer({
   onRecoverRun,
   isLight,
   reducedMotion,
+  topDockSlot,
   onSubmitPost,
 }: ChatComposerProps) {
   const [text, setText] = useState('');
@@ -712,7 +721,9 @@ export function ChatComposer({
   return (
     <div
       ref={containerRef}
-      className="relative w-full max-w-[920px] shrink-0 pb-4 pl-4 pr-10 pt-2"
+      className={`relative w-full max-w-[920px] shrink-0 pb-4 pl-4 pr-10 ${
+        topDockSlot ? 'pt-1.5' : 'pt-2'
+      }`}
     >
       {/* Hidden native file input */}
       <input
@@ -729,24 +740,32 @@ export function ChatComposer({
         }}
       />
 
-      {/* Dual-Mode `@` Autocomplete Popup (Members + Workspace Files) */}
-      <AnimatePresence>
-        {mentionMenuOpen && (
-          <motion.div
-            role="listbox"
-            aria-label="提及成员或引用工作区文件"
-            data-testid="chat-mention-menu"
-            initial={reducedMotion ? false : { opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={reducedMotion ? undefined : { opacity: 0, y: 4 }}
-            transition={{ duration: reducedMotion ? 0 : 0.14 }}
-            className="mb-2 max-h-[280px] overflow-y-auto rounded-[16px] p-2"
-            style={{
-              backgroundColor: 'var(--md-sys-color-surface-container-high)',
-              border: '1px solid var(--md-sys-color-outline-variant)',
-              boxShadow: 'var(--md-sys-elevation-level2)',
-            }}
-          >
+      {/* Flush Top Dock Tier (LiveWorkingFolderStack sits 0px onto the flat top edge of the 24px-radius composer) */}
+      {topDockSlot ? (
+        <div data-testid="composer-top-dock" className="px-6">
+          {topDockSlot}
+        </div>
+      ) : null}
+
+      <div className="relative">
+        {/* Dual-Mode `@` Autocomplete Popup (floats above composer without breaking top dock seam) */}
+        <AnimatePresence>
+          {mentionMenuOpen && (
+            <motion.div
+              role="listbox"
+              aria-label="提及成员或引用工作区文件"
+              data-testid="chat-mention-menu"
+              initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={reducedMotion ? undefined : { opacity: 0, y: 4 }}
+              transition={{ duration: reducedMotion ? 0 : 0.14 }}
+              className="absolute inset-x-0 bottom-full z-50 mb-2 max-h-[280px] overflow-y-auto rounded-[16px] p-2"
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container-high)',
+                border: '1px solid var(--md-sys-color-outline-variant)',
+                boxShadow: 'var(--md-sys-elevation-level2)',
+              }}
+            >
             {memberCandidates.length > 0 && (
               <div>
                 <div
@@ -1362,6 +1381,7 @@ export function ChatComposer({
             </button>
           )}
         </div>
+      </div>
       </div>
 
       {/* Pure GPU Draft Preview Modal (Image or Folded Snippet) */}
