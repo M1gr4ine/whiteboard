@@ -128,6 +128,9 @@ test('models are attributed to the current host and turn, not a Codex child or l
   await saveRows([{ type: 'session_meta', payload: { id: 'child', source: { subagent: {} } } }]);
   assert.equal(await recordHook('codex', { ...codex, model: 'other' }), null);
   assert.equal((await loadSession('codex', 'c')).model, 'chosen');
+  await saveRows([{ type:'session_meta', payload:{id:'c', base_instructions:'x'.repeat(20_000)} },
+    { type:'event_msg', payload:'y'.repeat(90_000) }, {type:'turn_context',payload:{turn_id:'t1',model:'tail'}}]);
+  assert.equal((await recordHook('codex', codex)).model, 'tail');
 });
 
 test('each installed hook works from the host command, and pending is only peeked after attachment', async t => {
@@ -171,6 +174,10 @@ test('MCP stdio handshakes, resource metadata, opt-in start and session/run isol
     if (route === '/api/health') return healthy();
     if (route.endsWith('/attach')) return { run: { runId: 'r1' }, member: {}, mirrorPath: 'mirror.md', created: true };
     if (route.endsWith('/pending')) return { attached: true, runId: 'r1', unreadCount: 2 };
+    if (data.method === 'read') return { stageEpoch: 1, runStatus: 'running', lastPulledSeq: 2, posts: [
+      { seq: 2, authorRole: 'backend', kind: 'note', summary: 'brief', body: 'full body', attachments: [], mentions: [], canEditInPlace: true }
+    ] };
+    if (data.method === 'post') return { posted: true, post: {seq: 3, stageEpoch: 1, body: data.params.text}, doorbellTargets: [] };
     return { runId: data.runId, accepted: true };
   });
   for (const client of ['codex', 'antigravity']) {
@@ -252,7 +259,13 @@ test('MCP stdio handshakes, resource metadata, opt-in start and session/run isol
       assert.equal((await call('ui_request', ui, 'a', {})).structuredContent.status, 200);
       assert.deepEqual(calls.at(-1).data, { runId: 'r1', action: 'bootstrap', payload: { runId: 'r1' } });
       assert.ok((await call('post', { text: 'ok', participantKey: 'fake' })).isError);
-      await call('read', { seqs: [2] });
+      const brief = JSON.parse((await call('read', {summaryOnly:true})).content[0].text);
+      assert.equal(calls.at(-1).data.params.relevantOnly, true);
+      assert.deepEqual(brief.posts, [{ seq: 2, author: 'backend', kind:'note', summary:'brief' }]);
+      const posted = JSON.parse((await call('post', {text:'full body'})).content[0].text);
+      assert.deepEqual(posted, {posted:true,seq:3,stageEpoch:1});
+      const point = JSON.parse((await call('read', { seqs: [2] })).content[0].text);
+      assert.equal(point.posts[0].body, 'full body');
       assert.deepEqual(calls.at(-1).data, { client, externalSessionId: 'a', runId: 'r1', method: 'read', params: { seqs: [2] } });
     } finally {
       proc.stdin.end();

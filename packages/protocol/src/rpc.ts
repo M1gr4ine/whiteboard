@@ -184,6 +184,7 @@ export interface BoardReadTombstone {
 }
 
 export interface BoardReadRequest {
+  relevantOnly?: boolean;
   runId?: string;
   since?: number;
   seqs?: number[];

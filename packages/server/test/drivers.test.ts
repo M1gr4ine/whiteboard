@@ -143,7 +143,7 @@ test('host releases the lease before inference, binds before point-read, reviews
   assert.equal(post.authorKey, member().participantKey);
   assert.equal(post.callId, 'host:' + runId + ':backend:turn-1');
   assert.equal(driver.turns[2].request.sandboxMode, 'read-only');
-  assert.match(driver.turns[2].request.prompt, /你是 Whiteboard 的 @reviewer/);
+  assert.match(driver.turns[2].request.prompt, /岗位 @reviewer/);
   assert.match(driver.turns[2].request.prompt, /reviewed requirement/);
   driver.turns[2].finish(output('all good', { action: 'post', statusTag: 'approved' }));
   await waitUntil(() => engine.store.getRun(runId)!.status === 'completed');
@@ -155,7 +155,7 @@ test('subsequent wake sends only unread relevant posts and point-reads exactly t
   const runId = start('original user requirement');
   await waitUntil(() => engine.store.getMember(runId, 'backend')!.lastPulledSeq === 1);
   const first = driver.turns[0];
-  assert.match(first.request.prompt, /你是 Whiteboard 的 @backend/);
+  assert.match(first.request.prompt, /岗位 @backend/);
   assert.match(first.request.prompt, /original user requirement/);
 
   const unrelated = engine.post({ runId, asRoleId: 'reviewer', text: 'unrelated peer note', kind: 'note' });
@@ -169,7 +169,7 @@ test('subsequent wake sends only unread relevant posts and point-reads exactly t
   assert.equal(second.request.sessionId, first.request.sessionId);
   assert.match(second.request.prompt, /targeted update/);
   assert.doesNotMatch(second.request.prompt, /original user requirement|unrelated peer note|already point-read user note/);
-  assert.doesNotMatch(second.request.prompt, /你是 Whiteboard 的 @backend/);
+  assert.doesNotMatch(second.request.prompt, /岗位 @backend/);
   await waitUntil(() => engine.store.getMember(runId, 'backend')!.pointPulledSeqs.includes(mentioned.post.seq));
   const member = engine.store.getMember(runId, 'backend')!;
   assert.equal(member.lastPulledSeq, 1);
@@ -397,8 +397,8 @@ test('a new post arriving during an unread review turn triggers another review w
   assert.match(driver.turns[2].request.prompt, /second update during review/);
   assert.doesNotMatch(driver.turns[2].request.prompt, /first concurrent update/);
 
-  driver.turns[2].finish(output('reviewed second', { action: 'post', statusTag: 'done', pullAckToken: token2 }));
-  await waitUntil(() => engine.store.listPosts(runId).some(p => p.body === 'reviewed second'));
+  driver.turns[2].finish(output('', { action: 'post', statusTag: 'done', reuseBody: true, pullAckToken: token2 }));
+  await waitUntil(() => engine.store.listPosts(runId).some(p => p.body === 'reviewed first' && p.statusTag === 'done'));
   assert.deepEqual(errors, []);
 });
 
@@ -417,12 +417,13 @@ test('Swarm initial prompts instruct coordinator to triage/veto review feedback 
   await waitUntil(() => driver.turns.length === 1);
   const leadPrompt = driver.turns[0].request.prompt;
   assert.match(leadPrompt, /独立审核/);
-  assert.match(leadPrompt, /有权直接驳回/);
+  assert.match(leadPrompt, /驳回假想边界/);
 
   driver.turns[0].finish(output('@reviewer 请审查交付结果', { action: 'post', kind: 'note', mentions: ['@reviewer'] }));
   await waitUntil(() => driver.turns.length === 2);
   const reviewerPrompt = driver.turns[1].request.prompt;
-  assert.match(reviewerPrompt, /一律直接汇报给主导人 @tech-lead/);
+  assert.match(reviewerPrompt, /审查\/测试只报主导人/);
+  assert.match(reviewerPrompt, /主导人 @tech-lead/);
   assert.match(reviewerPrompt, /阻断项/);
   assert.match(reviewerPrompt, /非阻断备注/);
   assert.deepEqual(errors, []);

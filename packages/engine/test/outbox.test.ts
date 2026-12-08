@@ -401,3 +401,19 @@ test('a failed lease retains its original trigger set while later work accumulat
   assert.deepEqual(engine.store.listOutboxRecords({ runId, status: 'pending' }).map(r => r.triggerSeqs),
     [[first.post.seq], [second.post.seq]]);
 });
+
+test('doorbell recovery uses zero idle timers and arms a one-shot timer only while a lease or TTL external notice is active', async t => {
+  const { engine, runId, transport, source } = fixture();
+  t.after(() => engine.close());
+  assert.equal(engine.doorbell.hasScheduledRecoveryTimer(), false, 'idle engine must not hold a polling timer');
+  engine.observeSession({ participantKey: 'codex:test', client: 'codex', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  assert.equal(engine.doorbell.hasScheduledRecoveryTimer(), false);
+  const rec = engine.store.enqueueOutbox({
+    eventId: 'deadline-1', runId, roleId: 'backend', targetSeq: source(), kind: 'doorbell', payloadText: '', nowMs: 1000,
+  });
+  engine.doorbell.dispatchOutboxRecord(rec);
+  assert.equal(engine.doorbell.hasScheduledRecoveryTimer(), true, 'active lease must arm one-shot expiry timer');
+  transport.pending[0].resolve();
+  await engine.doorbell.drain();
+  assert.equal(engine.doorbell.hasScheduledRecoveryTimer(), false, 'completed delivery must disarm timer back to zero');
+});

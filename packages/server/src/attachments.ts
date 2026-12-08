@@ -30,10 +30,13 @@ function validateScope(scope: string) {
 }
 
 function safePath(cwd: string, relative: string): string {
+  return resolveWorkspaceFile(realpathSync(cwd), relative);
+}
+
+function resolveWorkspaceFile(root: string, relative: string): string {
   if (!relative || path.isAbsolute(relative) || relative.includes(':') || relative.includes('\\') || relative.includes('\0')) throw new AttachmentError('Invalid attachment path');
   const parts = relative.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) throw new AttachmentError('Invalid attachment path');
-  const root = realpathSync(cwd);
   let current = root;
   for (const part of parts) {
     current = path.join(current, part);
@@ -272,7 +275,7 @@ export async function resolveDriverAttachments(cwd: string, runId: string, items
         continue;
       }
       if (relative.split('/').some(part => part.toLowerCase() === '.whiteboard')) throw new AttachmentError('Invalid attachment path');
-      const file = await safePath(root, relative);
+      const file = resolveWorkspaceFile(root, relative);
       const stat = await lstat(file);
       if (!stat.isFile()) throw new AttachmentError('Attachment is not a regular file');
       if (item.kind === 'image') {
@@ -315,7 +318,7 @@ export async function listWorkspaceFiles(cwd: string, query: string, limit: numb
     if (!relative.toLowerCase().includes(query.toLowerCase()) ||
         relative.split('/').some(part => excludedDirectories.has(part.toLowerCase()))) continue;
     try {
-      const file = await safePath(root, relative);
+      const file = resolveWorkspaceFile(root, relative);
       if (!(await lstat(file)).isFile()) continue;
       files.push({ path: relative, name: path.posix.basename(relative) });
     } catch (error) {

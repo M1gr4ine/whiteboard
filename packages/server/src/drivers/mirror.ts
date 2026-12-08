@@ -72,6 +72,7 @@ export async function excludeBoardDirectory(cwd: string) {
   if (!prior.split(/\r?\n/).includes('.whiteboard/')) {
     await appendFile(file, (prior && !prior.endsWith('\n') ? '\n' : '') + '.whiteboard/\n');
   }
+  return true;
 }
 
 export class WorkspaceBoardMirror {
@@ -79,6 +80,8 @@ export class WorkspaceBoardMirror {
   private readonly queues = new Map<string, Promise<MirrorSnapshot>>();
   private readonly scheduled = new Map<string, NodeJS.Immediate>();
   private readonly expirations = new Map<string, NodeJS.Timeout>();
+  private readonly excluded = new Set<string>();
+  private readonly written = new Map<string, string>();
   private closed = false;
 
   constructor(private readonly engine: BoardEngine, private readonly onError = (err: Error) => process.emitWarning(err)) {
@@ -123,7 +126,7 @@ export class WorkspaceBoardMirror {
     try { await mkdir(dir); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     if (!(await lstat(dir)).isDirectory()) throw new Error(`Expected a workspace directory: ${dir}`);
-    await excludeBoardDirectory(cwd);
+    if (!this.excluded.has(cwd) && await excludeBoardDirectory(cwd)) this.excluded.add(cwd);
     const detail = this.engine.store.withReadTransaction(() => this.engine.getRunDetail(runId)!);
     const live = detail.posts.filter(p => !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited'));
     const { run, preset, members } = detail;
@@ -151,27 +154,30 @@ export class WorkspaceBoardMirror {
       ...detail.activeDecisions.map(d => `## 活跃拍板卡 #${d.seq}\n${d.spec.question}\n${d.spec.whyAsking}\n${d.spec.options.map(o => '- ' + o.label + (o.description ? ' — ' + o.description : '')).join('\n')}`),
     ].filter(Boolean).join('\n\n') + '\n';
     const file = path.join(dir, 'run-' + runId + '.md');
-    const tmp = path.join(dir, randomUUID() + '.tmp');
-    try {
-      await writeFile(tmp, content, { flag: 'wx' });
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await rename(tmp, file);
-          break;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if ((code === 'EPERM' || code === 'EACCES') && attempt < 3) {
-            await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
-            continue;
-          }
-          if (code === 'EPERM' || code === 'EACCES') {
-            await writeFile(file, content, 'utf8');
+    if (this.written.get(file) !== content || !(await statIfPresent(file))?.isFile()) {
+      const tmp = path.join(dir, randomUUID() + '.tmp');
+      try {
+        await writeFile(tmp, content, { flag: 'wx' });
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await rename(tmp, file);
             break;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if ((code === 'EPERM' || code === 'EACCES') && attempt < 3) {
+              await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+              continue;
+            }
+            if (code === 'EPERM' || code === 'EACCES') {
+              await writeFile(file, content, 'utf8');
+              break;
+            }
+            throw err;
           }
-          throw err;
         }
-      }
-    } finally { await rm(tmp, { force: true }); }
+      } finally { await rm(tmp, { force: true }); }
+      this.written.set(file, content);
+    }
     clearTimeout(this.expirations.get(runId));
     this.expirations.delete(runId);
     let expires = Infinity;
@@ -191,6 +197,7 @@ export class WorkspaceBoardMirror {
     clearTimeout(this.expirations.get(runId));
     this.expirations.delete(runId);
     await removeBoardMirror(runId, workspaceCwd);
+    this.written.delete(path.resolve(workspaceCwd, '.whiteboard', 'run-' + runId + '.md'));
   }
 
   async close(): Promise<void> {

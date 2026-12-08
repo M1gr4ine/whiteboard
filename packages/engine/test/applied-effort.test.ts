@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { BoardEngine } from '../src/index.js';
 
-test('applied effort distinguishes unknown, omitted, and actual values across legacy migration', () => {
+test('applied effort distinguishes unknown, omitted, and actual values across reopen', () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'whiteboard-effort-'));
   const dbPath = path.join(dir, 'board.sqlite');
   let engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
@@ -37,10 +37,6 @@ test('applied effort distinguishes unknown, omitted, and actual values across le
     engine.close();
     engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
     assert.equal(member().appliedReasoningEffort, null);
-    engine.store.db.exec('ALTER TABLE board_run_members DROP COLUMN applied_reasoning_effort');
-    engine.close();
-    engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
-    assert.equal(Object.hasOwn(member(), 'appliedReasoningEffort'), false);
   } finally {
     engine.close();
     rmSync(dir, { recursive: true, force: true });

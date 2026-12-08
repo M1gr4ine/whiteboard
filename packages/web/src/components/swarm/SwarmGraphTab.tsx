@@ -108,10 +108,106 @@ interface SilkyDirectedEdgeProps {
 
 const ARROW_HEAD_CHEVRON_PATH = 'M -7.8 -4.0 L 2.2 0 L -7.8 4.0 L -5.0 0 Z';
 
+type SilkyEdgeFrameSubscriber = (ts: number) => boolean;
+
+const silkyEdgeRafScheduler = (() => {
+  const subscribers = new Set<SilkyEdgeFrameSubscriber>();
+  let rafId = 0;
+  let listeningVisibility = false;
+
+  const isHidden = (): boolean =>
+    typeof document !== 'undefined' &&
+    (document.visibilityState === 'hidden' || document.hidden === true);
+
+  const cancelLoop = () => {
+    if (
+      rafId !== 0 &&
+      typeof window !== 'undefined' &&
+      typeof window.cancelAnimationFrame === 'function'
+    ) {
+      window.cancelAnimationFrame(rafId);
+    }
+    rafId = 0;
+  };
+
+  const detachVisibilityIfIdle = () => {
+    if (
+      subscribers.size === 0 &&
+      listeningVisibility &&
+      typeof document !== 'undefined'
+    ) {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      listeningVisibility = false;
+    }
+  };
+
+  const tick = (ts: number) => {
+    rafId = 0;
+    if (subscribers.size === 0 || isHidden()) {
+      detachVisibilityIfIdle();
+      return;
+    }
+    for (const fn of Array.from(subscribers)) {
+      if (!subscribers.has(fn)) continue;
+      if (!fn(ts)) {
+        subscribers.delete(fn);
+      }
+    }
+    if (subscribers.size > 0 && !isHidden()) {
+      scheduleLoop();
+    } else {
+      detachVisibilityIfIdle();
+    }
+  };
+
+  const scheduleLoop = () => {
+    if (
+      rafId !== 0 ||
+      subscribers.size === 0 ||
+      isHidden() ||
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
+      return;
+    }
+    rafId = window.requestAnimationFrame(tick);
+  };
+
+  function onVisibilityChange() {
+    if (isHidden()) {
+      cancelLoop();
+    } else if (subscribers.size > 0) {
+      scheduleLoop();
+    }
+  }
+
+  return {
+    subscribe(fn: SilkyEdgeFrameSubscriber): () => void {
+      subscribers.add(fn);
+      if (
+        !listeningVisibility &&
+        typeof document !== 'undefined' &&
+        typeof document.addEventListener === 'function'
+      ) {
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        listeningVisibility = true;
+      }
+      scheduleLoop();
+      return () => {
+        subscribers.delete(fn);
+        if (subscribers.size === 0) {
+          cancelLoop();
+          detachVisibilityIfIdle();
+        }
+      };
+    },
+  };
+})();
+
 /**
- * Renders a silky source-to-target extending arrow (`从这头指向那头`) at native display
- * refresh rate (60/120fps) updating ONLY GPU-composited `stroke-dashoffset`, `transform`,
- * and `opacity` — zero CSS blur filters, zero `<path d>` re-tessellation, and zero SMIL jitter.
+ * Renders a silky source-to-target extending arrow (`从这头指向那头`) driven by a single
+ * visibility-aware shared rAF scheduler, updating ONLY GPU-composited `stroke-dashoffset`,
+ * `transform`, and `opacity` — zero CSS blur filters and zero `<path d>` re-tessellation.
  */
 function SilkyDirectedEdge({
   domId,
@@ -166,11 +262,7 @@ function SilkyDirectedEdge({
           ? 2050
           : 1720;
 
-    let rafId = 0;
-    let cancelled = false;
-
-    const applyFrame = (ts: number) => {
-      if (cancelled) return;
+    const applyFrame = (ts: number): boolean => {
       const anchor = startedAtRef.current ?? ts;
       const rawProgress = Math.max(0, (ts - anchor) / durationMs);
       const frame = evaluateSilkyArrowSweep(
@@ -208,23 +300,15 @@ function SilkyDirectedEdge({
         }
       }
 
-      // Stop scheduling rAF once a one-shot draw and its arrival ring settle completely
-      if (!isLoop && rawProgress >= 1.65) {
-        return;
-      }
-      if (typeof window !== 'undefined' && window.requestAnimationFrame) {
-        rafId = window.requestAnimationFrame(applyFrame);
-      }
+      // Unsubscribe from shared rAF once a one-shot draw and its arrival ring settle completely
+      return isLoop || rawProgress < 1.65;
     };
 
-    applyFrame(now);
-
-    return () => {
-      cancelled = true;
-      if (rafId && typeof window !== 'undefined' && window.cancelAnimationFrame) {
-        window.cancelAnimationFrame(rafId);
-      }
-    };
+    const shouldContinue = applyFrame(now);
+    if (!shouldContinue) {
+      return;
+    }
+    return silkyEdgeRafScheduler.subscribe(applyFrame);
   }, [mode, animToken, sampler, phaseOffsetFrac, oneShotDurMs]);
 
   const { end } = sampler;

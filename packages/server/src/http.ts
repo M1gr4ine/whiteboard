@@ -386,6 +386,7 @@ function serveStaticAsset(
   res: ServerResponse,
   webDistDir: string,
   pathname: string,
+  assets: Map<string, Buffer>,
 ): boolean {
   const indexPath = path.join(webDistDir, 'index.html');
   if (!fs.existsSync(indexPath)) {
@@ -421,7 +422,7 @@ function serveStaticAsset(
   }
 
   let targetFile: string | null = null;
-  if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+  if (assets.has(candidate) || (fs.existsSync(candidate) && fs.statSync(candidate).isFile())) {
     targetFile = candidate;
   } else {
     // SPA fallback for client routes (avoid serving index.html for missing .js/.css/asset files)
@@ -439,9 +440,10 @@ function serveStaticAsset(
   const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
   const isImmutableAsset =
     targetFile !== indexPath &&
-    (relative.startsWith('assets/') || relative.startsWith(`assets${path.sep}`));
+    candidate.startsWith(path.join(normalizedRoot, 'assets') + path.sep);
 
-  const fileBytes = fs.readFileSync(targetFile);
+  const fileBytes = assets.get(targetFile) ?? fs.readFileSync(targetFile);
+  if (isImmutableAsset) assets.set(targetFile, fileBytes);
   applyCorsHeaders(req, res);
   res.writeHead(200, {
     'Content-Type': contentType,
@@ -477,6 +479,7 @@ export function createHttpServer(
   const host = options.host ?? '127.0.0.1';
   let boundPort = options.port ?? 4318;
   const dbPath = options.dbPath ?? engine.dbPath ?? ':memory:';
+  const assets = new Map<string, Buffer>();
   const webDistDir = options.webDistDir ?? resolveDefaultWebDistDir();
   const sseKeepaliveMs = options.sseKeepaliveMs ?? 15_000;
   const walPollIntervalMs = options.walPollIntervalMs ?? 500;
@@ -494,21 +497,40 @@ export function createHttpServer(
   const integrations = new AgentIntegrations();
 
   const sseClients = new Set<SseClientEntry>();
+  let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+  let walPollTimer: ReturnType<typeof setInterval> | undefined;
   let flushing = false;
   let flushQueued = false;
+
+  const stopSseTimers = (): void => {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = undefined;
+    }
+    if (walPollTimer) {
+      clearInterval(walPollTimer);
+      walPollTimer = undefined;
+    }
+  };
+
+  const removeSseClient = (entry: SseClientEntry): void => {
+    if (sseClients.delete(entry) && sseClients.size === 0) {
+      stopSseTimers();
+    }
+  };
 
   /**
    * Paginates `board_changes` strictly from one client's private `clientRevision`
    * cursor up to the current WAL tip — never truncating at 500 rows and never
    * mutating any other client's watermark.
    */
-  const flushClient = (entry: SseClientEntry): void => {
+  type SsePage = { revision: number; frame: string }[];
+  const flushClient = (entry: SseClientEntry, latest = engine.getLatestChangeRevision(), pages = new Map<number,SsePage>()): void => {
     if (entry.res.writableEnded || entry.res.destroyed) {
-      sseClients.delete(entry);
+      removeSseClient(entry);
       return;
     }
     if (entry.waitingForDrain) return;
-    const latest = engine.getLatestChangeRevision();
     const write = (frame: string): boolean => {
       try {
         if (entry.res.write(frame)) return true;
@@ -518,7 +540,7 @@ export function createHttpServer(
           if (sseClients.has(entry)) flushAllClients();
         });
       } catch {
-        sseClients.delete(entry);
+        removeSseClient(entry);
       }
       return false;
     };
@@ -530,12 +552,17 @@ export function createHttpServer(
     ) {
       const horizon = entry.syncTarget ?? latest;
       if (entry.clientRevision < horizon) {
-        const page = engine.getChangesSince(entry.clientRevision, ssePageSize);
+        let page = pages.get(entry.clientRevision);
+        if (!page) {
+          page = engine.getChangesSince(entry.clientRevision, ssePageSize).map(({revision,delta}) => ({
+            revision, frame: `id: ${revision}\ndata: ${JSON.stringify({...delta, revision})}\n\n`
+          }));
+          pages.set(entry.clientRevision, page);
+        }
         for (const change of page) {
           if (change.revision > horizon) break;
-          const delta: BoardDeltaEvent = { ...change.delta, revision: change.revision };
           entry.clientRevision = change.revision;
-          if (!write(`id: ${change.revision}\ndata: ${JSON.stringify(delta)}\n\n`)) return;
+          if (!write(change.frame)) return;
         }
         if (page.length === ssePageSize && page[page.length - 1].revision < horizon) continue;
       }
@@ -567,9 +594,10 @@ export function createHttpServer(
       do {
         flushQueued = false;
         const latest = engine.getLatestChangeRevision();
-        for (const entry of Array.from(sseClients)) {
-          if (entry.clientRevision < latest) {
-            flushClient(entry);
+        const pages = new Map<number,SsePage>();
+        for (const entry of sseClients) {
+          if (entry.syncTarget !== null || entry.clientRevision < latest) {
+            flushClient(entry, latest, pages);
           }
         }
       } while (flushQueued && sseClients.size > 0);
@@ -599,29 +627,39 @@ export function createHttpServer(
           });
         }
       } catch {
-        sseClients.delete(entry);
+        removeSseClient(entry);
       }
     }
   };
   const unsubscribeLiveActivity = options.liveActivity?.subscribe(broadcastLiveActivity);
 
-  const keepaliveTimer = setInterval(() => {
+  const syncSseTimers = (): void => {
     if (sseClients.size === 0) {
+      stopSseTimers();
       return;
     }
-    for (const entry of Array.from(sseClients)) {
-      if (entry.waitingForDrain) continue;
-      try {
-        entry.res.write(': keepalive\n\n');
-      } catch {
-        sseClients.delete(entry);
-      }
+    if (!keepaliveTimer) {
+      keepaliveTimer = setInterval(() => {
+        if (sseClients.size === 0) {
+          stopSseTimers();
+          return;
+        }
+        for (const entry of Array.from(sseClients)) {
+          if (entry.waitingForDrain) continue;
+          try {
+            entry.res.write(': keepalive\n\n');
+          } catch {
+            removeSseClient(entry);
+          }
+        }
+      }, sseKeepaliveMs);
+      keepaliveTimer.unref();
     }
-  }, sseKeepaliveMs);
-  keepaliveTimer.unref();
-
-  const walPollTimer = setInterval(flushAllClients, walPollIntervalMs);
-  walPollTimer.unref();
+    if (!walPollTimer) {
+      walPollTimer = setInterval(flushAllClients, walPollIntervalMs);
+      walPollTimer.unref();
+    }
+  };
 
   const cleanInboxes = () => Promise.all(engine.store.listWorkspaces().map(async workspace => {
     await cleanInbox(workspace.workspaceCwd);
@@ -705,6 +743,7 @@ export function createHttpServer(
         waitingForDrain: false,
       };
       sseClients.add(entry);
+      syncSseTimers();
 
       if (!hasExplicitSince && rawSince !== null) {
         const reset: BoardDeltaEvent = {
@@ -720,14 +759,14 @@ export function createHttpServer(
           try {
             entry.res.write(liveActivityFrame({ type: 'upsert', activity }));
           } catch {
-            sseClients.delete(entry);
+            removeSseClient(entry);
             break;
           }
         }
       }
 
       const cleanup = () => {
-        sseClients.delete(entry);
+        removeSseClient(entry);
       };
       req.on('close', cleanup);
       res.on('close', cleanup);
@@ -1365,7 +1404,7 @@ export function createHttpServer(
     // Static Web UI Assets + SPA Fallback
     // -----------------------------------------------------------------------
     if (method === 'GET' || method === 'HEAD') {
-      if (serveStaticAsset(req, res, webDistDir, pathname)) {
+      if (serveStaticAsset(req, res, webDistDir, pathname, assets)) {
         return;
       }
 
@@ -1442,8 +1481,7 @@ export function createHttpServer(
     close: async () => {
       await ownedMirror?.close();
       return new Promise<void>((resolve) => {
-        clearInterval(keepaliveTimer);
-        clearInterval(walPollTimer);
+        stopSseTimers();
         clearInterval(inboxTimer);
         unsubscribeEngine();
         unsubscribeLiveActivity?.();

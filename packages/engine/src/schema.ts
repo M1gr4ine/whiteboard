@@ -6,11 +6,18 @@ import {
   DEFAULT_WORKFLOW_PRESETS,
 } from '@whiteboard/protocol';
 
-export const SQLITE_PRAGMAS = `
-PRAGMA journal_mode = WAL;
+const CONNECTION_PRAGMAS = `
 PRAGMA journal_size_limit = 16777216;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 3000;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16000;
+`;
+
+export const SQLITE_PRAGMAS = `
+PRAGMA journal_mode = WAL;
+${CONNECTION_PRAGMAS.trim()}
 `;
 
 export const SCHEMA_DDL = `
@@ -30,6 +37,12 @@ CREATE TABLE IF NOT EXISTS board_workspaces (
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS board_runs (
+    pinned INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 0,
+    pre_archive_status TEXT,
+    workflow_snapshot_json TEXT,
+    swarm_plan_json TEXT,
+    title_auto INTEGER NOT NULL DEFAULT 0,
     run_id TEXT PRIMARY KEY NOT NULL,
     project_id TEXT NOT NULL,
     workspace_cwd TEXT NOT NULL,
@@ -51,6 +64,7 @@ CREATE INDEX IF NOT EXISTS idx_board_runs_project_status
     ON board_runs(project_id, status, updated_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS board_posts (
+    summary TEXT,
     run_id TEXT NOT NULL REFERENCES board_runs(run_id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     global_revision INTEGER NOT NULL,
@@ -83,6 +97,12 @@ CREATE INDEX IF NOT EXISTS idx_board_posts_rev
     ON board_posts(global_revision);
 
 CREATE TABLE IF NOT EXISTS board_run_members (
+    execution_mode TEXT NOT NULL DEFAULT 'host',
+    model_source TEXT,
+    effective_reasoning_effort TEXT,
+    applied_reasoning_effort TEXT,
+    effective_sandbox_mode TEXT,
+    template_role_id TEXT,
     run_id TEXT NOT NULL REFERENCES board_runs(run_id) ON DELETE CASCADE,
     role_id TEXT NOT NULL,
     participant_key TEXT,
@@ -109,6 +129,7 @@ CREATE INDEX IF NOT EXISTS idx_board_members_participant
     ON board_run_members(participant_key, run_id);
 
 CREATE TABLE IF NOT EXISTS board_role_profiles (
+    reasoning_effort TEXT,
     role_id TEXT PRIMARY KEY NOT NULL,
     title TEXT NOT NULL,
     responsibilities TEXT NOT NULL,
@@ -203,6 +224,12 @@ CREATE TABLE IF NOT EXISTS board_changes (
 );
 CREATE INDEX IF NOT EXISTS idx_board_changes_run
     ON board_changes(run_id, revision ASC);
+CREATE INDEX IF NOT EXISTS idx_outbox_run_role_status ON board_doorbell_outbox(run_id, role_id, status);
+CREATE INDEX IF NOT EXISTS idx_idempotency_run ON board_call_idempotency(run_id);
+CREATE INDEX IF NOT EXISTS idx_posts_ttl ON board_posts(run_id, expires_at_ms) WHERE expires_at_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_posts_stage_ttl ON board_posts(run_id,expire_after_stage_epoch) WHERE expire_after_stage_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_posts_barrier ON board_posts(run_id,stage_epoch,seq) WHERE status_tag IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_posts_run_kind_epoch ON board_posts(run_id, kind, stage_epoch);
 `;
 
 export function initDatabase(dbPath: string): DatabaseSync {
@@ -214,81 +241,85 @@ export function initDatabase(dbPath: string): DatabaseSync {
   }
 
   const db = new DatabaseSync(dbPath, {timeout: 3000});
-  db.exec(SQLITE_PRAGMAS);
+  db.exec(CONNECTION_PRAGMAS);
+
+  const version = db.prepare('PRAGMA user_version');
+  if (Number(version.get()!.user_version) >= 2) {
+    if (dbPath !== ':memory:') {
+      const mode = String((db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined)?.journal_mode ?? '').toLowerCase();
+      if (mode !== 'wal') db.exec('PRAGMA journal_mode = WAL');
+    }
+    return db;
+  }
+
+  if (dbPath !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL');
+  }
 
   // Initialize monotonic global_revision counter and default catalog entries atomically
   db.exec('BEGIN IMMEDIATE');
   try {
+    if (Number(version.get()!.user_version) >= 2) {
+      db.exec('COMMIT');
+      return db;
+    }
+    const existing = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'board_*' LIMIT 1").get();
     db.exec(SCHEMA_DDL);
 
-    const runCols = new Set((db.prepare('PRAGMA table_info(board_runs)').all() as {name: string}[]).map(c => c.name));
-    if (!runCols.has('pinned')) db.exec('ALTER TABLE board_runs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
-    if (!runCols.has('unread')) db.exec('ALTER TABLE board_runs ADD COLUMN unread INTEGER NOT NULL DEFAULT 0');
-    if (!runCols.has('pre_archive_status')) db.exec('ALTER TABLE board_runs ADD COLUMN pre_archive_status TEXT');
-    if (!runCols.has('workflow_snapshot_json')) db.exec('ALTER TABLE board_runs ADD COLUMN workflow_snapshot_json TEXT');
-    if (!runCols.has('swarm_plan_json')) db.exec('ALTER TABLE board_runs ADD COLUMN swarm_plan_json TEXT');
-    if (!runCols.has('title_auto')) db.exec('ALTER TABLE board_runs ADD COLUMN title_auto INTEGER NOT NULL DEFAULT 0');
-
-    const presetCols = new Set((db.prepare('PRAGMA table_info(board_workflow_presets)').all() as {name: string}[]).map(c => c.name));
-    if (!presetCols.has('mode')) db.exec(`ALTER TABLE board_workflow_presets ADD COLUMN mode TEXT NOT NULL DEFAULT 'pipeline'`);
-    if (!presetCols.has('coordinator_role_id')) db.exec('ALTER TABLE board_workflow_presets ADD COLUMN coordinator_role_id TEXT');
-    if (!presetCols.has('include_all_enabled_roles')) db.exec('ALTER TABLE board_workflow_presets ADD COLUMN include_all_enabled_roles INTEGER NOT NULL DEFAULT 0');
-
-    // Upgrade existing user SQLite files lacking avatar_url / builtin columns
-    const roleCols = new Set(
-      (
-        db.prepare(`PRAGMA table_info(board_role_profiles)`).all() as unknown as {
-          name: string;
-        }[]
-      ).map((c) => c.name),
-    );
-    if (!roleCols.has('avatar_url')) {
-      db.exec(`ALTER TABLE board_role_profiles ADD COLUMN avatar_url TEXT`);
-    }
-    if (!roleCols.has('builtin')) {
-      db.exec(
-        `ALTER TABLE board_role_profiles ADD COLUMN builtin INTEGER NOT NULL DEFAULT 0`,
-      );
-      const markBuiltin = db.prepare(
-        `UPDATE board_role_profiles SET builtin = 1 WHERE role_id = ?`,
-      );
-      for (const role of DEFAULT_ROLE_PROFILES) {
-        markBuiltin.run(role.roleId);
+    if (existing) {
+      const upgrades: Record<string, string[]> = {
+        "board_runs": [
+          "pinned INTEGER NOT NULL DEFAULT 0",
+          "unread INTEGER NOT NULL DEFAULT 0",
+          "pre_archive_status TEXT",
+          "workflow_snapshot_json TEXT",
+          "swarm_plan_json TEXT",
+          "title_auto INTEGER NOT NULL DEFAULT 0"
+        ],
+        "board_workflow_presets": [
+          "mode TEXT NOT NULL DEFAULT 'pipeline'",
+          "coordinator_role_id TEXT",
+          "include_all_enabled_roles INTEGER NOT NULL DEFAULT 0"
+        ],
+        "board_role_profiles": [
+          "avatar_url TEXT",
+          "builtin INTEGER NOT NULL DEFAULT 0",
+          "sandbox_mode TEXT",
+          "reasoning_effort TEXT"
+        ],
+        "board_run_members": [
+          "execution_mode TEXT NOT NULL DEFAULT 'host'",
+          "model_source TEXT",
+          "effective_reasoning_effort TEXT",
+          "applied_reasoning_effort TEXT",
+          "effective_sandbox_mode TEXT",
+          "template_role_id TEXT"
+        ],
+        "board_posts": [
+          "explicit_mentions INTEGER NOT NULL DEFAULT 0",
+          "summary TEXT"
+        ],
+        "board_doorbell_outbox": [
+          "trigger_seqs_json TEXT",
+          "batch_sealed INTEGER NOT NULL DEFAULT 0"
+        ]
+      };
+      for (const [table, definitions] of Object.entries(upgrades)) {
+        const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+        for (const definition of definitions) {
+          const column = definition.split(' ')[0];
+          if (columns.has(column)) continue;
+          db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+          if (column === 'execution_mode') db.exec("UPDATE board_run_members SET execution_mode='external' WHERE materialization='bound' AND participant_key IS NOT NULL AND spawn_request_id IS NULL AND run_id NOT IN (SELECT run_id FROM board_demo_runs)");
+          if (column === 'batch_sealed') db.exec("UPDATE board_doorbell_outbox SET batch_sealed=1 WHERE status='leased'");
+          if (column === 'sandbox_mode') db.exec("UPDATE board_role_profiles SET sandbox_mode=CASE WHEN role_id='reviewer' THEN 'read-only' ELSE 'workspace-write' END");
+          if (column === 'builtin') {
+            const mark = db.prepare('UPDATE board_role_profiles SET builtin=1 WHERE role_id=?');
+            for (const role of DEFAULT_ROLE_PROFILES) mark.run(role.roleId);
+          }
+        }
       }
     }
-
-    if (!roleCols.has('sandbox_mode')) {
-      db.exec(`ALTER TABLE board_role_profiles ADD COLUMN sandbox_mode TEXT`);
-      db.prepare(
-        `UPDATE board_role_profiles SET sandbox_mode = 'read-only' WHERE role_id = 'reviewer'`,
-      ).run();
-      db.prepare(
-        `UPDATE board_role_profiles SET sandbox_mode = 'workspace-write' WHERE sandbox_mode IS NULL`,
-      ).run();
-    }
-
-    if (!roleCols.has('reasoning_effort')) db.exec('ALTER TABLE board_role_profiles ADD COLUMN reasoning_effort TEXT');
-    const memberCols = new Set((db.prepare('PRAGMA table_info(board_run_members)').all() as {name: string}[]).map(c => c.name));
-    if (!memberCols.has('execution_mode')) {
-      db.exec(`ALTER TABLE board_run_members ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'host'`);
-      db.exec(`UPDATE board_run_members SET execution_mode = 'external'
-        WHERE materialization = 'bound' AND participant_key IS NOT NULL AND spawn_request_id IS NULL
-          AND run_id NOT IN (SELECT run_id FROM board_demo_runs)`);
-    }
-    if (!memberCols.has('model_source')) db.exec('ALTER TABLE board_run_members ADD COLUMN model_source TEXT');
-    if (!memberCols.has('effective_reasoning_effort')) db.exec('ALTER TABLE board_run_members ADD COLUMN effective_reasoning_effort TEXT');
-    if (!memberCols.has('applied_reasoning_effort')) db.exec('ALTER TABLE board_run_members ADD COLUMN applied_reasoning_effort TEXT');
-    if (!memberCols.has('effective_sandbox_mode')) db.exec('ALTER TABLE board_run_members ADD COLUMN effective_sandbox_mode TEXT');
-    if (!memberCols.has('template_role_id')) db.exec('ALTER TABLE board_run_members ADD COLUMN template_role_id TEXT');
-    const postCols = new Set((db.prepare('PRAGMA table_info(board_posts)').all() as {name: string}[]).map(c => c.name));
-    if (!postCols.has('explicit_mentions')) db.exec('ALTER TABLE board_posts ADD COLUMN explicit_mentions INTEGER NOT NULL DEFAULT 0');
-    const outboxCols = db.prepare('PRAGMA table_info(board_doorbell_outbox)').all();
-    if (!outboxCols.some(c => c.name === 'trigger_seqs_json')) db.exec('ALTER TABLE board_doorbell_outbox ADD COLUMN trigger_seqs_json TEXT');
-    if (!outboxCols.some(c => c.name === 'batch_sealed')) {
-      db.exec("ALTER TABLE board_doorbell_outbox ADD COLUMN batch_sealed INTEGER NOT NULL DEFAULT 0");
-      db.exec("UPDATE board_doorbell_outbox SET batch_sealed=1 WHERE status='leased'");
-    }
-    if (!postCols.has('summary')) db.exec('ALTER TABLE board_posts ADD COLUMN summary TEXT');
 
     db.prepare(
       `INSERT OR IGNORE INTO board_meta (key, value) VALUES ('global_revision', '0')`,
@@ -342,143 +373,54 @@ export function initDatabase(dbPath: string): DatabaseSync {
       );
     }
 
-    const swarm = db.prepare("SELECT stages_json FROM board_workflow_presets WHERE preset_id='swarm-auto' AND builtin=1 AND include_all_enabled_roles=1").get();
-    if (swarm) {
-      const stages = JSON.parse(String(swarm.stages_json)) as {roleIds: string[]}[];
-      if (stages[0] && !stages[0].roleIds.includes('investigator')) {
-        stages[0].roleIds.push('investigator');
-        db.prepare("UPDATE board_workflow_presets SET stages_json=? WHERE preset_id='swarm-auto'").run(JSON.stringify(stages));
-      }
-    }
-
-    const migratedUnlimited = db.prepare("SELECT value FROM board_meta WHERE key = 'migrated_unlimited_autonomous_turns'").get();
-    if (!migratedUnlimited) {
-      db.prepare(`
-        UPDATE board_workflow_presets
-        SET max_autonomous_turns = 0
-        WHERE builtin = 1
-          AND (
-            (preset_id = 'full-delivery' AND max_autonomous_turns = 20) OR
-            (preset_id = 'parallel-feature' AND max_autonomous_turns = 16) OR
-            (preset_id = 'quick-fix' AND max_autonomous_turns = 10) OR
-            (preset_id = 'codex-parallel-review' AND max_autonomous_turns = 12) OR
-            (preset_id = 'swarm-auto' AND max_autonomous_turns = 24)
-          )
-      `).run();
-      db.prepare(`
-        UPDATE board_runs
-        SET max_autonomous_turns = 0
-        WHERE origin_surface <> 'demo_seed'
-          AND status IN ('running', 'paused', 'waiting_decision')
-          AND max_autonomous_turns IN (10, 12, 16, 20, 24)
-      `).run();
-      db.prepare("INSERT OR REPLACE INTO board_meta (key, value) VALUES ('migrated_unlimited_autonomous_turns', '1')").run();
-    }
-
-    const missingSnapshots = db.prepare(`SELECT r.run_id, p.* FROM board_runs r
-      JOIN board_workflow_presets p ON p.preset_id = r.preset_id WHERE r.workflow_snapshot_json IS NULL`).all();
-    const saveSnapshot = db.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?');
-    for (const row of missingSnapshots) {
-      saveSnapshot.run(JSON.stringify({presetId: row.preset_id, name: row.name,
-        ...(row.description === null ? {} : {description: row.description}), builtin: row.builtin !== 0,
-        mode: row.mode === 'swarm' ? 'swarm' : 'pipeline',
-        ...(row.coordinator_role_id ? {coordinatorRoleId: String(row.coordinator_role_id)} : {}),
-        ...(row.include_all_enabled_roles ? {includeAllEnabledRoles: true} : {}),
-        maxAutonomousTurns: row.max_autonomous_turns, stages: JSON.parse(String(row.stages_json))}), String(row.run_id));
-    }
-
-    const migratedMergedRoles = db.prepare("SELECT value FROM board_meta WHERE key = 'migrated_merged_default_roles_v1'").get();
-    if (!migratedMergedRoles) {
-      const removedRoleIds = (
-        db.prepare(`SELECT role_id FROM board_role_profiles WHERE builtin = 1 AND role_id IN ('architect', 'fact-checker', 'qa')`).all() as { role_id: string }[]
-      ).map(r => r.role_id);
-
-      if (removedRoleIds.length > 0) {
-        db.prepare(`DELETE FROM board_role_profiles WHERE builtin = 1 AND role_id IN ('architect', 'fact-checker', 'qa')`).run();
-
-        const leadDef = DEFAULT_ROLE_PROFILES.find(r => r.roleId === 'tech-lead');
-        if (leadDef) {
-          db.prepare(`
-            UPDATE board_role_profiles
-            SET title = ?, responsibilities = ?, client = ?, model = ?, reasoning_effort = ?, sort_order = ?
-            WHERE role_id = 'tech-lead' AND builtin = 1
-          `).run(
-            leadDef.title,
-            leadDef.responsibilities,
-            leadDef.client,
-            leadDef.model,
-            leadDef.reasoningEffort ?? null,
-            leadDef.sortOrder,
-          );
-        }
-
-        const reviewerDef = DEFAULT_ROLE_PROFILES.find(r => r.roleId === 'reviewer');
-        if (reviewerDef) {
-          db.prepare(`
-            UPDATE board_role_profiles
-            SET title = ?, responsibilities = ?, sort_order = ?
-            WHERE role_id = 'reviewer' AND builtin = 1
-          `).run(
-            reviewerDef.title,
-            reviewerDef.responsibilities,
-            reviewerDef.sortOrder,
-          );
-        }
-
-        const updateOrder = db.prepare(`UPDATE board_role_profiles SET sort_order = ? WHERE role_id = ? AND builtin = 1`);
-        for (const role of DEFAULT_ROLE_PROFILES) {
-          updateOrder.run(role.sortOrder, role.roleId);
-        }
-
-        const removedSet = new Set(removedRoleIds);
-        const roleRemap: Record<string, string> = {
-          architect: 'tech-lead',
-          'fact-checker': 'reviewer',
-          qa: 'reviewer',
-        };
-        const defaultPresetsById = new Map(DEFAULT_WORKFLOW_PRESETS.map(p => [p.presetId, p]));
-        const allPresets = db.prepare(`SELECT preset_id, builtin, description, coordinator_role_id, stages_json FROM board_workflow_presets`).all() as {
-          preset_id: string;
-          builtin: number;
-          description: string | null;
-          coordinator_role_id: string | null;
-          stages_json: string;
-        }[];
-        const updatePreset = db.prepare(`UPDATE board_workflow_presets SET description = ?, coordinator_role_id = ?, stages_json = ? WHERE preset_id = ?`);
-        for (const row of allPresets) {
-          const stages = JSON.parse(String(row.stages_json)) as { id: string; title: string; description?: string; roleIds: string[]; handoff: string }[];
-          const referencesRemoved =
-            (row.coordinator_role_id !== null && removedSet.has(row.coordinator_role_id)) ||
-            stages.some(stage => stage.roleIds.some(id => removedSet.has(id)));
-          if (!referencesRemoved) continue;
-          const canonical = row.builtin !== 0 ? defaultPresetsById.get(row.preset_id) : undefined;
-          if (canonical) {
-            const preservedCoordinator =
-              row.coordinator_role_id && !removedSet.has(row.coordinator_role_id)
-                ? row.coordinator_role_id
-                : (canonical.coordinatorRoleId ?? null);
-            updatePreset.run(
-              canonical.description ?? row.description,
-              preservedCoordinator,
-              JSON.stringify(canonical.stages),
-              row.preset_id,
-            );
-          } else {
-            const nextCoordinator = row.coordinator_role_id && removedSet.has(row.coordinator_role_id)
-              ? roleRemap[row.coordinator_role_id]
-              : row.coordinator_role_id;
-            const nextStages = stages.map(stage => ({
-              ...stage,
-              roleIds: Array.from(new Set(stage.roleIds.map(id => (removedSet.has(id) ? roleRemap[id] : id)))),
-            }));
-            updatePreset.run(row.description, nextCoordinator, JSON.stringify(nextStages), row.preset_id);
-          }
+    if (existing) {
+      const swarm = db.prepare("SELECT stages_json FROM board_workflow_presets WHERE preset_id='swarm-auto' AND builtin=1 AND include_all_enabled_roles=1").get();
+      if (swarm) {
+        const stages = JSON.parse(String(swarm.stages_json)) as {roleIds: string[]}[];
+        if (stages[0] && !stages[0].roleIds.includes('investigator')) {
+          stages[0].roleIds.push('investigator');
+          db.prepare("UPDATE board_workflow_presets SET stages_json=? WHERE preset_id='swarm-auto'").run(JSON.stringify(stages));
         }
       }
 
-      db.prepare("INSERT OR REPLACE INTO board_meta (key, value) VALUES ('migrated_merged_default_roles_v1', '1')").run();
+      const migratedUnlimited = db.prepare("SELECT value FROM board_meta WHERE key = 'migrated_unlimited_autonomous_turns'").get();
+      if (!migratedUnlimited) {
+        db.prepare(`
+          UPDATE board_workflow_presets
+          SET max_autonomous_turns = 0
+          WHERE builtin = 1
+            AND (
+              (preset_id = 'full-delivery' AND max_autonomous_turns = 20) OR
+              (preset_id = 'parallel-feature' AND max_autonomous_turns = 16) OR
+              (preset_id = 'quick-fix' AND max_autonomous_turns = 10) OR
+              (preset_id = 'codex-parallel-review' AND max_autonomous_turns = 12) OR
+              (preset_id = 'swarm-auto' AND max_autonomous_turns = 24)
+            )
+        `).run();
+        db.prepare(`
+          UPDATE board_runs
+          SET max_autonomous_turns = 0
+          WHERE origin_surface <> 'demo_seed'
+            AND status IN ('running', 'paused', 'waiting_decision')
+            AND max_autonomous_turns IN (10, 12, 16, 20, 24)
+        `).run();
+        db.prepare("INSERT OR REPLACE INTO board_meta (key, value) VALUES ('migrated_unlimited_autonomous_turns', '1')").run();
+      }
+
+      const missingSnapshots = db.prepare(`SELECT r.run_id, p.* FROM board_runs r
+        JOIN board_workflow_presets p ON p.preset_id = r.preset_id WHERE r.workflow_snapshot_json IS NULL`).all();
+      const saveSnapshot = db.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?');
+      for (const row of missingSnapshots) {
+        saveSnapshot.run(JSON.stringify({presetId: row.preset_id, name: row.name,
+          ...(row.description === null ? {} : {description: row.description}), builtin: row.builtin !== 0,
+          mode: row.mode === 'swarm' ? 'swarm' : 'pipeline',
+          ...(row.coordinator_role_id ? {coordinatorRoleId: String(row.coordinator_role_id)} : {}),
+          ...(row.include_all_enabled_roles ? {includeAllEnabledRoles: true} : {}),
+          maxAutonomousTurns: row.max_autonomous_turns, stages: JSON.parse(String(row.stages_json))}), String(row.run_id));
+      }
     }
 
+    db.exec('PRAGMA user_version = 2');
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');

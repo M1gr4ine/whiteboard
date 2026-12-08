@@ -2,7 +2,7 @@ import type { BoardAskUserRequest, BoardDecisionOption, BoardPostRequest, SwarmW
 
 export type AgentReceipt =
   | { action: 'no_op' }
-  | ({ action: 'post' } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'waitFor' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan' | 'sessionTitle'>)
+  | ({ action: 'post'; reuseBody?: boolean } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'waitFor' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan' | 'sessionTitle'>)
   | ({ action: 'ask_user' } & Pick<BoardAskUserRequest, 'question' | 'whyAsking' | 'options' | 'sessionTitle'>);
 
 export interface ParsedAgentOutput { body: string; receipt: AgentReceipt }
@@ -61,10 +61,11 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
     return { body, receipt: { action: 'ask_user', question, whyAsking, options, ...(cleanTitle ? { sessionTitle: cleanTitle } : {}) } };
   }
   if (data?.action !== 'post' && !(data?.action === undefined && typeof data?.statusTag === 'string')) return fallback;
-  const { kind = 'deliverable', statusTag, mentions, waitFor, replyTo, summary, pullAckToken, swarmPlan: rawSwarmPlan, sessionTitle } = data;
+  const { reuseBody, kind = 'deliverable', statusTag, mentions, waitFor, replyTo, summary, pullAckToken, swarmPlan: rawSwarmPlan, sessionTitle } = data;
   if (!['note', 'deliverable', 'status'].includes(kind)
       || (statusTag !== undefined && !['done', 'approved', 'blocked', 'changes-requested'].includes(statusTag))
       || (mentions !== undefined && !(Array.isArray(mentions) && mentions.every(m => typeof m === 'string')))
+      || (reuseBody !== undefined && typeof reuseBody !== 'boolean')
       || (waitFor !== undefined && !(Array.isArray(waitFor) && waitFor.every(r => typeof r === 'string')))
       || (replyTo !== undefined && !(Number.isSafeInteger(replyTo) && replyTo > 0))
       || (summary != null && typeof summary !== 'string')
@@ -76,6 +77,7 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
     body,
     receipt: {
       action: 'post',
+      ...(reuseBody ? { reuseBody } : {}),
       kind,
       statusTag,
       mentions,

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import type { DatabaseSync, StatementSync, SQLInputValue } from 'node:sqlite';
 import {
   DEFAULT_OFFERED_PROJECTS,
   type BoardAttachment,
@@ -41,6 +41,12 @@ export interface StoredBoardPost extends BoardPost {
 export interface StoredBoardMember extends BoardRunMember {
   pendingPullAckToken: string | null;
   pendingPullAckSeqs: number[];
+}
+
+export interface RecoveryStats {
+  outstanding: number;
+  leaseUntil: number | null;
+  recovering: number;
 }
 
 export interface OutboxRecord {
@@ -210,13 +216,9 @@ interface ChangeRow {
   created_at_ms: number;
 }
 
-function safeJsonParse<T>(raw: string | null, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+function parseColumn<T>(raw: string | null, fallback: T): T {
+  if (raw === null || (raw === '[]' && Array.isArray(fallback))) return fallback;
+  return JSON.parse(raw) as T;
 }
 
 function canonicalJson(value: unknown): string {
@@ -263,7 +265,7 @@ function mapRunRow(row: RunRow): BoardRun {
     pinned: row.pinned !== 0,
     unread: row.unread !== 0,
     preArchiveStatus: row.pre_archive_status,
-    swarmPlan: safeJsonParse<SwarmPlan | null>(row.swarm_plan_json, null),
+    swarmPlan: parseColumn<SwarmPlan | null>(row.swarm_plan_json, null),
   };
 }
 
@@ -281,12 +283,12 @@ function mapPostRow(row: PostRow): StoredBoardPost {
     authorKey: row.author_key,
     body: row.body,
     summary: row.summary,
-    mentions: safeJsonParse<string[]>(row.mentions_json, []),
+    mentions: parseColumn<string[]>(row.mentions_json, []),
     ...(row.explicit_mentions ? { explicitMentions: true } : {}),
     kind: row.kind as PostKind,
     statusTag: (row.status_tag as StatusTag | null) ?? null,
-    decision: safeJsonParse<BoardDecisionSpec | null>(row.decision_json, null),
-    attachments: safeJsonParse<BoardAttachment[]>(row.attachments_json, []),
+    decision: parseColumn<BoardDecisionSpec | null>(row.decision_json, null),
+    attachments: parseColumn<BoardAttachment[]>(row.attachments_json, []),
     status: row.status as PostStatus,
     priorStatus: (row.prior_status as PostStatus | null) ?? null,
     retractedAtMs: row.retracted_at_ms,
@@ -312,11 +314,11 @@ const liveNoticePost = `p.status IN ('active', 'edited') AND p.superseded_by_seq
 // Stage ownership survives expiration of the post that advanced the Pipeline.
 const liveExternalNotice = `CASE WHEN o.kind='stage_handoff' THEN
   r.stage_started_seq=o.target_seq AND r.status NOT IN ('completed','archived') ELSE ${liveNoticePost} END`;
-const memberColumns = `m.*, (SELECT MAX(o.target_seq) FROM board_doorbell_outbox o
+const memberColumns = `m.*, CASE WHEN m.execution_mode='external' THEN (SELECT MAX(o.target_seq) FROM board_doorbell_outbox o
   JOIN board_posts p ON p.run_id=o.run_id AND p.seq=o.target_seq
   JOIN board_runs r ON r.run_id=o.run_id
   WHERE o.run_id=m.run_id AND o.role_id=m.role_id AND o.status='awaiting_external'
-    AND (${liveExternalNotice})) AS awaiting_external_seq`;
+    AND (${liveExternalNotice})) END AS awaiting_external_seq`;
 
 function mapMemberRow(row: MemberRow): StoredBoardMember {
   return {
@@ -335,9 +337,9 @@ function mapMemberRow(row: MemberRow): StoredBoardMember {
     workspaceCwd: row.workspace_cwd,
     materialization: row.materialization as Materialization,
     lastPulledSeq: row.last_pulled_seq,
-    pointPulledSeqs: safeJsonParse<number[]>(row.point_pulled_seqs_json, []),
+    pointPulledSeqs: parseColumn<number[]>(row.point_pulled_seqs_json, []),
     pendingPullAckToken: row.pending_pull_ack_token,
-    pendingPullAckSeqs: safeJsonParse<number[]>(row.pending_pull_ack_seqs_json, []),
+    pendingPullAckSeqs: parseColumn<number[]>(row.pending_pull_ack_seqs_json, []),
     doorbellSeq: row.doorbell_seq,
     spawnRequestId: row.spawn_request_id,
     tokensTotal: row.tokens_total,
@@ -391,7 +393,7 @@ function mapPresetRow(row: PresetRow): WorkflowPreset {
     ...(row.coordinator_role_id ? { coordinatorRoleId: row.coordinator_role_id } : {}),
     ...(row.include_all_enabled_roles ? { includeAllEnabledRoles: true } : {}),
     maxAutonomousTurns: row.max_autonomous_turns,
-    stages: safeJsonParse<WorkflowStage[]>(row.stages_json, []),
+    stages: parseColumn<WorkflowStage[]>(row.stages_json, []),
   };
 }
 
@@ -462,15 +464,27 @@ export function canonicalizeProject(
 export class BoardStore {
   readonly db: DatabaseSync;
   readonly dbPath: string;
+  private readonly statements = new Map<string, StatementSync>();
   private txDepth = 0;
   private commitCallbacks: (() => void)[] = [];
+  onOutboxDeadline?: (dueAtMs: number) => void;
 
   constructor(dbPath: string, private readonly now: () => number = Date.now) {
     this.dbPath = dbPath;
     this.db = initDatabase(dbPath);
   }
 
+  prepare(sql: string): StatementSync {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+
   close(): void {
+    this.statements.clear();
     this.db.close();
   }
 
@@ -518,28 +532,34 @@ export class BoardStore {
     return result;
   }
 
+  readStamp() {
+    const row = this.prepare(`SELECT (SELECT COALESCE(MAX(revision),0) FROM board_changes) AS revision,
+      (SELECT CAST(value AS INTEGER) FROM board_meta WHERE key='global_revision') AS globalRevision,
+      total_changes() AS writes, data_version AS version FROM pragma_data_version`).get() as {
+        revision: number; globalRevision: number; writes: number; version: number;
+      };
+    return { revision: row.revision, key: [row.revision, row.globalRevision, row.writes, row.version].join(':') };
+  }
+
   getGlobalRevision(): number {
-    const row = this.db
-      .prepare(`SELECT value FROM board_meta WHERE key = 'global_revision'`)
+    const row = this.prepare(`SELECT value FROM board_meta WHERE key = 'global_revision'`)
       .get() as { value: string } | undefined;
     return row ? Number.parseInt(row.value, 10) || 0 : 0;
   }
 
   nextGlobalRevision(): number {
     const next = this.getGlobalRevision() + 1;
-    this.db
-      .prepare(
-        `INSERT INTO board_meta (key, value) VALUES ('global_revision', ?)
+    this.prepare(
+      `INSERT INTO board_meta (key, value) VALUES ('global_revision', ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      )
-      .run(String(next));
+    ).run(String(next));
     return next;
   }
 
   /* --------------------------- Call Idempotency ----------------------------- */
 
   lookupIdempotentRunId(callId: string, principal: string, toolName: string): string | undefined {
-    const row = this.db.prepare(
+    const row = this.prepare(
       'SELECT run_id FROM board_call_idempotency WHERE call_id = ? AND principal = ? AND tool_name = ?'
     ).get(callId, principal, toolName) as { run_id: string | null } | undefined;
     return row?.run_id ?? undefined;
@@ -551,8 +571,7 @@ export class BoardStore {
     toolName: string,
     paramsHash: string,
   ): IdempotencyLookupResult<T> {
-    const row = this.db
-      .prepare(`SELECT * FROM board_call_idempotency WHERE call_id = ?`)
+    const row = this.prepare(`SELECT * FROM board_call_idempotency WHERE call_id = ?`)
       .get(callId) as unknown as IdempotencyRow | undefined;
 
     if (!row) {
@@ -570,7 +589,7 @@ export class BoardStore {
       };
     }
 
-    const parsed = safeJsonParse<T | null>(row.response_json, null);
+    const parsed = parseColumn<T | null>(row.response_json, null);
     if (parsed === null) {
       return { status: 'miss' };
     }
@@ -586,13 +605,11 @@ export class BoardStore {
     response: unknown;
     nowMs: number;
   }): void {
-    this.db
-      .prepare(
-        `INSERT INTO board_call_idempotency
+    this.prepare(
+      `INSERT INTO board_call_idempotency
          (call_id, principal, tool_name, run_id, params_hash, response_json, created_at_ms)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    ).run(
         params.callId,
         params.principal,
         params.toolName,
@@ -610,12 +627,10 @@ export class BoardStore {
     delta: BoardDeltaEvent,
     nowMs: number,
   ): BoardDeltaEvent {
-    const res = this.db
-      .prepare(
-        `INSERT INTO board_changes (run_id, delta_json, created_at_ms)
+    const res = this.prepare(
+      `INSERT INTO board_changes (run_id, delta_json, created_at_ms)
          VALUES (?, ?, ?)`,
-      )
-      .run(runId, JSON.stringify(delta), nowMs);
+    ).run(runId, JSON.stringify(delta), nowMs);
 
     const revision = Number(res.lastInsertRowid);
     return {
@@ -625,26 +640,23 @@ export class BoardStore {
   }
 
   getLatestChangeRevision(): number {
-    const row = this.db
-      .prepare(`SELECT COALESCE(MAX(revision), 0) AS rev FROM board_changes`)
+    const row = this.prepare(`SELECT COALESCE(MAX(revision), 0) AS rev FROM board_changes`)
       .get() as { rev: number };
     return row.rev;
   }
 
   getChangesSince(revision: number, limit = 500): BoardChangeRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT revision, run_id, delta_json, created_at_ms
+    const rows = this.prepare(
+      `SELECT revision, run_id, delta_json, created_at_ms
          FROM board_changes
          WHERE revision > ?
          ORDER BY revision ASC
          LIMIT ?`,
-      )
-      .all(revision, Math.max(1, Math.floor(limit))) as unknown as ChangeRow[];
+    ).all(revision, Math.max(1, Math.floor(limit))) as unknown as ChangeRow[];
 
     const records: BoardChangeRecord[] = [];
     for (const row of rows) {
-      const parsed = safeJsonParse<BoardDeltaEvent | null>(
+      const parsed = parseColumn<BoardDeltaEvent | null>(
         row.delta_json,
         null,
       );
@@ -673,13 +685,13 @@ export class BoardStore {
     batch?: boolean;
   }): OutboxRecord {
     if (record.batch) {
-      const pending = this.db.prepare(`SELECT * FROM board_doorbell_outbox WHERE run_id=? AND role_id=?
+      const pending = this.prepare(`SELECT * FROM board_doorbell_outbox WHERE run_id=? AND role_id=?
         AND status='pending' AND batch_sealed=0 AND kind IN ('spawn','doorbell') ORDER BY created_at_ms,rowid LIMIT 1`)
         .get(record.runId, record.roleId) as unknown as OutboxRow | undefined;
       if (pending) {
         const prior = mapOutboxRow(pending);
         const seqs = [...new Set([...(prior.triggerSeqs ?? [prior.targetSeq]), record.targetSeq])];
-        this.db.prepare(`UPDATE board_doorbell_outbox SET trigger_seqs_json=?, target_seq=MAX(target_seq,?),
+        this.prepare(`UPDATE board_doorbell_outbox SET trigger_seqs_json=?, target_seq=MAX(target_seq,?),
           payload_text=?, count_toward_autonomous_budget=MIN(count_toward_autonomous_budget,?) WHERE event_id=?`)
           .run(JSON.stringify(seqs), record.targetSeq, record.payloadText, Number(record.countTowardAutonomousBudget !== false), prior.eventId);
         return this.getOutboxRecord(prior.eventId)!;
@@ -687,14 +699,12 @@ export class BoardStore {
     }
     const eventId =
       record.eventId ?? `obx_${crypto.randomBytes(8).toString('hex')}`;
-    this.db
-      .prepare(
-        `INSERT INTO board_doorbell_outbox (
+    this.prepare(
+      `INSERT INTO board_doorbell_outbox (
            event_id, run_id, role_id, target_seq, kind, payload_text,
            status, lease_until_ms, created_at_ms, delivered_at_ms, count_toward_autonomous_budget, trigger_seqs_json
          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, ?, ?)`,
-      )
-      .run(
+    ).run(
         eventId,
         record.runId,
         record.roleId,
@@ -709,12 +719,12 @@ export class BoardStore {
   }
 
   clearSwarmWait(runId: string): boolean {
-    return this.db.prepare('DELETE FROM board_swarm_wait WHERE run_id=?').run(runId).changes > 0;
+    return this.prepare('DELETE FROM board_swarm_wait WHERE run_id=?').run(runId).changes > 0;
   }
 
   heldCompletionSeqs(runId: string, roleId: string, seqs: number[], now: number): number[] {
     // An earlier job's report may wait in the inbox without satisfying the current assignment.
-    const rows = this.db.prepare(`SELECT reply.seq FROM board_swarm_wait w
+    const rows = this.prepare(`SELECT reply.seq FROM board_swarm_wait w
       JOIN board_posts p ON p.run_id=w.run_id AND p.seq=w.dispatch_seq
       JOIN board_runs r ON r.run_id=w.run_id AND r.stage_epoch=w.stage_epoch
       JOIN board_posts reply ON reply.run_id=w.run_id AND reply.author_role=w.role_id
@@ -728,13 +738,13 @@ export class BoardStore {
 
   batchCostsTurn(runId: string, seqs: number[]): boolean {
     // A live user instruction or initial spec makes its combined wake budget-exempt.
-    return !this.db.prepare(`SELECT 1 FROM json_each(?) reason JOIN board_posts p ON p.run_id=? AND p.seq=reason.value
+    return !this.prepare(`SELECT 1 FROM json_each(?) reason JOIN board_posts p ON p.run_id=? AND p.seq=reason.value
       WHERE p.author_role='user' OR (p.seq=1 AND p.kind='spec') LIMIT 1`).get(JSON.stringify(seqs), runId);
   }
 
   promptStillCurrent(runId: string, member: StoredBoardMember, posts: ReadonlyArray<{ seq: number; globalRevision: number }>, now: number): boolean {
     const revisions = posts.map(post => [post.seq, post.globalRevision]);
-    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM json_each(?) item
+    const row = this.prepare(`SELECT COUNT(*) AS n FROM json_each(?) item
       JOIN board_posts p ON p.run_id=? AND p.seq=json_extract(item.value,'$[0]')
       JOIN board_runs r ON r.run_id=p.run_id
       WHERE p.global_revision=json_extract(item.value,'$[1]') AND ${liveNoticePost}
@@ -750,7 +760,7 @@ export class BoardStore {
       return this.getRun(record.runId)?.stageStartedSeq === record.targetSeq ? [record.targetSeq] : [];
     }
     const seqs = record.triggerSeqs ?? [record.targetSeq];
-    const rows = this.db.prepare(`SELECT reason.value AS seq, p.status FROM json_each(?) reason
+    const rows = this.prepare(`SELECT reason.value AS seq, p.status FROM json_each(?) reason
       JOIN board_runs r ON r.run_id=?
       JOIN board_posts p ON p.run_id=r.run_id AND p.seq=reason.value
       WHERE reason.value>? AND reason.value NOT IN (SELECT value FROM json_each(?))
@@ -762,8 +772,7 @@ export class BoardStore {
   }
 
   getOutboxRecord(eventId: string): OutboxRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM board_doorbell_outbox WHERE event_id = ?`)
+    const row = this.prepare(`SELECT * FROM board_doorbell_outbox WHERE event_id = ?`)
       .get(eventId) as unknown as OutboxRow | undefined;
     return row ? mapOutboxRow(row) : null;
   }
@@ -784,16 +793,14 @@ export class BoardStore {
     }
     const whereSql =
       clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM board_doorbell_outbox ${whereSql} ORDER BY created_at_ms ASC`,
-      )
-      .all(...params) as unknown as OutboxRow[];
+    const rows = this.prepare(
+      `SELECT * FROM board_doorbell_outbox ${whereSql} ORDER BY created_at_ms ASC`,
+    ).all(...params) as unknown as OutboxRow[];
     return rows.map(mapOutboxRow);
   }
 
   listReadyOutbox(now: number, runId?: string, roleId?: string): OutboxRecord[] {
-    const rows = this.db.prepare(`SELECT * FROM board_doorbell_outbox
+    const rows = this.prepare(`SELECT * FROM board_doorbell_outbox
       WHERE (status='pending' OR (status='leased' AND COALESCE(lease_until_ms,0)<=?))
       AND (? IS NULL OR run_id=?) AND (? IS NULL OR role_id=?)
       ORDER BY target_seq,created_at_ms,rowid`).all(now,runId??null,runId??null,roleId??null,roleId??null);
@@ -802,7 +809,7 @@ export class BoardStore {
 
   leaseOutboxRecord(eventId: string, leaseUntilMs: number, nowMs: number): string | null {
     const token = crypto.randomBytes(16).toString('hex');
-    const result = this.db.prepare(
+    const result = this.prepare(
       `UPDATE board_doorbell_outbox AS target
        SET status = 'leased', lease_until_ms = ?, lease_token = ?
        WHERE event_id = ?
@@ -814,11 +821,15 @@ export class BoardStore {
              AND other.lease_until_ms > ?
          )`
     ).run(leaseUntilMs, token, eventId, nowMs, nowMs);
-    return result.changes ? token : null;
+    if (result.changes) {
+      this.afterCommit(() => this.onOutboxDeadline?.(leaseUntilMs));
+      return token;
+    }
+    return null;
   }
 
   markOutboxDelivered(eventId: string, token: string, nowMs: number): boolean {
-    const result = this.db.prepare(
+    const result = this.prepare(
       `UPDATE board_doorbell_outbox
        SET status = 'delivered', lease_until_ms = NULL, lease_token = NULL, delivered_at_ms = ?
        WHERE event_id = ? AND status = 'leased' AND lease_token = ? AND lease_until_ms > ?`
@@ -827,7 +838,7 @@ export class BoardStore {
   }
 
   releaseOutboxLease(eventId: string, token: string, nowMs: number): boolean {
-    const result = this.db.prepare(
+    const result = this.prepare(
       `UPDATE board_doorbell_outbox SET status = 'pending', lease_until_ms = NULL, lease_token = NULL
        WHERE event_id = ? AND status = 'leased' AND lease_token = ? AND lease_until_ms > ?`
     ).run(eventId, token, nowMs);
@@ -835,10 +846,33 @@ export class BoardStore {
   }
 
   archiveExternalPull(runId: string, roleId: string, lastPulledSeq: number, pointPulledSeqs: number[], nowMs: number): void {
-    this.db.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=?
+    this.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=?
       WHERE run_id=? AND role_id=? AND status='awaiting_external'
         AND (target_seq <= ? OR target_seq IN (SELECT value FROM json_each(?)))`)
       .run(nowMs, runId, roleId, lastPulledSeq, JSON.stringify(pointPulledSeqs));
+  }
+
+  recoveryStatuses(now: number, runId?: string, roleId?: string) {
+    return this.prepare(`SELECT DISTINCT o.status FROM board_doorbell_outbox o
+      WHERE o.status IN ('pending','leased','awaiting_external')
+        AND (? IS NULL OR o.run_id=?) AND (? IS NULL OR o.role_id=?)
+        AND (o.status='pending' OR (o.status='leased' AND COALESCE(o.lease_until_ms,0)<=?)
+          OR (o.status='awaiting_external' AND EXISTS (
+            SELECT 1 FROM board_posts p JOIN board_runs r ON r.run_id=p.run_id
+            WHERE p.run_id=o.run_id AND p.seq=o.target_seq AND NOT (${liveExternalNotice}))))`)
+      .all(runId ?? null, runId ?? null, roleId ?? null, roleId ?? null, now, now);
+  }
+
+  nextOutboxDeadlineMs(): number | null {
+    const row = this.prepare(`SELECT MIN(due) AS due FROM (
+      SELECT MIN(COALESCE(lease_until_ms, 0)) AS due FROM board_doorbell_outbox WHERE status = 'leased'
+      UNION ALL
+      SELECT MIN(p.expires_at_ms) AS due
+        FROM board_doorbell_outbox o
+        JOIN board_posts p ON p.run_id = o.run_id AND p.seq = o.target_seq
+        WHERE o.status = 'awaiting_external' AND p.expires_at_ms IS NOT NULL
+    ) WHERE due IS NOT NULL`).get() as { due: number | null } | undefined;
+    return row?.due ?? null;
   }
 
   retireDeadExternalNotices(nowMs: number, runId?: string, roleId?: string): BoardDeltaEvent[] {
@@ -846,9 +880,8 @@ export class BoardStore {
       AND EXISTS (SELECT 1 FROM board_posts p JOIN board_runs r ON r.run_id=p.run_id
         WHERE p.run_id=o.run_id AND p.seq=o.target_seq AND NOT (${liveExternalNotice}))`;
     const args = [runId ?? null, runId ?? null, roleId ?? null, roleId ?? null, nowMs];
-    if (!this.db.prepare(`SELECT 1 FROM board_doorbell_outbox o WHERE ${dead} LIMIT 1`).get(...args)) return [];
     return this.withWriteTransaction(() => {
-      const retired = this.db.prepare(`UPDATE board_doorbell_outbox AS o SET status='delivered', delivered_at_ms=NULL
+      const retired = this.prepare(`UPDATE board_doorbell_outbox AS o SET status='delivered', delivered_at_ms=NULL
         WHERE ${dead} RETURNING run_id, role_id`).all(...args);
       const changes: BoardDeltaEvent[] = [];
       const updated = new Set<string>();
@@ -865,7 +898,7 @@ export class BoardStore {
   }
 
   markOutboxFailed(eventId: string, token: string, nowMs: number): boolean {
-    const result = this.db.prepare(`UPDATE board_doorbell_outbox
+    const result = this.prepare(`UPDATE board_doorbell_outbox
       SET status='failed', lease_until_ms=NULL, lease_token=NULL
       WHERE event_id=? AND status='leased' AND lease_token=? AND lease_until_ms>?`)
       .run(eventId, token, nowMs);
@@ -873,7 +906,7 @@ export class BoardStore {
   }
 
   supersedePendingOutbox(runId: string, roleId: string, beforeSeq: number, nowMs: number): void {
-    this.db.prepare(
+    this.prepare(
       `UPDATE board_doorbell_outbox
        SET status = 'delivered', lease_until_ms = NULL, lease_token = NULL, delivered_at_ms = ?
        WHERE run_id = ? AND role_id = ? AND target_seq < ?
@@ -882,22 +915,22 @@ export class BoardStore {
   }
 
   retireHostedOutbox(runId: string, nowMs: number): void {
-    this.db.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=?, lease_until_ms=NULL, lease_token=NULL
+    this.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=?, lease_until_ms=NULL, lease_token=NULL
       WHERE run_id=? AND status IN ('pending','leased')
         AND role_id IN (SELECT role_id FROM board_run_members WHERE run_id=? AND execution_mode='host')`)
       .run(nowMs, runId, runId);
   }
 
   markDemoRun(runId: string): void {
-    this.db.prepare('INSERT OR IGNORE INTO board_demo_runs (run_id) VALUES (?)').run(runId);
+    this.prepare('INSERT OR IGNORE INTO board_demo_runs (run_id) VALUES (?)').run(runId);
   }
 
   isDemoRun(runId: string): boolean {
-    return Boolean(this.db.prepare('SELECT 1 FROM board_demo_runs WHERE run_id = ?').get(runId));
+    return Boolean(this.prepare('SELECT 1 FROM board_demo_runs WHERE run_id = ?').get(runId));
   }
 
   listDemoRunIds(): string[] {
-    return (this.db.prepare('SELECT run_id FROM board_demo_runs ORDER BY run_id').all() as unknown as {run_id: string}[]).map((r) => r.run_id);
+    return (this.prepare('SELECT run_id FROM board_demo_runs ORDER BY run_id').all() as unknown as {run_id: string}[]).map((r) => r.run_id);
   }
 
   clearDemoRunData(): void {
@@ -915,13 +948,12 @@ export class BoardStore {
     const sql = includeDisabled
       ? `SELECT * FROM board_role_profiles ORDER BY sort_order ASC, role_id ASC`
       : `SELECT * FROM board_role_profiles WHERE enabled = 1 ORDER BY sort_order ASC, role_id ASC`;
-    const rows = this.db.prepare(sql).all() as unknown as RoleRow[];
+    const rows = this.prepare(sql).all() as unknown as RoleRow[];
     return rows.map(mapRoleRow);
   }
 
   getRoleProfile(roleId: string): RoleProfile | null {
-    const row = this.db
-      .prepare(`SELECT * FROM board_role_profiles WHERE role_id = ?`)
+    const row = this.prepare(`SELECT * FROM board_role_profiles WHERE role_id = ?`)
       .get(roleId) as unknown as RoleRow | undefined;
     return row ? mapRoleRow(row) : null;
   }
@@ -930,9 +962,8 @@ export class BoardStore {
     const sandboxMode: SandboxMode =
       profile.sandboxMode ??
       (profile.roleId === 'reviewer' ? 'read-only' : 'workspace-write');
-    this.db
-      .prepare(
-        `INSERT INTO board_role_profiles (
+    this.prepare(
+      `INSERT INTO board_role_profiles (
            role_id, title, responsibilities, client, model, reasoning_effort,
            codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, accent_color,
            avatar_url, builtin
@@ -950,8 +981,7 @@ export class BoardStore {
            sort_order = excluded.sort_order,
            accent_color = excluded.accent_color,
            avatar_url = excluded.avatar_url`,
-      )
-      .run(
+    ).run(
         profile.roleId,
         profile.title,
         profile.responsibilities,
@@ -971,8 +1001,7 @@ export class BoardStore {
   }
 
   deleteRoleProfile(roleId: string): boolean {
-    const res = this.db
-      .prepare(`DELETE FROM board_role_profiles WHERE role_id = ?`)
+    const res = this.prepare(`DELETE FROM board_role_profiles WHERE role_id = ?`)
       .run(roleId);
     return res.changes > 0;
   }
@@ -980,23 +1009,20 @@ export class BoardStore {
   /* ---------------------------- Workflow Presets ---------------------------- */
 
   listWorkflowPresets(): WorkflowPreset[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM board_workflow_presets ORDER BY builtin DESC, preset_id ASC`,
-      )
-      .all() as unknown as PresetRow[];
+    const rows = this.prepare(
+      `SELECT * FROM board_workflow_presets ORDER BY builtin DESC, preset_id ASC`,
+    ).all() as unknown as PresetRow[];
     return rows.map(mapPresetRow);
   }
 
   getWorkflowPreset(presetId: string): WorkflowPreset | null {
-    const row = this.db
-      .prepare(`SELECT * FROM board_workflow_presets WHERE preset_id = ?`)
+    const row = this.prepare(`SELECT * FROM board_workflow_presets WHERE preset_id = ?`)
       .get(presetId) as unknown as PresetRow | undefined;
     return row ? mapPresetRow(row) : null;
   }
 
   saveWorkflowPreset(preset: WorkflowPreset): void {
-    this.db.prepare(`INSERT INTO board_workflow_presets
+    this.prepare(`INSERT INTO board_workflow_presets
       (preset_id, name, description, builtin, mode, coordinator_role_id, include_all_enabled_roles, max_autonomous_turns, stages_json)
       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(preset_id) DO UPDATE SET
       name=excluded.name, description=excluded.description,
@@ -1010,16 +1036,18 @@ export class BoardStore {
   }
 
   getRunPreset(runId: string): WorkflowPreset | null {
-    const row = this.db.prepare('SELECT workflow_snapshot_json FROM board_runs WHERE run_id = ?').get(runId) as {workflow_snapshot_json: string | null} | undefined;
+    const row = this.prepare('SELECT workflow_snapshot_json FROM board_runs WHERE run_id = ?').get(runId) as {workflow_snapshot_json: string | null} | undefined;
     return row?.workflow_snapshot_json ? JSON.parse(row.workflow_snapshot_json) as WorkflowPreset : null;
   }
 
   seedWorkspaces(projects: OfferedProject[], now: number): void {
+    const seeded = this.prepare("SELECT 1 FROM board_meta WHERE key='workspaces_seeded'");
+    if (seeded.get()) return;
     this.withWriteTransaction(() => {
-      if (this.db.prepare("SELECT 1 FROM board_meta WHERE key='workspaces_seeded'").get()) return;
-      const insert = this.db.prepare(`INSERT OR IGNORE INTO board_workspaces
+      if (seeded.get()) return;
+      const insert = this.prepare(`INSERT OR IGNORE INTO board_workspaces
         (project_id,name,workspace_cwd,pinned,archived,created_at_ms,updated_at_ms) VALUES (?,?,?,0,0,?,?)`);
-      const runs = this.db.prepare(`SELECT r.project_id, r.workspace_cwd, MIN(r.created_at_ms) AS created_at_ms
+      const runs = this.prepare(`SELECT r.project_id, r.workspace_cwd, MIN(r.created_at_ms) AS created_at_ms
         FROM board_runs r LEFT JOIN board_demo_runs d ON d.run_id=r.run_id
         WHERE d.run_id IS NULL GROUP BY r.project_id ORDER BY r.updated_at_ms DESC`).all();
       for (const run of runs) {
@@ -1027,12 +1055,12 @@ export class BoardStore {
         insert.run(String(run.project_id), existing?.name ?? String(run.project_id), String(run.workspace_cwd), Number(run.created_at_ms), now);
       }
       for (const project of projects) insert.run(project.projectId, project.name, project.workspaceCwd, now, now);
-      this.db.prepare("INSERT INTO board_meta(key,value) VALUES('workspaces_seeded','1')").run();
+      this.prepare("INSERT INTO board_meta(key,value) VALUES('workspaces_seeded','1')").run();
     });
   }
 
   listWorkspaces(): OfferedProject[] {
-    return this.db.prepare('SELECT * FROM board_workspaces ORDER BY pinned DESC, created_at_ms, project_id').all().map(row => ({
+    return this.prepare('SELECT * FROM board_workspaces ORDER BY pinned DESC, created_at_ms, project_id').all().map(row => ({
       projectId: String(row.project_id), name: String(row.name), workspaceCwd: String(row.workspace_cwd),
       pinned: row.pinned !== 0, archived: row.archived !== 0,
       createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
@@ -1042,16 +1070,14 @@ export class BoardStore {
   /* ---------------------------------- Runs ---------------------------------- */
 
   insertRun(run: BoardRun, presetSnapshot?: WorkflowPreset): void {
-    this.db
-      .prepare(
-        `INSERT INTO board_runs (
+    this.prepare(
+      `INSERT INTO board_runs (
            run_id, project_id, workspace_cwd, title, title_auto, preset_id,
            current_stage_id, stage_epoch, stage_started_seq, status, origin_surface,
            parent_run_id, next_seq, autonomous_wakes_since_user,
            max_autonomous_turns, created_at_ms, updated_at_ms
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    ).run(
         run.runId,
         run.projectId,
         run.workspaceCwd,
@@ -1071,12 +1097,11 @@ export class BoardStore {
         run.updatedAtMs,
       );
     const preset = presetSnapshot ?? this.getWorkflowPreset(run.presetId);
-    if (preset) this.db.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?').run(JSON.stringify(preset), run.runId);
+    if (preset) this.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?').run(JSON.stringify(preset), run.runId);
   }
 
   getRun(runId: string): BoardRun | null {
-    const row = this.db
-      .prepare(`SELECT * FROM board_runs WHERE run_id = ?`)
+    const row = this.prepare(`SELECT * FROM board_runs WHERE run_id = ?`)
       .get(runId) as unknown as RunRow | undefined;
     return row ? mapRunRow(row) : null;
   }
@@ -1102,46 +1127,43 @@ export class BoardStore {
       params.push(filters.status);
     }
 
-    let joinSql = '';
     if (filters?.participantKey) {
-      joinSql = 'INNER JOIN board_run_members m ON m.run_id = r.run_id';
-      clauses.push('m.participant_key = ?');
+      clauses.push('EXISTS (SELECT 1 FROM board_run_members m WHERE m.run_id=r.run_id AND m.participant_key=?)');
       params.push(filters.participantKey);
     }
 
     const whereSql =
       clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limitSql =
-      filters?.limit && filters.limit > 0
-        ? `LIMIT ${Math.floor(filters.limit)}`
-        : '';
+    const limitSql = filters?.limit && filters.limit > 0 ? 'LIMIT ?' : '';
+    if (limitSql) params.push(Math.floor(filters!.limit!));
 
     const sql = `
-      SELECT DISTINCT r.*
+      SELECT r.run_id, r.project_id, r.workspace_cwd, r.title, r.title_auto, r.preset_id, r.current_stage_id,
+        r.stage_epoch, r.stage_started_seq, r.status, r.origin_surface, r.parent_run_id, r.next_seq,
+        r.autonomous_wakes_since_user, r.max_autonomous_turns, r.created_at_ms, r.updated_at_ms,
+        r.pinned, r.unread, r.pre_archive_status, r.swarm_plan_json
       FROM board_runs r
-      ${joinSql}
       ${whereSql}
       ORDER BY r.pinned DESC, r.updated_at_ms DESC, r.created_at_ms DESC
       ${limitSql}
     `;
 
-    const rows = this.db.prepare(sql).all(...params) as unknown as RunRow[];
+    const rows = this.prepare(sql).all(...params) as unknown as RunRow[];
     return rows.map(mapRunRow);
   }
 
   countRuns(): number {
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM board_runs`)
+    const row = this.prepare(`SELECT COUNT(*) AS cnt FROM board_runs`)
       .get() as { cnt: number };
     return row.cnt;
   }
 
   deleteRun(runId: string): BoardRun[] {
-    const children = this.db.prepare('SELECT run_id FROM board_runs WHERE parent_run_id=?').all(runId);
-    this.db.prepare('UPDATE board_runs SET parent_run_id=NULL WHERE parent_run_id=?').run(runId);
-    this.db.prepare('DELETE FROM board_call_idempotency WHERE run_id=?').run(runId);
-    this.db.prepare('DELETE FROM board_changes WHERE run_id=?').run(runId);
-    this.db.prepare('DELETE FROM board_runs WHERE run_id=?').run(runId);
+    const children = this.prepare('SELECT run_id FROM board_runs WHERE parent_run_id=?').all(runId);
+    this.prepare('UPDATE board_runs SET parent_run_id=NULL WHERE parent_run_id=?').run(runId);
+    this.prepare('DELETE FROM board_call_idempotency WHERE run_id=?').run(runId);
+    this.prepare('DELETE FROM board_changes WHERE run_id=?').run(runId);
+    this.prepare('DELETE FROM board_runs WHERE run_id=?').run(runId);
     return children.map(child => this.getRun(String(child.run_id))!);
   }
 
@@ -1207,8 +1229,7 @@ export class BoardStore {
 
     if (sets.length > 0) {
       params.push(runId);
-      this.db
-        .prepare(`UPDATE board_runs SET ${sets.join(', ')} WHERE run_id = ?`)
+      this.prepare(`UPDATE board_runs SET ${sets.join(', ')} WHERE run_id = ?`)
         .run(...params);
     }
 
@@ -1218,9 +1239,8 @@ export class BoardStore {
   /* --------------------------------- Members -------------------------------- */
 
   insertMember(member: BoardRunMember & { pendingPullAckToken?: string | null; pendingPullAckSeqs?: number[] }): void {
-    this.db
-      .prepare(
-        `INSERT INTO board_run_members (
+    this.prepare(
+      `INSERT INTO board_run_members (
            execution_mode, model_source,
            run_id, role_id, participant_key, effective_client, effective_model, effective_reasoning_effort, applied_reasoning_effort, effective_sandbox_mode, template_role_id,
            workspace_cwd, materialization, last_pulled_seq, point_pulled_seqs_json,
@@ -1229,8 +1249,7 @@ export class BoardStore {
            status_reason, session_state, current_activity, context_usage_pct,
            updated_at_ms
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    ).run(
         member.executionMode ?? 'host',
         member.modelSource ?? null,
         member.runId,
@@ -1261,48 +1280,69 @@ export class BoardStore {
   }
 
   listMembers(runId: string): StoredBoardMember[] {
-    const rows = this.db
-      .prepare(
-        `SELECT ${memberColumns}
+    const rows = this.prepare(
+      `SELECT ${memberColumns}
          FROM board_run_members m
          LEFT JOIN board_role_profiles p ON p.role_id = m.role_id
          WHERE m.run_id = ?
          ORDER BY COALESCE(p.sort_order, 999) ASC, m.role_id ASC`,
-      )
-      .all(this.now(), runId) as unknown as MemberRow[];
+    ).all(this.now(), runId) as unknown as MemberRow[];
     return rows.map(mapMemberRow);
   }
 
+  listAllMembersGrouped(now = this.now()): Map<string, StoredBoardMember[]> {
+    const rows = this.prepare(`SELECT ${memberColumns} FROM board_run_members m
+      LEFT JOIN board_role_profiles p ON p.role_id=m.role_id
+      ORDER BY m.run_id, COALESCE(p.sort_order,999), m.role_id`).all(now) as unknown as MemberRow[];
+    const groups = new Map<string, StoredBoardMember[]>();
+    for (const row of rows) {
+      const group = groups.get(row.run_id);
+      const member = mapMemberRow(row);
+      if (group) group.push(member);
+      else groups.set(row.run_id, [member]);
+    }
+    return groups;
+  }
+
+  listOutboxRecoveryStats(runId?: string): Map<string, RecoveryStats> {
+    const rows = this.prepare(`SELECT run_id, COUNT(*) AS outstanding,
+      MAX(CASE WHEN status='leased' THEN lease_until_ms END) AS leaseUntil,
+      MAX(status='pending' AND event_id GLOB 'recover_*') AS recovering
+      FROM board_doorbell_outbox JOIN board_run_members USING(run_id,role_id)
+      WHERE execution_mode='host' AND status IN ('pending','leased') ${runId ? 'AND run_id=?' : ''}
+      GROUP BY run_id`).all(...(runId ? [runId] : [])) as unknown as (RecoveryStats & {run_id: string})[];
+    return new Map(rows.map(row => [row.run_id, row]));
+  }
+
+  listAllRunPresets(): Map<string, WorkflowPreset> {
+    return new Map(this.prepare('SELECT run_id,workflow_snapshot_json FROM board_runs WHERE workflow_snapshot_json IS NOT NULL')
+      .all().map(row => [String(row.run_id), JSON.parse(String(row.workflow_snapshot_json)) as WorkflowPreset]));
+  }
+
   listAllBoundMembers(): StoredBoardMember[] {
-    const rows = this.db
-      .prepare(
-        `SELECT ${memberColumns} FROM board_run_members m
+    const rows = this.prepare(
+      `SELECT ${memberColumns} FROM board_run_members m
          WHERE materialization = 'bound' AND participant_key IS NOT NULL`,
-      )
-      .all(this.now()) as unknown as MemberRow[];
+    ).all(this.now()) as unknown as MemberRow[];
     return rows.map(mapMemberRow);
   }
 
   getMember(runId: string, roleId: string): StoredBoardMember | null {
-    const row = this.db
-      .prepare(
-        `SELECT ${memberColumns} FROM board_run_members m WHERE m.run_id = ? AND m.role_id = ?`,
-      )
-      .get(this.now(), runId, roleId) as unknown as MemberRow | undefined;
+    const row = this.prepare(
+      `SELECT ${memberColumns} FROM board_run_members m WHERE m.run_id = ? AND m.role_id = ?`,
+    ).get(this.now(), runId, roleId) as unknown as MemberRow | undefined;
     return row ? mapMemberRow(row) : null;
   }
 
   findActiveMembersByParticipant(participantKey: string): StoredBoardMember[] {
-    const rows = this.db
-      .prepare(
-        `SELECT ${memberColumns}
+    const rows = this.prepare(
+      `SELECT ${memberColumns}
          FROM board_run_members m
          INNER JOIN board_runs r ON r.run_id = m.run_id
          WHERE m.participant_key = ?
            AND r.status IN ('running', 'waiting_decision', 'paused')
          ORDER BY r.updated_at_ms DESC`,
-      )
-      .all(this.now(), participantKey) as unknown as MemberRow[];
+    ).all(this.now(), participantKey) as unknown as MemberRow[];
     return rows.map(mapMemberRow);
   }
 
@@ -1418,8 +1458,7 @@ export class BoardStore {
 
     if (sets.length > 0) {
       params.push(runId, roleId);
-      this.db
-        .prepare(
+      this.prepare(
           `UPDATE board_run_members SET ${sets.join(', ')}
            WHERE run_id = ? AND role_id = ?`,
         )
@@ -1432,9 +1471,8 @@ export class BoardStore {
   /* ---------------------------------- Posts --------------------------------- */
 
   insertPost(post: StoredBoardPost): void {
-    this.db
-      .prepare(
-        `INSERT INTO board_posts (
+    this.prepare(
+      `INSERT INTO board_posts (
            run_id, seq, global_revision, stage_epoch, root_seq, reply_to_seq,
            supersedes_seq, superseded_by_seq, author_role, author_key,
            body, summary, mentions_json, explicit_mentions, kind, status_tag, decision_json,
@@ -1442,8 +1480,7 @@ export class BoardStore {
            expires_at_ms, expire_after_stage_id, expire_after_stage_epoch,
            call_id, created_at_ms, updated_at_ms
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    ).run(
         post.runId,
         post.seq,
         post.globalRevision,
@@ -1475,15 +1512,49 @@ export class BoardStore {
   }
 
   getPost(runId: string, seq: number): StoredBoardPost | null {
-    const row = this.db
-      .prepare(`SELECT * FROM board_posts WHERE run_id = ? AND seq = ?`)
+    const row = this.prepare(`SELECT * FROM board_posts WHERE run_id = ? AND seq = ?`)
       .get(runId, seq) as unknown as PostRow | undefined;
     return row ? mapPostRow(row) : null;
   }
 
+  hasDueExpiry(run: BoardRun, now: number): boolean {
+    const row = this.prepare(`SELECT EXISTS(SELECT 1 FROM board_posts WHERE run_id=? AND status IN ('active','edited')
+      AND expires_at_ms<=?) OR EXISTS(SELECT 1 FROM board_posts WHERE run_id=? AND status IN ('active','edited')
+      AND expire_after_stage_id IS NOT NULL AND (? IN ('completed','archived') OR expire_after_stage_epoch<?)) AS due`)
+      .get(run.runId, now, run.runId, run.status, run.stageEpoch)!;
+    return Boolean(row.due);
+  }
+
+  listBarrierPosts(run: BoardRun, replyTo?: number): StoredBoardPost[] {
+    const rows = this.prepare(`SELECT * FROM board_posts WHERE run_id=? AND seq IN (
+      SELECT seq FROM board_posts WHERE run_id=? AND stage_epoch=? AND seq>? AND status_tag IS NOT NULL
+        AND status IN ('active','edited') AND superseded_by_seq IS NULL
+      UNION SELECT ?) ORDER BY seq`).all(run.runId, run.runId, run.stageEpoch, run.stageStartedSeq, replyTo ?? null) as unknown as PostRow[];
+    return rows.map(mapPostRow);
+  }
+
+  listSummaryPosts(run: BoardRun, now: number): StoredBoardPost[] {
+    const live = `run_id=? AND superseded_by_seq IS NULL AND status IN ('active','edited')
+      AND (expires_at_ms IS NULL OR expires_at_ms>?)
+      AND (expire_after_stage_id IS NULL OR (? NOT IN ('completed','archived') AND
+           (expire_after_stage_epoch IS NULL OR expire_after_stage_epoch>=?)))`;
+    const params = [run.runId, now, run.status, run.stageEpoch];
+    const preview = `SELECT seq FROM board_posts WHERE ${live}
+      AND seq>1 AND kind IN ('note','deliverable') ORDER BY seq DESC LIMIT 1`;
+    const finished = run.status === 'completed' || run.status === 'archived';
+    const statuses = finished ? '' : `UNION SELECT seq FROM board_posts WHERE ${live}
+      AND stage_epoch=? AND (kind='decision' OR status_tag IS NOT NULL)`;
+    const rows = this.prepare(`SELECT run_id,seq,global_revision,stage_epoch,root_seq,reply_to_seq,supersedes_seq,superseded_by_seq,author_role,
+      author_key,substr(body,1,120) AS body,NULL AS summary,'[]' AS mentions_json,explicit_mentions,kind,status_tag,
+      decision_json,NULL AS attachments_json,status,prior_status,retracted_at_ms,expires_at_ms,
+      expire_after_stage_id,expire_after_stage_epoch,call_id,created_at_ms,updated_at_ms
+      FROM board_posts WHERE run_id=? AND seq IN (SELECT seq FROM (${preview}) ${statuses}) ORDER BY seq`)
+      .all(run.runId, ...params, ...(finished ? [] : [...params, run.stageEpoch])) as unknown as PostRow[];
+    return rows.map(mapPostRow);
+  }
+
   listPosts(runId: string): StoredBoardPost[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM board_posts WHERE run_id = ? ORDER BY seq ASC`)
+    const rows = this.prepare(`SELECT * FROM board_posts WHERE run_id = ? ORDER BY seq ASC`)
       .all(runId) as unknown as PostRow[];
     return rows.map(mapPostRow);
   }
@@ -1499,9 +1570,8 @@ export class BoardStore {
     globalRevision: number;
     nowMs: number;
   }): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE board_posts
+    const res = this.prepare(
+      `UPDATE board_posts
          SET status = 'superseded',
              superseded_by_seq = ?,
              global_revision = ?,
@@ -1511,8 +1581,7 @@ export class BoardStore {
            AND superseded_by_seq IS NULL
            AND status IN ('active', 'edited')
            AND kind NOT IN ('spec', 'decision')`,
-      )
-      .run(
+    ).run(
         params.supersededBySeq,
         params.globalRevision,
         params.nowMs,
@@ -1533,9 +1602,8 @@ export class BoardStore {
     globalRevision: number;
     nowMs: number;
   }): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE board_posts
+    const res = this.prepare(
+      `UPDATE board_posts
          SET decision_json = ?,
              global_revision = ?,
              updated_at_ms = ?
@@ -1544,8 +1612,7 @@ export class BoardStore {
            AND kind = 'decision'
            AND decision_json IS NOT NULL
            AND json_extract(decision_json, '$.resolution') IS NULL`,
-      )
-      .run(
+    ).run(
         JSON.stringify(params.updatedSpec),
         params.globalRevision,
         params.nowMs,
@@ -1622,8 +1689,7 @@ export class BoardStore {
 
     if (sets.length > 0) {
       params.push(runId, seq);
-      this.db
-        .prepare(
+      this.prepare(
           `UPDATE board_posts SET ${sets.join(', ')}
            WHERE run_id = ? AND seq = ?`,
         )

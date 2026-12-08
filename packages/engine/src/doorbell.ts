@@ -188,7 +188,9 @@ export class DoorbellManager {
   private readonly isStillTargeted: DoorbellManagerOptions['isStillTargeted'];
   private readonly onHold?: DoorbellManagerOptions['onHold'];
   private readonly onManualDeliveryFailure?: DoorbellManagerOptions['onManualDeliveryFailure'];
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
+  private timerDueAtMs: number | null = null;
+  private recoveryStarted = false;
   private closed = false;
   private readonly hasHostTransport: boolean;
 
@@ -208,6 +210,7 @@ export class DoorbellManager {
         p,
       ]),
     );
+    this.store.onOutboxDeadline = (dueAtMs) => this.armTimerAt(dueAtMs);
   }
 
   setProviders(providers: ProviderCapability[]): void {
@@ -306,14 +309,9 @@ export class DoorbellManager {
   /**
    * Returns strictly isolated standalone sessions (never enrolled in any board run).
    */
-  getStandaloneSessions(): StandaloneSessionInfo[] {
-    const enrolledKeys = new Set(
-      this.store
-        .listAllBoundMembers()
-        .map((m) => m.participantKey)
-        .filter((k): k is string => Boolean(k)),
-    );
-
+  getStandaloneSessions(boundKeys?: string[]): StandaloneSessionInfo[] {
+    if (!this.observedSessions.size) return [];
+    const enrolledKeys = new Set(boundKeys ?? this.store.listAllBoundMembers().map(m => m.participantKey));
     const standalone: StandaloneSessionInfo[] = [];
     for (const [key, session] of this.observedSessions) {
       if (key !== session.participantKey || enrolledKeys.has(session.participantKey)) {
@@ -343,26 +341,60 @@ export class DoorbellManager {
     }
   }
 
-  startRecovery(): void {
-    if (this.timer || this.closed) return;
-    const tick = () => {
+  private clearTimer(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.timerDueAtMs = null;
+    }
+  }
+
+  private armTimerAt(targetMs: number): void {
+    if (this.closed || !this.recoveryStarted) return;
+    if (this.timer && this.timerDueAtMs !== null && this.timerDueAtMs <= targetMs) return;
+    this.clearTimer();
+    const delay = Math.max(1, Math.min(targetMs - this.now() + 1, 2_147_483_647));
+    this.timerDueAtMs = targetMs;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.timerDueAtMs = null;
       try { this.recover(); }
       catch (error) { process.emitWarning(String(error), 'WhiteboardOutboxRecovery'); }
-    };
-    this.timer = setInterval(tick, 1000);
+    }, delay);
     this.timer.unref();
-    tick();
+  }
+
+  private scheduleNextRecovery(): void {
+    if (this.closed || !this.recoveryStarted) return;
+    const due = this.store.nextOutboxDeadlineMs();
+    if (due === null) {
+      this.clearTimer();
+      return;
+    }
+    this.armTimerAt(due);
+  }
+
+  hasScheduledRecoveryTimer(): boolean {
+    return this.timer !== undefined;
+  }
+
+  startRecovery(): void {
+    if (this.recoveryStarted || this.closed) return;
+    this.recoveryStarted = true;
+    try { this.recover(); }
+    catch (error) { process.emitWarning(String(error), 'WhiteboardOutboxRecovery'); }
   }
 
   recover(runId?: string, roleId?: string): DoorbellNotifyOutcome[] {
     if (this.closed) return [];
     const now = this.now();
-    const hasExpired = this.store.db.prepare(`SELECT 1 FROM board_doorbell_outbox
-      WHERE status='leased' AND COALESCE(lease_until_ms,0)<=?
-      AND (? IS NULL OR run_id=?) AND (? IS NULL OR role_id=?) LIMIT 1`)
-      .get(now, runId ?? null, runId ?? null, roleId ?? null, roleId ?? null);
-    const changes = hasExpired ? this.store.withWriteTransaction(() => {
-      const expired = this.store.db.prepare(`UPDATE board_doorbell_outbox
+    const ready = this.store.recoveryStatuses(now, runId, roleId);
+    if (!ready.length) {
+      this.scheduleNextRecovery();
+      return [];
+    }
+    const changes = ready.some(row => row.status === 'leased') ? this.store.withWriteTransaction(() => {
+      const expired = this.store.prepare(`UPDATE board_doorbell_outbox
         SET status='pending', lease_until_ms=NULL, lease_token=NULL
         WHERE status='leased' AND COALESCE(lease_until_ms,0)<=?
         AND (? IS NULL OR run_id=?) AND (? IS NULL OR role_id=?) RETURNING run_id`)
@@ -374,14 +406,18 @@ export class DoorbellManager {
       });
     }) : [];
     for (const change of changes) this.emit(change);
-    for (const change of this.store.retireDeadExternalNotices(now, runId, roleId)) this.emit(change);
-    return this.store.listReadyOutbox(this.now(), runId, roleId).map(record => {
+    if (ready.some(row => row.status === 'awaiting_external')) {
+      for (const change of this.store.retireDeadExternalNotices(now, runId, roleId)) this.emit(change);
+    }
+    const outcomes = this.store.listReadyOutbox(this.now(), runId, roleId).map(record => {
       const result = this.dispatchOutboxRecord(record);
       if (result.status === 'hold_confirm' || result.status === 'turn_budget_exceeded') {
         this.onHold?.(record, result);
       }
       return result;
     });
+    this.scheduleNextRecovery();
+    return outcomes;
   }
 
   async drain(): Promise<void> {
@@ -390,7 +426,7 @@ export class DoorbellManager {
 
   close(): void {
     this.closed = true;
-    if (this.timer) clearInterval(this.timer);
+    this.clearTimer();
   }
 
   private liveTriggers(record: OutboxRecord, member: StoredBoardMember, now: number) {
@@ -428,7 +464,7 @@ export class DoorbellManager {
       if (member.executionMode === 'external') {
         const token = this.store.leaseOutboxRecord(eventId, now + 60000, now);
         if (!token) return unavailable;
-        this.store.db.prepare(`UPDATE board_doorbell_outbox SET status='awaiting_external', lease_until_ms=NULL, lease_token=NULL
+        this.store.prepare(`UPDATE board_doorbell_outbox SET status='awaiting_external', lease_until_ms=NULL, lease_token=NULL
           WHERE event_id=? AND lease_token=?`).run(eventId, token);
         const change = this.store.appendChange(runId, {
           type: 'MemberUpdated', runId, timestampMs: now, globalRevision: this.store.nextGlobalRevision(),
@@ -462,13 +498,13 @@ export class DoorbellManager {
         return defer({status:'hold_confirm',roleId,requestedModel:member.effectiveModel,defaultModel});
       }
       if (countBudget && run.maxAutonomousTurns > 0) {
-        const reservations = this.store.db.prepare("SELECT count(*) AS n FROM board_doorbell_outbox WHERE run_id=? AND event_id<>? AND status='leased' AND lease_until_ms>? AND count_toward_autonomous_budget=1")
+        const reservations = this.store.prepare("SELECT count(*) AS n FROM board_doorbell_outbox WHERE run_id=? AND event_id<>? AND status='leased' AND lease_until_ms>? AND count_toward_autonomous_budget=1")
           .get(runId,eventId,now) as {n:number};
         if (run.autonomousWakesSinceUser >= run.maxAutonomousTurns) return defer({status:'turn_budget_exceeded',roleId});
         if (run.autonomousWakesSinceUser + reservations.n >= run.maxAutonomousTurns) return defer({status:'deferred',reason:'budget_reserved'});
       }
       if (record.kind === 'spawn' || record.kind === 'doorbell') {
-        this.store.db.prepare('UPDATE board_doorbell_outbox SET batch_sealed=1, count_toward_autonomous_budget=? WHERE event_id=?')
+        this.store.prepare('UPDATE board_doorbell_outbox SET batch_sealed=1, count_toward_autonomous_budget=? WHERE event_id=?')
           .run(Number(countBudget), eventId);
       }
       const roleProfile = this.store.getRoleProfile(member.templateRoleId ?? roleId);
@@ -499,7 +535,13 @@ export class DoorbellManager {
       return {token, payload, countBudget, targetSeq, demo, change: this.appendRunChange(runId, now)};
     });
     if ('change' in claim && claim.change) this.emit(claim.change);
-    if (claim.outcome) return claim.outcome;
+    if (claim.outcome) {
+      if (claim.outcome.status === 'deferred' && claim.outcome.reason === 'awaiting_external') {
+        this.scheduleNextRecovery();
+      }
+      return claim.outcome;
+    }
+    this.scheduleNextRecovery();
     const {token, payload, countBudget, targetSeq} = claim;
     const requeue = () => {
       if (this.closed) return;
@@ -508,19 +550,25 @@ export class DoorbellManager {
         if (this.store.releaseOutboxLease(eventId, token, now)) return this.appendRunChange(runId, now);
       });
       if (change) this.emit(change);
+      this.scheduleNextRecovery();
     };
     const rejected = (error: unknown): DoorbellNotifyOutcome => {
       if (this.closed) return { status: 'deferred', reason: 'closed' };
       if (record.kind === 'manual_retry' && this.onManualDeliveryFailure) {
         const message = error instanceof Error ? error.message : String(error);
         this.onManualDeliveryFailure(record, token, payload.participantKey, `唤醒失败：${message}`);
+        this.scheduleNextRecovery();
         return { status: 'skipped', reason: 'manual_delivery_failed' };
       }
       requeue();
       return { status: 'deferred', reason: 'transport_or_ack_failed' };
     };
     const acknowledge = (result?: DeliveryResult | void) => {
-      if (result === 'retry') return requeue();
+      if (result === 'retry') {
+        requeue();
+        this.armTimerAt(this.now() + 25);
+        return;
+      }
       if (this.closed) return;
       const now = this.now();
       const changes = this.store.withWriteTransaction(():BoardDeltaEvent[] => {
@@ -544,6 +592,7 @@ export class DoorbellManager {
         ];
       });
       for (const change of changes) this.emit(change);
+      this.scheduleNextRecovery();
     };
     const adapter = claim.demo ? this.demoTransport : this.transport;
     let delivery: DeliveryResult | void | Promise<DeliveryResult | void>;

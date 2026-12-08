@@ -30,8 +30,10 @@ import type {
   WorkflowStage,
 } from '@whiteboard/protocol';
 import { whiteboardApi } from './client';
+import { applyBoardDelta, type DeltaSliceState } from './deltaReducer';
 import {
   defaultHttpTransport,
+  resolveExternalCoordinatorWakeup,
   type BoardDataTransport,
   type EmbedPanelBindingState,
   type TransportDeltaEvent,
@@ -57,6 +59,17 @@ export interface WhiteboardToast {
   tone: 'info' | 'emerald' | 'amber' | 'rose';
   message: string;
 }
+
+type BoardDataSlice = Omit<DeltaSliceState, 'selectedRunId'>;
+
+const INITIAL_BOARD_SLICE: BoardDataSlice = {
+  workflows: [],
+  providers: [],
+  offeredProjects: [],
+  runs: [],
+  activeRunDetail: null,
+  projection: null,
+};
 
 const KNOWN_DEMO_RUN_IDS = new Set<string>([
   'run_auth_refresh',
@@ -120,14 +133,11 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       transport.getBindingState ? transport.getBindingState() : null,
     );
 
-  const [workflows, setWorkflows] = useState<WorkflowPreset[]>([]);
+  const [boardSlice, setBoardSlice] = useState<BoardDataSlice>(INITIAL_BOARD_SLICE);
+  const sliceRef = useRef<BoardDataSlice>(INITIAL_BOARD_SLICE);
+
   const [roles, setRoles] = useState<RoleProfile[]>([]);
-  const [providers, setProviders] = useState<ProviderCapability[]>([]);
-  const [offeredProjects, setOfferedProjects] = useState<OfferedProject[]>([]);
   const [dispatcher, setDispatcher] = useState<DispatcherSummary | null>(null);
-  const [runs, setRuns] = useState<RunSummaryCard[]>([]);
-  const [activeRunDetail, setActiveRunDetail] = useState<RunDetail | null>(null);
-  const [projection, setProjection] = useState<BoardSnapshotProjection | null>(null);
   const [standaloneSessions, setStandaloneSessions] = useState<StandaloneSessionInfo[]>([]);
   const [serverInfo, setServerInfo] = useState<BootstrapResponse['serverInfo'] | null>(null);
 
@@ -135,18 +145,12 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
     initialRunId,
   );
   const selectedRunIdRef = useRef<string | null>(initialRunId);
-  const activeRunDetailRef = useRef<RunDetail | null>(null);
   const [bootstrapSettled, setBootstrapSettled] = useState(false);
-
-  useEffect(() => {
-    activeRunDetailRef.current = activeRunDetail;
-  }, [activeRunDetail]);
 
   const [flightEvents, setFlightEvents] = useState<FlightDeltaEvent[]>([]);
   const [isReconnectCatchup, setIsReconnectCatchup] = useState(false);
   const isReconnectCatchupRef = useRef(false);
   const wasDisconnectedRef = useRef(false);
-  const reconnectLiveSinceRef = useRef(0);
   const [lastPulledEvent, setLastPulledEvent] = useState<MemberPulledDeltaEvent | null>(null);
   const [lastDecisionRequested, setLastDecisionRequested] =
     useState<DecisionRequestedDeltaEvent | null>(null);
@@ -167,6 +171,22 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
   const refreshTimerRef = useRef<number | null>(null);
   const refreshInFlightRef = useRef<boolean>(false);
   const pendingRefreshRef = useRef<boolean>(false);
+  const detailRefreshTimerRef = useRef<number | null>(null);
+  const detailRefreshInFlightRef = useRef<string | null>(null);
+  const pendingDetailRunIdRef = useRef<string | null>(null);
+  const lastWokenExternalSeqRef = useRef<Map<string, number>>(new Map());
+
+  const updateBoardSlice = useCallback(
+    (updater: (prev: BoardDataSlice) => BoardDataSlice): BoardDataSlice => {
+      const prev = sliceRef.current;
+      const next = updater(prev);
+      if (next === prev) return prev;
+      sliceRef.current = next;
+      setBoardSlice(next);
+      return next;
+    },
+    [],
+  );
 
   const clearTransientMotionState = useCallback(() => {
     for (const timerId of flightPruneTimersRef.current.values()) {
@@ -205,13 +225,8 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       data: BootstrapResponse & { boundRunId?: string | null },
       preferredRunId?: string | null,
     ) => {
-      setWorkflows(data.workflows);
       setRoles(data.roles);
-      setProviders(data.providers);
-      setOfferedProjects(data.offeredProjects ?? []);
       setDispatcher(data.dispatcher);
-      setRuns(data.runs);
-      setProjection(data.projection);
       setStandaloneSessions(data.standaloneSessions ?? []);
       setServerInfo(data.serverInfo);
 
@@ -234,66 +249,75 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
 
       const explicitBound =
         data.boundRunId !== undefined ? data.boundRunId : undefined;
+      let resolvedActiveDetail: RunDetail | null = null;
+      let resolvedSelectedId: string | null = null;
+
       if (
         disableAutoSelectRun &&
         !preferredRunId &&
         !selectedRunIdRef.current &&
         !explicitBound
       ) {
-        setActiveRunDetail(null);
-        selectedRunIdRef.current = null;
-        setSelectedRunIdState(null);
-        return;
-      }
-
-      const targetId =
-        preferredRunId !== undefined
-          ? preferredRunId
-          : explicitBound !== undefined
-            ? explicitBound
-            : selectedRunIdRef.current ??
-              data.activeRunDetail?.run.runId ??
-              data.runs.find((r) => r.status !== 'archived')?.runId ??
-              data.runs[0]?.runId ??
-              null;
-
-      if (
-        data.activeRunDetail &&
-        (!targetId || data.activeRunDetail.run.runId === targetId)
-      ) {
-        setActiveRunDetail(data.activeRunDetail);
-        selectedRunIdRef.current = data.activeRunDetail.run.runId;
-        setSelectedRunIdState(data.activeRunDetail.run.runId);
-      } else if (targetId) {
-        const exists = data.runs.some((r) => r.runId === targetId);
-        if (!exists && !explicitBound) {
-          const nextRun =
-            data.runs.find((r) => r.status !== 'archived') ??
-            data.runs[0] ??
-            null;
-          if (nextRun) {
-            selectedRunIdRef.current = nextRun.runId;
-            setSelectedRunIdState(nextRun.runId);
-            setActiveRunDetail(
-              data.activeRunDetail?.run.runId === nextRun.runId
-                ? data.activeRunDetail
-                : null,
-            );
-          } else {
-            selectedRunIdRef.current = null;
-            setSelectedRunIdState(null);
-            setActiveRunDetail(null);
-          }
-        } else if (!exists) {
-          setActiveRunDetail(null);
-        }
+        resolvedActiveDetail = null;
+        resolvedSelectedId = null;
       } else {
-        setActiveRunDetail(null);
-        selectedRunIdRef.current = null;
-        setSelectedRunIdState(null);
+        const targetId =
+          preferredRunId !== undefined
+            ? preferredRunId
+            : explicitBound !== undefined
+              ? explicitBound
+              : selectedRunIdRef.current ??
+                data.activeRunDetail?.run.runId ??
+                data.runs.find((r) => r.status !== 'archived')?.runId ??
+                data.runs[0]?.runId ??
+                null;
+
+        if (
+          data.activeRunDetail &&
+          (!targetId || data.activeRunDetail.run.runId === targetId)
+        ) {
+          resolvedActiveDetail = data.activeRunDetail;
+          resolvedSelectedId = data.activeRunDetail.run.runId;
+        } else if (targetId) {
+          const exists = data.runs.some((r) => r.runId === targetId);
+          if (!exists && !explicitBound) {
+            const nextRun =
+              data.runs.find((r) => r.status !== 'archived') ??
+              data.runs[0] ??
+              null;
+            if (nextRun) {
+              resolvedSelectedId = nextRun.runId;
+              resolvedActiveDetail =
+                data.activeRunDetail?.run.runId === nextRun.runId
+                  ? data.activeRunDetail
+                  : null;
+            } else {
+              resolvedSelectedId = null;
+              resolvedActiveDetail = null;
+            }
+          } else {
+            resolvedSelectedId = targetId;
+            resolvedActiveDetail = exists
+              ? sliceRef.current.activeRunDetail?.run.runId === targetId
+                ? sliceRef.current.activeRunDetail
+                : null
+              : null;
+          }
+        }
       }
+
+      selectedRunIdRef.current = resolvedSelectedId;
+      setSelectedRunIdState(resolvedSelectedId);
+      updateBoardSlice(() => ({
+        workflows: data.workflows,
+        providers: data.providers,
+        offeredProjects: data.offeredProjects ?? [],
+        runs: data.runs,
+        activeRunDetail: resolvedActiveDetail,
+        projection: data.projection,
+      }));
     },
-    [disableAutoSelectRun],
+    [disableAutoSelectRun, transport.mode, updateBoardSlice],
   );
 
   const refreshAll = useCallback(
@@ -304,6 +328,10 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         transport.getBindingState().phase !== 'bound'
       ) {
         return;
+      }
+      if (detailRefreshTimerRef.current !== null) {
+        window.clearTimeout(detailRefreshTimerRef.current);
+        detailRefreshTimerRef.current = null;
       }
       if (refreshInFlightRef.current) {
         pendingRefreshRef.current = true;
@@ -321,7 +349,9 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           data.runs.some((r) => r.runId === targetId)
         ) {
           const detail = await transport.getRunDetail(targetId);
-          setActiveRunDetail(detail);
+          if (selectedRunIdRef.current === targetId) {
+            updateBoardSlice((prev) => ({ ...prev, activeRunDetail: detail }));
+          }
         }
         setError(null);
       } catch (err) {
@@ -336,11 +366,68 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         }
       }
     },
-    [applyBootstrap, transport],
+    [applyBootstrap, transport, updateBoardSlice],
+  );
+
+  const refreshRunDetail = useCallback(
+    async (targetRunId: string) => {
+      if (!targetRunId || refreshInFlightRef.current) return;
+      if (
+        transport.mode === 'mcp-app' &&
+        transport.getBindingState &&
+        transport.getBindingState().phase !== 'bound'
+      ) {
+        return;
+      }
+      if (detailRefreshInFlightRef.current === targetRunId) {
+        pendingDetailRunIdRef.current = targetRunId;
+        return;
+      }
+      detailRefreshInFlightRef.current = targetRunId;
+      try {
+        const detail = await transport.getRunDetail(targetRunId);
+        if (selectedRunIdRef.current === targetRunId) {
+          updateBoardSlice((prev) => ({
+            ...prev,
+            activeRunDetail: detail,
+            runs: prev.runs.map((card) =>
+              card.runId === targetRunId
+                ? {
+                    ...card,
+                    title: detail.run.title,
+                    titleAuto: detail.run.titleAuto,
+                    status: detail.run.status,
+                    currentStageId: detail.run.currentStageId,
+                    canRecover: detail.run.canRecover,
+                    interruptedReason: detail.run.interruptedReason,
+                    updatedAtMs: Math.max(card.updatedAtMs, detail.run.updatedAtMs),
+                  }
+                : card,
+            ),
+          }));
+        }
+      } catch {
+        // Ignore transient detail fetch failures; SSE / user retry will reconcile
+      } finally {
+        detailRefreshInFlightRef.current = null;
+        const queued = pendingDetailRunIdRef.current;
+        if (queued) {
+          pendingDetailRunIdRef.current = null;
+          if (queued === selectedRunIdRef.current) {
+            void refreshRunDetail(queued);
+          }
+        }
+      }
+    },
+    [transport, updateBoardSlice],
   );
 
   const scheduleRefresh = useCallback(
     (delayMs = 40) => {
+      if (detailRefreshTimerRef.current !== null) {
+        window.clearTimeout(detailRefreshTimerRef.current);
+        detailRefreshTimerRef.current = null;
+      }
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
       }
@@ -350,6 +437,63 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       }, delayMs);
     },
     [refreshAll],
+  );
+
+  const scheduleDetailRefresh = useCallback(
+    (runId: string, delayMs = 30) => {
+      if (refreshInFlightRef.current || refreshTimerRef.current !== null) {
+        return;
+      }
+      if (detailRefreshTimerRef.current !== null) {
+        window.clearTimeout(detailRefreshTimerRef.current);
+      }
+      detailRefreshTimerRef.current = window.setTimeout(() => {
+        detailRefreshTimerRef.current = null;
+        if (selectedRunIdRef.current === runId) {
+          void refreshRunDetail(runId);
+        }
+      }, delayMs);
+    },
+    [refreshRunDetail],
+  );
+
+  const applyIncrementalDelta = useCallback(
+    (event: BoardDeltaEvent) => {
+      const result = applyBoardDelta(
+        {
+          ...sliceRef.current,
+          selectedRunId: selectedRunIdRef.current,
+        },
+        event,
+      );
+
+      const prev = sliceRef.current;
+      const next = result.state;
+      if (
+        next.runs !== prev.runs ||
+        next.activeRunDetail !== prev.activeRunDetail ||
+        next.projection !== prev.projection ||
+        next.providers !== prev.providers ||
+        next.workflows !== prev.workflows ||
+        next.offeredProjects !== prev.offeredProjects
+      ) {
+        updateBoardSlice(() => ({
+          workflows: next.workflows,
+          providers: next.providers,
+          offeredProjects: next.offeredProjects,
+          runs: next.runs,
+          activeRunDetail: next.activeRunDetail,
+          projection: next.projection,
+        }));
+      }
+
+      if (result.effect.kind === 'refresh_all') {
+        scheduleRefresh(40);
+      } else if (result.effect.kind === 'refresh_run_detail') {
+        scheduleDetailRefresh(result.effect.runId, 30);
+      }
+    },
+    [scheduleDetailRefresh, scheduleRefresh, updateBoardSlice],
   );
 
   const ingestDeltaEvent = useCallback(
@@ -364,13 +508,10 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         case 'FlightTriggered': {
           if (!seenFlightIdsRef.current.has(event.flightId)) {
             seenFlightIdsRef.current.add(event.flightId);
-            // Bound dedupe cache
             if (seenFlightIdsRef.current.size > 120) {
               const first = seenFlightIdsRef.current.values().next().value;
               if (first) seenFlightIdsRef.current.delete(first);
             }
-            // Deterministic catch-up filter (#61 / #62): suppress replayed flights while
-            // transport catch-up is active, without dropping genuinely live 1.5s+ delayed events.
             if ('isReconnectCatchup' in event && event.isReconnectCatchup) {
               break;
             }
@@ -383,7 +524,6 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
             }
             setFlightEvents((prev) => [...prev.slice(-14), event]);
 
-            // Auto-prune completed flight after 2500ms so remounts never replay stale flights
             const pruneTimer = window.setTimeout(() => {
               flightPruneTimersRef.current.delete(event.flightId);
               setFlightEvents((prev) =>
@@ -392,7 +532,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
             }, 2500);
             flightPruneTimersRef.current.set(event.flightId, pruneTimer);
           }
-          break;
+          return;
         }
         case 'MemberPulled': {
           setLastPulledEvent(event);
@@ -416,31 +556,13 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           clearTransientMotionState();
           break;
         }
-        case 'ProvidersUpdated': {
-          if (Array.isArray(event.providers)) {
-            setProviders(event.providers);
-          }
-          return;
-        }
-        case 'WorkflowsUpdated': {
-          if (Array.isArray(event.workflows)) {
-            setWorkflows(event.workflows);
-          }
-          break;
-        }
-        case 'WorkspacesUpdated': {
-          if (Array.isArray(event.workspaces)) {
-            setOfferedProjects(event.workspaces);
-          }
-          break;
-        }
         default:
           break;
       }
 
-      scheduleRefresh(45);
+      applyIncrementalDelta(event);
     },
-    [clearTransientMotionState, scheduleRefresh],
+    [applyIncrementalDelta, clearTransientMotionState],
   );
 
   const handleLiveActivity = useCallback((event: LiveActivitySseEvent) => {
@@ -494,6 +616,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
 
   // Prune stale live activities whenever a run terminates or a member settles back to idle
   useEffect(() => {
+    const activeRunDetail = boardSlice.activeRunDetail;
     if (!activeRunDetail) return;
     const { run, members } = activeRunDetail;
     const isTerminalRun =
@@ -533,7 +656,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       }
       return { ...prev, [run.runId]: nextRunMap };
     });
-  }, [activeRunDetail]);
+  }, [boardSlice.activeRunDetail]);
 
   // Initial load & MCP App binding lifecycle
   useEffect(() => {
@@ -551,9 +674,9 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           setLoading(false);
           setBootstrapSettled(false);
           setError(null);
-          setActiveRunDetail(null);
           selectedRunIdRef.current = null;
           setSelectedRunIdState(null);
+          updateBoardSlice((prev) => ({ ...prev, activeRunDetail: null }));
           setConnectionState('live');
           return;
         }
@@ -585,12 +708,41 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       unsubscribeBinding?.();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
+      if (detailRefreshTimerRef.current !== null) {
+        window.clearTimeout(detailRefreshTimerRef.current);
+      }
       for (const timerId of flightPruneTimersRef.current.values()) {
         window.clearTimeout(timerId);
       }
       flightPruneTimersRef.current.clear();
     };
-  }, [refreshAll, transport]);
+  }, [refreshAll, transport, updateBoardSlice]);
+
+  // Event-driven external coordinator wakeup via MCP Apps `ui/message`:
+  // fires at most once per (runId, seq) strictly when idle + @mentioned/waitFor released.
+  useEffect(() => {
+    if (
+      transport.mode !== 'mcp-app' ||
+      !transport.sendHostMessage ||
+      !transport.canSendHostMessage?.()
+    ) {
+      return;
+    }
+    const candidate = resolveExternalCoordinatorWakeup({
+      detail: boardSlice.activeRunDetail,
+      panel: embedBinding?.panel ?? null,
+      isReconnectCatchup,
+      lastWokenSeqByRun: lastWokenExternalSeqRef.current,
+    });
+    if (!candidate) return;
+    lastWokenExternalSeqRef.current.set(candidate.runId, candidate.seq);
+    void transport.sendHostMessage(candidate.message);
+  }, [
+    boardSlice.activeRunDetail,
+    embedBinding?.panel,
+    isReconnectCatchup,
+    transport,
+  ]);
 
   // Live delta subscription (SSE EventSource or MCP App incremental `changes` loop) —
   // opens AFTER initial bootstrap populates lastRevisionRef so zero deltas are missed.
@@ -616,7 +768,6 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           setFlightEvents([]);
         } else if (next === 'live' && wasDisconnectedRef.current) {
           wasDisconnectedRef.current = false;
-          reconnectLiveSinceRef.current = Date.now();
         }
         setConnectionState(next);
       },
@@ -637,8 +788,17 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
     transport,
   ]);
 
-  // Periodically prune expired 5s retract undo markers
+  const hasRetractedUndoEntries = useMemo(
+    () =>
+      Object.values(retractedByRun).some(
+        (runMap) => Object.keys(runMap).length > 0,
+      ),
+    [retractedByRun],
+  );
+
+  // Prune expired 5s retract undo markers — mounted strictly while non-empty
   useEffect(() => {
+    if (!hasRetractedUndoEntries) return;
     const id = window.setInterval(() => {
       const now = Date.now();
       setRetractedByRun((prev) => {
@@ -655,36 +815,48 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           }
           if (Object.keys(cleaned).length > 0) {
             next[rId] = cleaned;
+          } else {
+            changed = true;
           }
         }
         return changed ? next : prev;
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [hasRetractedUndoEntries]);
 
-  const selectRun = useCallback(async (runId: string) => {
-    if (!transport.canSwitchRuns && selectedRunIdRef.current && selectedRunIdRef.current !== runId) {
-      return;
-    }
-    selectedRunIdRef.current = runId;
-    setSelectedRunIdState(runId);
-    const matching = runs.find((r) => r.runId === runId);
-    if (matching?.unread && transport.canSwitchRuns) {
-      setRuns((prev) =>
-        prev.map((r) => (r.runId === runId ? { ...r, unread: false } : r)),
-      );
-      void transport.updateRun(runId, { unread: false }).catch(() => {});
-    }
-    try {
-      const detail = await transport.getRunDetail(runId);
-      if (selectedRunIdRef.current === runId) {
-        setActiveRunDetail(detail);
+  const selectRun = useCallback(
+    async (runId: string) => {
+      if (
+        !transport.canSwitchRuns &&
+        selectedRunIdRef.current &&
+        selectedRunIdRef.current !== runId
+      ) {
+        return;
       }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '加载需求详情失败', 'rose');
-    }
-  }, [runs, showToast, transport]);
+      selectedRunIdRef.current = runId;
+      setSelectedRunIdState(runId);
+      const matching = sliceRef.current.runs.find((r) => r.runId === runId);
+      if (matching?.unread && transport.canSwitchRuns) {
+        updateBoardSlice((prev) => ({
+          ...prev,
+          runs: prev.runs.map((r) =>
+            r.runId === runId ? { ...r, unread: false } : r,
+          ),
+        }));
+        void transport.updateRun(runId, { unread: false }).catch(() => {});
+      }
+      try {
+        const detail = await transport.getRunDetail(runId);
+        if (selectedRunIdRef.current === runId) {
+          updateBoardSlice((prev) => ({ ...prev, activeRunDetail: detail }));
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '加载需求详情失败', 'rose');
+      }
+    },
+    [showToast, transport, updateBoardSlice],
+  );
 
   const startRun = useCallback(
     async (input: BoardStartRunRequest): Promise<BoardStartRunResponse> => {
@@ -716,18 +888,55 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
             Array.isArray(res.unreadPosts)
           ) {
             showToast(`还有 ${res.unreadPosts.length} 条新消息未读`, 'amber');
+            scheduleDetailRefresh(runId, 0);
           } else {
             showToast(res.message || '消息未能发送', 'amber');
+            if (res.code === 'STALE_STAGE') {
+              scheduleDetailRefresh(runId, 0);
+            }
           }
+          return res;
         }
-        await refreshAll(runId);
+
+        if (input.supersedes !== undefined) {
+          applyIncrementalDelta({
+            type: 'PostSuperseded',
+            runId,
+            supersededSeq: input.supersedes,
+            supersedingPost: res.post,
+            globalRevision: res.post.globalRevision,
+            timestampMs: res.post.createdAtMs,
+          });
+        } else {
+          applyIncrementalDelta({
+            type: 'PostCreated',
+            runId,
+            post: res.post,
+            globalRevision: res.post.globalRevision,
+            timestampMs: res.post.createdAtMs,
+          });
+        }
+
+        if (res.joinBarrierState) {
+          applyIncrementalDelta({
+            type: 'JoinBarrierUpdated',
+            runId,
+            joinBarrier: res.joinBarrierState,
+            globalRevision: res.post.globalRevision,
+            timestampMs: res.post.updatedAtMs,
+          });
+        }
+
+        if (res.stageAdvanced) {
+          scheduleDetailRefresh(runId, 0);
+        }
         return res;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '发送失败', 'rose');
         return null;
       }
     },
-    [refreshAll, showToast, transport],
+    [applyIncrementalDelta, scheduleDetailRefresh, showToast, transport],
   );
 
   const editPost = useCallback(
@@ -741,20 +950,27 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         if (!res.ok) {
           if (res.code === 'ALREADY_PULLED') {
             showToast('成员已读，请使用更新', 'amber');
+            scheduleDetailRefresh(runId, 0);
           } else {
             showToast(res.message || '无法编辑该消息', 'amber');
           }
-        } else {
-          showToast('已保存修改', 'emerald');
+          return res;
         }
-        await refreshAll(runId);
+        showToast('已保存修改', 'emerald');
+        applyIncrementalDelta({
+          type: 'PostEdited',
+          runId,
+          post: res.post,
+          globalRevision: res.post.globalRevision,
+          timestampMs: res.post.updatedAtMs,
+        });
         return res;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '编辑失败', 'rose');
         return null;
       }
     },
-    [refreshAll, showToast],
+    [applyIncrementalDelta, scheduleDetailRefresh, showToast],
   );
 
   const retractPost = useCallback(
@@ -769,19 +985,28 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
               [seq]: res.undoDeadlineMs,
             },
           }));
+          applyIncrementalDelta({
+            type: 'PostRetracted',
+            runId,
+            seq,
+            retractedAtMs: res.retractedAtMs,
+            undoDeadlineMs: res.undoDeadlineMs,
+            globalRevision: lastRevisionRef.current,
+            timestampMs: res.retractedAtMs,
+          });
         } else if (res.code === 'ALREADY_PULLED') {
           showToast('成员已读，无法撤回', 'amber');
+          scheduleDetailRefresh(runId, 0);
         } else {
           showToast(res.message || '无法撤回', 'amber');
         }
-        await refreshAll(runId);
         return res;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '撤回失败', 'rose');
         return null;
       }
     },
-    [refreshAll, showToast],
+    [applyIncrementalDelta, scheduleDetailRefresh, showToast],
   );
 
   const undoRetract = useCallback(
@@ -793,22 +1018,35 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         const res = await whiteboardApi.undoRetract(runId, seq);
         if (res.ok) {
           setRetractedByRun((prev) => {
-            const map = { ...(prev[runId] ?? {}) };
-            delete map[seq];
-            return { ...prev, [runId]: map };
+            const runMap = prev[runId];
+            if (!runMap || !(seq in runMap)) return prev;
+            const nextMap = { ...runMap };
+            delete nextMap[seq];
+            if (Object.keys(nextMap).length === 0) {
+              const next = { ...prev };
+              delete next[runId];
+              return next;
+            }
+            return { ...prev, [runId]: nextMap };
           });
           showToast('已恢复消息', 'emerald');
+          applyIncrementalDelta({
+            type: 'PostEdited',
+            runId,
+            post: res.post,
+            globalRevision: res.post.globalRevision,
+            timestampMs: res.post.updatedAtMs,
+          });
         } else {
           showToast(res.message || '已超过撤销时间', 'amber');
         }
-        await refreshAll(runId);
         return res;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '撤销失败', 'rose');
         return null;
       }
     },
-    [refreshAll, showToast],
+    [applyIncrementalDelta, showToast],
   );
 
   const pullBoard = useCallback(
@@ -822,15 +1060,24 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
               : `${roleId} 已读全部消息`,
             'info',
           );
+          applyIncrementalDelta({
+            type: 'MemberPulled',
+            runId,
+            roleId: res.roleId,
+            prevLastPulledSeq: res.prevLastPulledSeq,
+            lastPulledSeq: res.lastPulledSeq,
+            sweptSeqs: res.posts.map((p) => p.seq),
+            globalRevision: lastRevisionRef.current,
+            timestampMs: Date.now(),
+          });
         }
-        await refreshAll(runId);
         return res;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '同步失败', 'rose');
         return null;
       }
     },
-    [refreshAll, showToast],
+    [applyIncrementalDelta, showToast],
   );
 
   const answerDecision = useCallback(
@@ -849,6 +1096,16 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         });
         if (res.ok) {
           showToast('已提交选择', 'emerald');
+          applyIncrementalDelta({
+            type: 'DecisionResolved',
+            runId,
+            seq,
+            decisionId: res.decisionId,
+            resolution: res.resolution,
+            replyPost: res.replyPost,
+            globalRevision: res.replyPost.globalRevision,
+            timestampMs: res.resolution.decidedAtMs,
+          });
         } else {
           showToast(
             res.code === 'DECISION_ALREADY_RESOLVED'
@@ -856,15 +1113,17 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
               : res.message || '提交未生效',
             'amber',
           );
+          if (selectedRunIdRef.current === runId) {
+            scheduleDetailRefresh(runId, 0);
+          }
         }
-        await refreshAll(selectedRunIdRef.current ?? runId);
         return res;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '提交失败', 'rose');
         return null;
       }
     },
-    [refreshAll, showToast, transport],
+    [applyIncrementalDelta, scheduleDetailRefresh, showToast, transport],
   );
 
   const updateRole = useCallback(
@@ -875,8 +1134,10 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.updateRole(roleId, patch);
         if (res.ok) {
+          setRoles((prev) =>
+            prev.map((r) => (r.roleId === res.role.roleId ? res.role : r)),
+          );
           showToast('已保存配置', 'emerald');
-          await refreshAll();
         }
         return res;
       } catch (err) {
@@ -884,7 +1145,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [showToast],
   );
 
   const createRole = useCallback(
@@ -892,8 +1153,13 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.createRole(input);
         if (res.ok) {
+          setRoles((prev) =>
+            [
+              ...prev.filter((r) => r.roleId !== res.role.roleId),
+              res.role,
+            ].sort((a, b) => a.sortOrder - b.sortOrder),
+          );
           showToast(`已添加角色「${res.role.title}」`, 'emerald');
-          await refreshAll();
         }
         return res;
       } catch (err) {
@@ -901,7 +1167,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [showToast],
   );
 
   const deleteRole = useCallback(
@@ -909,8 +1175,8 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.deleteRole(roleId);
         if (res.ok) {
+          setRoles((prev) => prev.filter((r) => r.roleId !== res.roleId));
           showToast(`已删除 @${roleId}`, 'info');
-          await refreshAll();
         }
         return res;
       } catch (err) {
@@ -918,7 +1184,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [showToast],
   );
 
   const runDemoAction = useCallback(
@@ -932,23 +1198,37 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           action === 'reset'
             ? undefined
             : runId ??
-              (isDemoRunTarget(selectedRunIdRef.current, activeRunDetailRef.current)
+              (isDemoRunTarget(
+                selectedRunIdRef.current,
+                sliceRef.current.activeRunDetail,
+              )
                 ? selectedRunIdRef.current ?? undefined
                 : undefined);
         const res = await whiteboardApi.runDemoAction(action, targetRunId);
-        if (action === 'reset') {
-          clearTransientMotionState();
-        } else if (res.events?.length) {
-          for (const ev of res.events) {
-            ingestDeltaEvent(ev);
-          }
-        }
         if (res.runId) {
           selectedRunIdRef.current = res.runId;
           setSelectedRunIdState(res.runId);
         }
-        if (res.runDetail) {
-          setActiveRunDetail(res.runDetail);
+        if (action === 'reset') {
+          clearTransientMotionState();
+          await refreshAll(res.runId ?? selectedRunIdRef.current);
+        } else {
+          if (res.events?.length) {
+            for (const ev of res.events) {
+              ingestDeltaEvent(ev);
+            }
+          }
+          if (res.runDetail) {
+            updateBoardSlice((prev) => ({
+              ...prev,
+              activeRunDetail: res.runDetail ?? null,
+            }));
+          }
+          if (!sliceRef.current.runs.some((r) => r.runId === res.runId)) {
+            await refreshAll(res.runId);
+          } else if (!res.runDetail && res.runId) {
+            await refreshRunDetail(res.runId);
+          }
         }
         const demoLabel: Record<DemoAction, string> = {
           pull: '已同步阅读进度',
@@ -963,7 +1243,6 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           action === 'reset' ? 'info' : 'emerald',
           2800,
         );
-        await refreshAll(res.runId ?? selectedRunIdRef.current);
         return res;
       } catch (err) {
         showToast(
@@ -975,26 +1254,33 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         setBusyDemoAction(null);
       }
     },
-    [clearTransientMotionState, ingestDeltaEvent, refreshAll, showToast],
+    [
+      clearTransientMotionState,
+      ingestDeltaEvent,
+      refreshAll,
+      refreshRunDetail,
+      showToast,
+      updateBoardSlice,
+    ],
   );
 
   const refreshModels = useCallback(async () => {
     try {
       const res = await whiteboardApi.listModels(true);
-      setProviders(res.providers);
+      updateBoardSlice((prev) => ({ ...prev, providers: res.providers }));
       showToast('已刷新本机宿主模型与用量', 'emerald');
       return res;
     } catch (err) {
       showToast(err instanceof Error ? err.message : '刷新模型失败', 'rose');
       return null;
     }
-  }, [showToast]);
+  }, [showToast, updateBoardSlice]);
 
   const refreshUsage = useCallback(async () => {
     try {
       const res = await whiteboardApi.refreshUsage();
       if (res.providers) {
-        setProviders(res.providers);
+        updateBoardSlice((prev) => ({ ...prev, providers: res.providers }));
       }
       showToast('已刷新各平台实时用量', 'emerald');
       return res;
@@ -1002,7 +1288,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       showToast(err instanceof Error ? err.message : '刷新用量失败', 'rose');
       return null;
     }
-  }, [showToast]);
+  }, [showToast, updateBoardSlice]);
 
   const createWorkflow = useCallback(
     async (input: {
@@ -1018,9 +1304,8 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.createWorkflow(input);
         if (res.ok) {
-          setWorkflows(res.workflows);
+          updateBoardSlice((prev) => ({ ...prev, workflows: res.workflows }));
           showToast(`已创建协作流程「${res.workflow.name}」`, 'emerald');
-          await refreshAll();
         }
         return res;
       } catch (err) {
@@ -1028,7 +1313,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [showToast, updateBoardSlice],
   );
 
   const updateWorkflow = useCallback(
@@ -1047,9 +1332,15 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.updateWorkflow(presetId, patch);
         if (res.ok) {
-          setWorkflows(res.workflows);
+          updateBoardSlice((prev) => ({
+            ...prev,
+            workflows: res.workflows,
+            activeRunDetail:
+              prev.activeRunDetail?.run.presetId === res.workflow.presetId
+                ? { ...prev.activeRunDetail, preset: res.workflow }
+                : prev.activeRunDetail,
+          }));
           showToast(`已保存流程「${res.workflow.name}」`, 'emerald');
-          await refreshAll();
         }
         return res;
       } catch (err) {
@@ -1057,7 +1348,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [showToast, updateBoardSlice],
   );
 
   const deleteWorkflow = useCallback(
@@ -1065,9 +1356,8 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.deleteWorkflow(presetId);
         if (res.ok) {
-          setWorkflows(res.workflows);
+          updateBoardSlice((prev) => ({ ...prev, workflows: res.workflows }));
           showToast('已删除自定义流程', 'info');
-          await refreshAll();
         }
         return res;
       } catch (err) {
@@ -1075,7 +1365,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [showToast, updateBoardSlice],
   );
 
   const resetWorkflow = useCallback(
@@ -1083,9 +1373,15 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.resetWorkflow(presetId);
         if (res.ok) {
-          setWorkflows(res.workflows);
+          updateBoardSlice((prev) => ({
+            ...prev,
+            workflows: res.workflows,
+            activeRunDetail:
+              prev.activeRunDetail?.run.presetId === res.workflow.presetId
+                ? { ...prev.activeRunDetail, preset: res.workflow }
+                : prev.activeRunDetail,
+          }));
           showToast(`已恢复「${res.workflow.name}」默认配置`, 'emerald');
-          await refreshAll();
         }
         return res;
       } catch (err) {
@@ -1093,7 +1389,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [showToast, updateBoardSlice],
   );
 
   const updateRun = useCallback(
@@ -1121,7 +1417,13 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
             showToast(patch.archived ? '已归档会话' : '已取消归档', 'info');
           else if (patch.unread !== undefined)
             showToast(patch.unread ? '已标为未读' : '已标为已读', 'info');
-          await refreshAll(selectedRunIdRef.current);
+          applyIncrementalDelta({
+            type: 'RunUpdated',
+            runId,
+            run: res.run,
+            globalRevision: lastRevisionRef.current,
+            timestampMs: res.run.updatedAtMs,
+          });
         }
         return res;
       } catch (err) {
@@ -1129,7 +1431,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast, transport],
+    [applyIncrementalDelta, showToast, transport],
   );
 
   const deleteRun = useCallback(
@@ -1141,8 +1443,23 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           if (clearedActive) {
             selectedRunIdRef.current = null;
             setSelectedRunIdState(null);
-            setActiveRunDetail(null);
           }
+          updateBoardSlice((prev) => ({
+            ...prev,
+            runs: prev.runs.filter((r) => r.runId !== runId),
+            activeRunDetail:
+              prev.activeRunDetail?.run.runId === runId
+                ? null
+                : prev.activeRunDetail,
+            projection: prev.projection
+              ? {
+                  ...prev.projection,
+                  standingApprovals: prev.projection.standingApprovals.filter(
+                    (a) => a.runId !== runId,
+                  ),
+                }
+              : null,
+          }));
           showToast(
             res.mirrorCleanupFailedRunIds?.length
               ? '已删除会话（部分工作区镜像未清理）'
@@ -1157,7 +1474,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [refreshAll, showToast, updateBoardSlice],
   );
 
   const retryMember = useCallback(
@@ -1166,7 +1483,13 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         const res = await transport.retryMember(runId, roleId);
         if (res.ok) {
           showToast(`已提交 @${roleId} 重试`, 'emerald');
-          await refreshAll(runId);
+          applyIncrementalDelta({
+            type: 'MemberUpdated',
+            runId,
+            member: res.member,
+            globalRevision: lastRevisionRef.current,
+            timestampMs: res.member.updatedAtMs,
+          });
         }
         return res;
       } catch (err) {
@@ -1174,7 +1497,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast, transport],
+    [applyIncrementalDelta, showToast, transport],
   );
 
   const recoverRun = useCallback(
@@ -1183,7 +1506,14 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         const res = await transport.recoverRun(runId);
         if (res.ok) {
           showToast('已校准成员状态并恢复后台协作运行', 'emerald');
-          await refreshAll(runId);
+          applyIncrementalDelta({
+            type: 'RunUpdated',
+            runId,
+            run: res.run,
+            globalRevision: lastRevisionRef.current,
+            timestampMs: res.run.updatedAtMs,
+          });
+          await refreshRunDetail(runId);
         }
         return res;
       } catch (err) {
@@ -1191,7 +1521,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast, transport],
+    [applyIncrementalDelta, refreshRunDetail, showToast, transport],
   );
 
   const updateWorkspace = useCallback(
@@ -1202,13 +1532,15 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.updateWorkspace(projectId, patch);
         if (res.ok) {
-          setOfferedProjects(res.workspaces);
+          updateBoardSlice((prev) => ({
+            ...prev,
+            offeredProjects: res.workspaces,
+          }));
           if (patch.name !== undefined) showToast('已重命名工作区', 'emerald');
           else if (patch.pinned !== undefined)
             showToast(patch.pinned ? '已置顶工作区' : '已取消置顶', 'info');
           else if (patch.archived !== undefined)
             showToast(patch.archived ? '已归档工作区' : '已取消归档', 'info');
-          await refreshAll(selectedRunIdRef.current);
         }
         return res;
       } catch (err) {
@@ -1216,7 +1548,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [showToast, updateBoardSlice],
   );
 
   const deleteWorkspace = useCallback(
@@ -1224,13 +1556,21 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const res = await whiteboardApi.deleteWorkspace(projectId);
         if (res.ok) {
-          setOfferedProjects(res.workspaces);
-          const clearedActive = activeRunDetailRef.current?.run.projectId === projectId;
+          const clearedActive =
+            sliceRef.current.activeRunDetail?.run.projectId === projectId;
           if (clearedActive) {
             selectedRunIdRef.current = null;
             setSelectedRunIdState(null);
-            setActiveRunDetail(null);
           }
+          const deletedSet = new Set(res.deletedRunIds ?? []);
+          updateBoardSlice((prev) => ({
+            ...prev,
+            offeredProjects: res.workspaces,
+            runs: prev.runs.filter(
+              (r) => r.projectId !== projectId && !deletedSet.has(r.runId),
+            ),
+            activeRunDetail: clearedActive ? null : prev.activeRunDetail,
+          }));
           showToast(
             res.mirrorCleanupFailedRunIds?.length
               ? '已从白板移除工作区（部分镜像未清理）'
@@ -1245,7 +1585,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         return null;
       }
     },
-    [refreshAll, showToast],
+    [refreshAll, showToast, updateBoardSlice],
   );
 
   const currentRetractedUndoMap = useMemo(() => {
@@ -1262,14 +1602,14 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
     loading,
     error,
     connectionState,
-    workflows,
+    workflows: boardSlice.workflows,
     roles,
-    providers,
-    offeredProjects,
+    providers: boardSlice.providers,
+    offeredProjects: boardSlice.offeredProjects,
     dispatcher,
-    runs,
-    activeRunDetail,
-    projection,
+    runs: boardSlice.runs,
+    activeRunDetail: boardSlice.activeRunDetail,
+    projection: boardSlice.projection,
     standaloneSessions,
     serverInfo,
     selectedRunId,

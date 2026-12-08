@@ -33,7 +33,7 @@ function tool(name, description, inputSchema, meta, extra = {}) {
 const tools = [
   tool('start_swarm', '显式启动或复用当前会话的 Swarm，由调用界面的主模型负责。', schema({ requirement: str, title: str, forceNew: bool, callId: str }, ['requirement'])),
   tool('open_board', '打开当前会话已绑定的看板。不创建任务，不标记已读。', schema({}), panelMeta, { title: 'Whiteboard', annotations: { readOnlyHint: true, openWorldHint: false } }),
-  tool('read', '拉取未读或指定帖号；仅此模型通道推进成员游标。', schema({ since: num, seqs: array(num), limit: num })),
+  tool('read', '拉取未读或指定帖号；仅此模型通道推进成员游标。', schema({ since: num, seqs: array(num), limit: num, summaryOnly: bool, includeAll: bool })),
   tool('post', '以当前成员身份发帖；完成前处理未读，使用 pullAckToken 确认。', schema({
     text: str, summary: str, kind: str, statusTag: str, mentions: array(str), waitFor: array(str), replyTo: num, supersedes: num,
     ttlMs: num, expireAfterCurrentStage: bool, expectedStageEpoch: num, pullAckToken: str,
@@ -64,6 +64,30 @@ function resolveSessionId(meta) {
   if (typeof conv !== 'string' || !conv) return null;
   if (typeof root === 'string' && root && root !== conv) return null;
   return conv;
+}
+
+function compactPost(p, summaryOnly) {
+  return { seq: p.seq, author: p.authorRole, kind: p.kind, statusTag: p.statusTag, replyTo: p.replyToSeq,
+    supersedes: p.supersedesSeq, supersedesPulledSeq: p.supersedesPulledSeq,
+    mentions: p.mentions, ...(summaryOnly ? { summary: p.summary || p.body.slice(0, 280) } : { body: p.body }),
+    decision: p.decision, expiresAtMs: p.expiresAtMs, expireAfterStageEpoch: p.expireAfterStageEpoch,
+    attachments: summaryOnly ? p.attachments?.map(({content, preview, ...metadata}) => metadata) : p.attachments };
+}
+
+function compactResult(method, result, summaryOnly) {
+  if (method === 'read') {
+    return { stageEpoch: result.stageEpoch, runStatus: result.runStatus, lastPulledSeq: result.lastPulledSeq,
+      posts: result.posts.map(p => compactPost(p, summaryOnly)), tombstones: result.tombstones,
+      pullAckToken: result.pullAckToken, decisions: result.activeDecisions?.map(d => ({ seq: d.seq, ...d.spec })) };
+  }
+  if (result.unreadPosts) return { ...result, unreadPosts: result.unreadPosts.map(p => compactPost(p, false)) };
+  if (result.posted || result.ok) {
+    return { posted: result.posted, ok: result.ok, seq: result.post?.seq ?? result.seq,
+      stageEpoch: result.stageAdvanced?.stageEpoch ?? result.post?.stageEpoch,
+      runStatus: result.stageAdvanced?.runStatus, woken: result.doorbellTargets, decisionId: result.decisionId,
+      undoDeadlineMs: result.undoDeadlineMs, idempotentReplay: result.idempotentReplay };
+  }
+  return result;
 }
 
 async function callTool({ name, arguments: args = {}, _meta }) {
@@ -107,7 +131,8 @@ async function callTool({ name, arguments: args = {}, _meta }) {
     });
     binding = { runId: result.run.runId };
     await saveBinding(session, binding.runId);
-    return content(`${result.created ? '已启动' : '已连接'} Swarm ${binding.runId}。只读镜像：${result.mirrorPath}`);
+    const roster = Array.isArray(result.team) && result.team.length ? ` 团队：${result.team.join(' ')}。` : '';
+    return content(`${result.created ? '已启动' : '已连接'} Swarm ${binding.runId}。${roster}只读镜像：${result.mirrorPath}`);
   }
   if (!binding) {
     const msg = '当前会话尚未绑定白板。请先用斜杠命令或 whiteboard_start_swarm 启动协作。';
@@ -122,8 +147,11 @@ async function callTool({ name, arguments: args = {}, _meta }) {
   }
   if (name !== 'whiteboard_open_board') {
     const method = name === 'whiteboard_ask_user' ? 'askUser' : name.slice('whiteboard_'.length);
-    const result = await agentRequest(instance, 'rpc', { ...identity, runId: binding.runId, method, params: args });
-    return content(JSON.stringify(result));
+    const { summaryOnly, includeAll, ...params } = args;
+    if (method === 'read' && !includeAll && !params.seqs?.length) params.relevantOnly = true;
+    const result = await agentRequest(instance, 'rpc', { ...identity, runId: binding.runId, method, params });
+    return content(JSON.stringify(compactResult(method, result, summaryOnly),
+      (_key, value) => value === null || (Array.isArray(value) && !value.length) ? undefined : value));
   }
   const pending = await agentRequest(instance, 'pending', { ...identity, runId: binding.runId });
   if (!pending.attached || pending.runId !== binding.runId) return content('原任务不再绑定当前会话，可用斜杠命令重新启动协作。');

@@ -8,7 +8,6 @@ import type {
   BoardPostResponse,
   BootstrapResponse,
   ClientKind,
-  DispatcherSummary,
   LiveActivitySseEvent,
   MemberLiveActivity,
   RetryRunMemberResponse,
@@ -113,7 +112,79 @@ export interface BoardDataTransport {
     listener: (state: EmbedPanelBindingState) => void,
   ): () => void;
   subscribeTheme?(listener: (theme: 'dark' | 'light') => void): () => void;
+  canSendHostMessage?(): boolean;
+  sendHostMessage?(text: string): Promise<boolean>;
   dispose?(): void;
+}
+
+export interface ExternalWakeupCandidate {
+  runId: string;
+  roleId: string;
+  seq: number;
+  message: string;
+}
+
+export function resolveExternalCoordinatorWakeup(params: {
+  detail: RunDetail | null;
+  panel: WhiteboardPanelMeta | null;
+  isReconnectCatchup: boolean;
+  lastWokenSeqByRun: ReadonlyMap<string, number>;
+}): ExternalWakeupCandidate | null {
+  const { detail, panel, isReconnectCatchup, lastWokenSeqByRun } = params;
+  if (!detail || isReconnectCatchup || detail.run.status !== 'running') {
+    return null;
+  }
+  if (panel && detail.run.runId !== panel.runId) {
+    return null;
+  }
+
+  const expectedKey =
+    panel?.client && panel?.sessionId
+      ? `${panel.client}:${panel.sessionId}`
+      : null;
+  const externalMember =
+    (expectedKey
+      ? detail.members.find(
+          (m) =>
+            m.executionMode === 'external' && m.participantKey === expectedKey,
+        )
+      : null) ??
+    detail.members.find((m) => m.executionMode === 'external') ??
+    null;
+
+  if (!externalMember || externalMember.sessionState !== 'idle') {
+    return null;
+  }
+
+  const seq = externalMember.awaitingExternalSeq ?? null;
+  if (
+    seq === null ||
+    seq <= 0 ||
+    seq <= externalMember.lastPulledSeq ||
+    externalMember.pointPulledSeqs.includes(seq)
+  ) {
+    return null;
+  }
+
+  if (seq <= (lastWokenSeqByRun.get(detail.run.runId) ?? 0)) {
+    return null;
+  }
+
+  const post = detail.posts.find((p) => p.seq === seq);
+  const snippet = post
+    ? (post.summary?.trim() || post.body.trim()).replace(/\s+/g, ' ').slice(0, 120)
+    : '';
+  const message =
+    post && snippet
+      ? `[Whiteboard] #${seq} (@${post.authorRole}) 待核对：${snippet}。请调用 whiteboard_read 查看。`
+      : `[Whiteboard] #${seq} 有新进展待核对，请调用 whiteboard_read 查看。`;
+
+  return {
+    runId: detail.run.runId,
+    roleId: externalMember.roleId,
+    seq,
+    message,
+  };
 }
 
 const STRUCTURED_ERROR_CODES = new Set<string>([
@@ -131,78 +202,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+const REQUIRED_BOOTSTRAP_ARRAYS = [
+  'workflows',
+  'roles',
+  'providers',
+  'offeredProjects',
+  'runs',
+  'standaloneSessions',
+] as const;
+
 function normalizeBootstrapPayload(
-  raw: Record<string, unknown>,
+  raw: unknown,
   fallbackRunId?: string | null,
 ): BootstrapResponse & { boundRunId?: string | null } {
   if (
+    !isRecord(raw) ||
     typeof raw.revision !== 'number' ||
     !Number.isFinite(raw.revision) ||
-    raw.revision < 0
+    raw.revision < 0 ||
+    !REQUIRED_BOOTSTRAP_ARRAYS.every((key) => Array.isArray(raw[key])) ||
+    !isRecord(raw.dispatcher) ||
+    !isRecord(raw.projection) ||
+    (raw.activeRunDetail !== null && !isRecord(raw.activeRunDetail)) ||
+    !isRecord(raw.serverInfo) ||
+    typeof raw.serverInfo.globalRevision !== 'number'
   ) {
-    throw new Error('Invalid bootstrap payload: missing numeric revision');
-  }
-  if (
-    !Array.isArray(raw.workflows) ||
-    !Array.isArray(raw.roles) ||
-    !Array.isArray(raw.providers) ||
-    !Array.isArray(raw.offeredProjects) ||
-    !Array.isArray(raw.runs) ||
-    !Array.isArray(raw.standaloneSessions)
-  ) {
-    throw new Error('Invalid bootstrap payload: missing required collection fields');
-  }
-  if (!isRecord(raw.dispatcher) || !isRecord(raw.projection)) {
-    throw new Error('Invalid bootstrap payload: missing dispatcher or projection');
-  }
-  if (raw.activeRunDetail !== null && !isRecord(raw.activeRunDetail)) {
-    throw new Error('Invalid bootstrap payload: malformed activeRunDetail');
-  }
-  const serverInfoRaw = isRecord(raw.serverInfo) ? raw.serverInfo : null;
-  if (
-    !serverInfoRaw ||
-    typeof serverInfoRaw.dbPath !== 'string' ||
-    typeof serverInfoRaw.uptimeMs !== 'number' ||
-    typeof serverInfoRaw.globalRevision !== 'number' ||
-    typeof serverInfoRaw.platform !== 'string' ||
-    typeof serverInfoRaw.version !== 'string'
-  ) {
-    throw new Error('Invalid bootstrap payload: missing serverInfo contract');
+    throw new Error('Invalid bootstrap payload');
   }
 
   const boundRunId =
-    typeof raw.boundRunId === 'string'
+    typeof raw.boundRunId === 'string' || raw.boundRunId === null
       ? raw.boundRunId
-      : raw.boundRunId === null
-        ? null
-        : (fallbackRunId ?? undefined);
-
-  const liveActivities = Array.isArray(raw.liveActivities)
-    ? (raw.liveActivities as MemberLiveActivity[])
-    : undefined;
+      : (fallbackRunId ?? undefined);
 
   return {
-    revision: raw.revision,
-    workflows: raw.workflows as BootstrapResponse['workflows'],
-    roles: raw.roles as BootstrapResponse['roles'],
-    providers: raw.providers as BootstrapResponse['providers'],
-    offeredProjects: raw.offeredProjects as BootstrapResponse['offeredProjects'],
-    dispatcher: raw.dispatcher as unknown as DispatcherSummary,
-    runs: raw.runs as BootstrapResponse['runs'],
-    activeRunDetail: raw.activeRunDetail
-      ? (raw.activeRunDetail as unknown as RunDetail)
-      : null,
-    projection: raw.projection as unknown as BootstrapResponse['projection'],
-    standaloneSessions:
-      raw.standaloneSessions as BootstrapResponse['standaloneSessions'],
-    ...(liveActivities !== undefined ? { liveActivities } : {}),
-    serverInfo: {
-      dbPath: serverInfoRaw.dbPath,
-      uptimeMs: serverInfoRaw.uptimeMs,
-      globalRevision: serverInfoRaw.globalRevision,
-      platform: serverInfoRaw.platform,
-      version: serverInfoRaw.version,
-    },
+    ...(raw as unknown as BootstrapResponse),
     ...(boundRunId !== undefined ? { boundRunId } : {}),
   };
 }
@@ -265,76 +299,47 @@ export class HttpSseTransport implements BoardDataTransport {
     let closed = false;
     let source: EventSource | null = null;
     let reconnectTimer: number | null = null;
-    let catchupFallbackTimer: number | null = null;
     let isReconnectCatchup = false;
 
-    const clearFallbackTimer = () => {
-      if (catchupFallbackTimer !== null) {
-        timers.clearTimeout(catchupFallbackTimer);
-        catchupFallbackTimer = null;
-      }
-    };
-
     const setCatchup = (next: boolean) => {
-      if (!next) {
-        clearFallbackTimer();
-      }
       if (isReconnectCatchup !== next) {
         isReconnectCatchup = next;
         handlers.onCatchupStateChange?.(next);
       }
     };
 
-    // Fallback ONLY for bare unit-test EventSource stubs that lack `addEventListener`
-    // and therefore cannot receive named `event: synced` frames. Real EventSource
-    // connections wait strictly for `event: synced` regardless of slow network chunks (#65).
-    const armBareStubFallback = () => {
-      clearFallbackTimer();
-      catchupFallbackTimer = timers.setTimeout(() => {
-        catchupFallbackTimer = null;
-        setCatchup(false);
-      }, 80);
-    };
-
     const connect = () => {
       if (closed) return;
-      // Keep `isReconnectCatchup = true` across `reconnecting -> connecting -> onopen -> replay -> synced` (#61 / #62 / #65)
       handlers.onConnectionStateChange('connecting');
 
       const since = handlers.getSinceRevision();
       const sinceParam =
         since !== null ? `?since=${encodeURIComponent(String(since))}` : '';
       const es = createEs(`/events${sinceParam}`);
-      const supportsNamedEvents = typeof es.addEventListener === 'function';
       source = es;
 
       es.onopen = () => {
         if (closed || source !== es) return;
         handlers.onConnectionStateChange('live');
-        if (isReconnectCatchup && !supportsNamedEvents) {
-          armBareStubFallback();
-        }
       };
 
-      if (supportsNamedEvents) {
-        es.addEventListener('synced', () => {
-          if (closed || source !== es) return;
-          setCatchup(false);
-        });
-        es.addEventListener('live_activity', (evt) => {
-          if (closed || source !== es) return;
-          const rawData = (evt as MessageEvent<string>).data;
-          if (!rawData) return;
-          try {
-            const parsed = JSON.parse(rawData) as LiveActivitySseEvent;
-            if (parsed && typeof parsed === 'object' && 'type' in parsed) {
-              handlers.onLiveActivity?.(parsed);
-            }
-          } catch {
-            // Ignore malformed live_activity SSE frame
+      es.addEventListener('synced', () => {
+        if (closed || source !== es) return;
+        setCatchup(false);
+      });
+      es.addEventListener('live_activity', (evt) => {
+        if (closed || source !== es) return;
+        const rawData = (evt as MessageEvent<string>).data;
+        if (!rawData) return;
+        try {
+          const parsed = JSON.parse(rawData) as LiveActivitySseEvent;
+          if (parsed && typeof parsed === 'object' && 'type' in parsed) {
+            handlers.onLiveActivity?.(parsed);
           }
-        });
-      }
+        } catch {
+          // Ignore malformed live_activity SSE frame
+        }
+      });
 
       es.onmessage = (evt) => {
         if (closed || source !== es || !evt.data) return;
@@ -342,9 +347,6 @@ export class HttpSseTransport implements BoardDataTransport {
           const parsed = JSON.parse(evt.data) as BoardDeltaEvent;
           if (parsed && typeof parsed === 'object' && 'type' in parsed) {
             const eventIsCatchup = isReconnectCatchup;
-            if (eventIsCatchup && !supportsNamedEvents) {
-              armBareStubFallback();
-            }
             const delivered: TransportDeltaEvent = eventIsCatchup
               ? { ...parsed, isReconnectCatchup: true }
               : parsed;
@@ -373,7 +375,6 @@ export class HttpSseTransport implements BoardDataTransport {
 
     return () => {
       closed = true;
-      clearFallbackTimer();
       if (reconnectTimer !== null) timers.clearTimeout(reconnectTimer);
       if (isReconnectCatchup) {
         isReconnectCatchup = false;
@@ -500,10 +501,12 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
   private nextId = 0;
   private ready = false;
   private closed = false;
+  private supportsHostMessage = false;
   private resultTimeout: number | null = null;
   private queuedToolResult: Record<string, unknown> | null = null;
   private lastBootstrapRevision: number | null = null;
   private cleanupResize: (() => void) | null = null;
+  private wakePoll: (() => void) | null = null;
 
   constructor(
     hostWindow: Window | null = typeof window !== 'undefined' ? window : null,
@@ -531,6 +534,25 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
     return () => {
       this.themeListeners.delete(listener);
     };
+  }
+
+  canSendHostMessage(): boolean {
+    return this.ready && !this.closed && this.supportsHostMessage;
+  }
+
+  async sendHostMessage(text: string): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed || !this.canSendHostMessage()) return false;
+    try {
+      const res = await this.callHost('ui/message', {
+        role: 'user',
+        content: [{ type: 'text', text: trimmed }],
+      });
+      if (isRecord(res) && res.isError === true) return false;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private setBindingState(next: EmbedPanelBindingState): void {
@@ -840,6 +862,9 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
         if (this.closed) return;
         if (isRecord(res)) {
           this.applyHostContext(res.hostContext);
+          this.supportsHostMessage = Boolean(
+            isRecord(res.hostCapabilities) && res.hostCapabilities.message,
+          );
         }
         this.ready = true;
         this.notifyHost('ui/notifications/initialized', {});
@@ -986,6 +1011,14 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
       throw new Error(errMsg);
     }
 
+    if (
+      action !== 'bootstrap' &&
+      action !== 'changes' &&
+      action !== 'attachment'
+    ) {
+      this.wakePoll?.();
+    }
+
     return body as T;
   }
 
@@ -1025,8 +1058,16 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
     let timerId: number | null = null;
     let inFlight = false;
     let wasReconnecting = false;
+    let idleStreak = 0;
     let cursor =
       this.lastBootstrapRevision ?? handlers.getSinceRevision() ?? 0;
+
+    const isHidden = (): boolean => {
+      const doc = win.document as
+        | { visibilityState?: string; hidden?: boolean }
+        | undefined;
+      return Boolean(doc && (doc.visibilityState === 'hidden' || doc.hidden));
+    };
 
     const scheduleNext = (delayMs: number) => {
       if (stopped || this.closed) return;
@@ -1037,10 +1078,33 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
       }, delayMs);
     };
 
+    const wakeNow = () => {
+      if (stopped || this.closed) return;
+      idleStreak = 0;
+      if (!inFlight && !isHidden()) {
+        scheduleNext(0);
+      }
+    };
+    this.wakePoll = wakeNow;
+
+    const onVisibilityChange = () => {
+      if (!isHidden()) {
+        wakeNow();
+      }
+    };
+    const docWithEvents = win.document as
+      | {
+          addEventListener?: (t: string, fn: () => void) => void;
+          removeEventListener?: (t: string, fn: () => void) => void;
+        }
+      | undefined;
+    docWithEvents?.addEventListener?.('visibilitychange', onVisibilityChange);
+    win.addEventListener?.('focus', wakeNow);
+
     const pollOnce = async () => {
       if (stopped || this.closed || inFlight) return;
       if (!this.bindingState.panel) {
-        scheduleNext(1000);
+        scheduleNext(isHidden() ? 5000 : 1200);
         return;
       }
 
@@ -1061,6 +1125,7 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
         handlers.onConnectionStateChange('live');
 
         if (res.resetRequired) {
+          idleStreak = 0;
           const nextRev =
             typeof res.latestRevision === 'number'
               ? res.latestRevision
@@ -1081,7 +1146,7 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
             handlers.onCatchupStateChange?.(false);
           }
           handlers.onReconnect();
-          scheduleNext(900);
+          scheduleNext(isHidden() ? 5000 : 900);
           return;
         }
 
@@ -1090,8 +1155,6 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
           typeof res.latestRevision === 'number' ? res.latestRevision : cursor;
         const batchIsCatchup = wasReconnecting;
         const cursorAdvanced = latestRev > cursor || events.length > 0;
-        // Trust server pre-filter cursor `hasMore` so 500-row pages filtered down to 0 events
-        // for this panel's run NEVER end catch-up prematurely (#71 / #72).
         const hasMorePages =
           typeof res.hasMore === 'boolean'
             ? res.hasMore && cursorAdvanced
@@ -1127,20 +1190,35 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
           );
         }
 
+        const hasLiveActivities =
+          Array.isArray(res.liveActivities) && res.liveActivities.length > 0;
         if (Array.isArray(res.liveActivities)) {
           handlers.onLiveActivitiesSnapshot?.(res.liveActivities);
         }
 
-        // Keep catch-up active while `hasMorePages` is true (even if `events` was filtered empty);
-        // clear only after pre-filter cursor catches up (#71 / #72).
         if (wasReconnecting && !hasMorePages) {
           wasReconnecting = false;
           handlers.onCatchupStateChange?.(false);
           handlers.onReconnect();
         }
 
-        // Drain remaining pages immediately (30ms); otherwise poll calmly every 850ms
-        scheduleNext(hasMorePages ? 30 : 850);
+        if (hasMorePages) {
+          idleStreak = 0;
+          scheduleNext(30);
+        } else if (isHidden()) {
+          idleStreak += 1;
+          scheduleNext(hasLiveActivities ? 2500 : 8000);
+        } else if (events.length > 0 || hasLiveActivities) {
+          idleStreak = 0;
+          scheduleNext(850);
+        } else {
+          idleStreak += 1;
+          const backoffMs =
+            idleStreak <= 1
+              ? 850
+              : Math.min(5000, Math.round(850 * Math.pow(1.5, idleStreak - 1)));
+          scheduleNext(backoffMs);
+        }
       } catch {
         if (stopped || this.closed) return;
         if (!this.bindingState.panel) {
@@ -1156,17 +1234,25 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
           handlers.onCatchupStateChange?.(true);
         }
         handlers.onConnectionStateChange('reconnecting');
-        scheduleNext(2200);
+        scheduleNext(isHidden() ? 8000 : 2200);
       } finally {
         inFlight = false;
       }
     };
 
     handlers.onConnectionStateChange('live');
-    scheduleNext(450);
+    scheduleNext(isHidden() ? 2500 : 450);
 
     return () => {
       stopped = true;
+      if (this.wakePoll === wakeNow) {
+        this.wakePoll = null;
+      }
+      docWithEvents?.removeEventListener?.(
+        'visibilitychange',
+        onVisibilityChange,
+      );
+      win.removeEventListener?.('focus', wakeNow);
       if (timerId !== null) win.clearTimeout(timerId);
       if (wasReconnecting) {
         wasReconnecting = false;

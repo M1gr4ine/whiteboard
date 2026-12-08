@@ -1,7 +1,4 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
 import { BoardEngine, InMemoryDoorbellTransport } from '../src/index.js';
 
@@ -313,84 +310,6 @@ test('User follow-up post automatically reopens a completed Swarm run and wakes 
     assert.equal(manualReopen.run.currentStageId, 'swarm-collab');
   } finally {
     engine.close();
-  }
-});
-
-test('Legacy SQLite database migrates merged default roles once while preserving custom roles and existing run history', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-merge-roles-'));
-  const dbPath = path.join(dir, 'board.sqlite');
-  let engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
-  try {
-    // Simulate a legacy DB that still had the 8 pre-merge builtin roles + custom role + old presets
-    const db = engine.store.db;
-    db.prepare(`DELETE FROM board_meta WHERE key = 'migrated_merged_default_roles_v1'`).run();
-    db.prepare(`
-      INSERT OR REPLACE INTO board_role_profiles (
-        role_id, title, responsibilities, client, model, reasoning_effort,
-        codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, accent_color, avatar_url, builtin
-      ) VALUES
-        ('tech-lead', '技术负责人 / PM', '旧负责人职责', 'claude', 'claude-opus-4-6', null, 'auto', 'shared', 'workspace-write', 1, 1, '#3B82F6', null, 1),
-        ('architect', '系统架构师', '旧架构师职责', 'antigravity', 'gemini-4-neon', 'xhigh', 'auto', 'shared', 'workspace-write', 1, 2, '#6366F1', null, 1),
-        ('fact-checker', '事实审查员', '旧事实审查职责', 'codex', 'gpt-6.2-astra', 'ultra', 'auto', 'shared', 'read-only', 1, 3, '#EC4899', null, 1),
-        ('reviewer', '代码与架构审查', '旧代码审查职责', 'codex', 'gpt-6.2-sol', 'high', 'auto', 'shared', 'read-only', 1, 6, '#F59E0B', null, 1),
-        ('qa', '测试与验收工程师', '旧测试职责', 'codex', 'gpt-6.2-sol', 'ultra', 'auto', 'shared', 'workspace-write', 1, 7, '#14B8A6', null, 1),
-        ('custom-ops', '运维专家', '发布与监控', 'codex', 'gpt-6.2-astra', 'medium', 'auto', 'shared', 'workspace-write', 1, 9, null, null, 0)
-    `).run();
-    db.prepare(`
-      UPDATE board_workflow_presets
-      SET stages_json = ?
-      WHERE preset_id = 'parallel-feature'
-    `).run(JSON.stringify([
-      { id: 'design', title: '1. 方案设计', roleIds: ['architect'], handoff: 'auto_on_done' },
-      { id: 'parallel-build', title: '2. 并行开发', roleIds: ['backend', 'frontend'], handoff: 'auto_on_done' },
-      { id: 'verify', title: '3. 联调验收', roleIds: ['qa'], handoff: 'user_gate' },
-    ]));
-    db.prepare(`
-      INSERT INTO board_workflow_presets (
-        preset_id, name, description, builtin, mode, coordinator_role_id, include_all_enabled_roles, max_autonomous_turns, stages_json
-      ) VALUES ('custom-wf', '自定义流程', '含旧角色', 0, 'pipeline', 'architect', 0, 0, ?)
-    `).run(JSON.stringify([
-      { id: 's1', title: '设计', roleIds: ['architect', 'tech-lead'], handoff: 'auto_on_done' },
-      { id: 's2', title: '核验', roleIds: ['fact-checker', 'reviewer', 'qa'], handoff: 'user_gate' },
-    ]));
-    engine.close();
-
-    // Reopen -> migration runs once
-    engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
-    const wf = engine.listWorkflows({ includeDisabledRoles: true });
-    assert.deepEqual(
-      wf.roles.map(r => r.roleId),
-      ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'custom-ops'],
-    );
-    const lead = wf.roles.find(r => r.roleId === 'tech-lead')!;
-    assert.equal(lead.title, '技术负责人 / 架构师');
-    assert.equal(lead.client, 'antigravity');
-    assert.equal(lead.model, 'gemini-4-neon');
-    assert.equal(lead.reasoningEffort, 'xhigh');
-
-    const reviewer = wf.roles.find(r => r.roleId === 'reviewer')!;
-    assert.equal(reviewer.title, '审查与测试验收');
-    assert.equal(reviewer.client, 'codex');
-    assert.equal(reviewer.model, 'gpt-6.2-sol');
-    assert.equal(reviewer.reasoningEffort, 'high');
-
-    const parallel = wf.presets.find(p => p.presetId === 'parallel-feature')!;
-    assert.deepEqual(parallel.stages.map(s => s.roleIds), [['tech-lead'], ['backend', 'frontend'], ['reviewer']]);
-
-    const customWf = wf.presets.find(p => p.presetId === 'custom-wf')!;
-    assert.equal(customWf.coordinatorRoleId, 'tech-lead');
-    assert.deepEqual(customWf.stages.map(s => s.roleIds), [['tech-lead'], ['reviewer']]);
-
-    // Subsequent user edits must NOT be overwritten on restart
-    engine.updateRoleProfile({ roleId: 'tech-lead', model: 'gemini-4-carbon', reasoningEffort: 'high' });
-    engine.close();
-    engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
-    const leadAfterRestart = engine.listWorkflows({ includeDisabledRoles: true }).roles.find(r => r.roleId === 'tech-lead')!;
-    assert.equal(leadAfterRestart.model, 'gemini-4-carbon');
-    assert.equal(leadAfterRestart.reasoningEffort, 'high');
-  } finally {
-    engine.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

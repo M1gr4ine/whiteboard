@@ -172,20 +172,14 @@ export function computeJoinBarrierState(
   const completedRoleIds: string[] = [];
   const pendingRoleIds: string[] = [];
 
-  for (const roleId of requiredRoleIds) {
-    let qualifyingPost: StoredBoardPost | null = null;
-    for (const post of posts) {
-      if (
-        post.stageEpoch === run.stageEpoch &&
-        post.seq > run.stageStartedSeq &&
-        post.authorRole === roleId &&
-        analysis.isLiveLeaf(post) &&
-        post.statusTag !== null
-      ) {
-        qualifyingPost = post;
-      }
+  const latest = new Map<string, StoredBoardPost>();
+  for (const post of posts) {
+    if (post.stageEpoch === run.stageEpoch && post.seq > run.stageStartedSeq && post.statusTag && analysis.isLiveLeaf(post)) {
+      latest.set(post.authorRole, post);
     }
-
+  }
+  for (const roleId of requiredRoleIds) {
+    const qualifyingPost = latest.get(roleId);
     if (qualifyingPost && (qualifyingPost.statusTag === 'done' || qualifyingPost.statusTag === 'approved')) {
       completedRoleIds.push(roleId);
       branches.push({
@@ -241,6 +235,13 @@ export function computeStagesProgress(
     ? preset.stages.findIndex((s) => s.id === run.currentStageId)
     : -1;
 
+  const latest = new Map<string, StoredBoardPost>();
+  const current = new Map<string, StoredBoardPost>();
+  for (const post of posts) {
+    if (!post.statusTag || !analysis.isLiveLeaf(post)) continue;
+    latest.set(post.authorRole, post);
+    if (post.stageEpoch === run.stageEpoch && post.seq > run.stageStartedSeq) current.set(post.authorRole, post);
+  }
   return preset.stages.map((stage, index) => {
     let status: StageProgress['status'];
     if (isFinished || (currentIdx >= 0 && index < currentIdx)) {
@@ -253,26 +254,7 @@ export function computeStagesProgress(
 
     const completedSeqs: Record<string, number> = {};
     for (const roleId of stage.roleIds) {
-      let latestPost: StoredBoardPost | null = null;
-      for (const post of posts) {
-        if (
-          post.authorRole === roleId &&
-          analysis.isLiveLeaf(post) &&
-          post.statusTag !== null
-        ) {
-          if (
-            status === 'active' &&
-            (post.stageEpoch !== run.stageEpoch ||
-              post.seq <= run.stageStartedSeq)
-          ) {
-            continue;
-          }
-          if (status === 'pending') {
-            continue;
-          }
-          latestPost = post;
-        }
-      }
+      const latestPost = status === 'active' ? current.get(roleId) : status === 'completed' ? latest.get(roleId) : undefined;
       if (latestPost && (latestPost.statusTag === 'done' || latestPost.statusTag === 'approved')) {
         completedSeqs[roleId] = latestPost.seq;
       }

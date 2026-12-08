@@ -55,6 +55,7 @@ test('published instance, real HTTP model/human channels and durable restart bin
   const first = await api('agent/attach', start);
   const runId = first.run.runId;
   assert.equal(first.created, true);
+  assert.ok(Array.isArray(first.team) && first.team.some((t: string) => t.startsWith('@investigator(')) && first.team.some((t: string) => t.startsWith('@reviewer(')));
   assert.ok(fs.readFileSync(first.mirrorPath, 'utf8').includes('bridge fixture'));
   assert.equal((await api('agent/attach', start)).created, false);
   const reused = { ...start, callId: 'attach-existing', model: 'switched' };

@@ -21,7 +21,7 @@ export interface SupersedeChainAnalysis {
   findPulledAncestorSeq(
     post: StoredBoardPost,
     prevLastPulledSeq: number,
-    pointPulledSeqs: number[],
+    pointPulledSeqs: number[] | ReadonlySet<number>,
   ): number | null;
 }
 
@@ -163,8 +163,9 @@ export function analyzeSupersedeChains(
     findPulledAncestorSeq(
       post: StoredBoardPost,
       prevLastPulledSeq: number,
-      pointPulledSeqs: number[],
+      pointPulledSeqs: number[] | ReadonlySet<number>,
     ): number | null {
+      const points = Array.isArray(pointPulledSeqs) ? new Set(pointPulledSeqs) : pointPulledSeqs;
       let curr = post;
       const visited = new Set<number>([curr.seq]);
       let highestPulled: number | null = null;
@@ -176,7 +177,7 @@ export function analyzeSupersedeChains(
         visited.add(prev.seq);
         if (
           prev.seq <= prevLastPulledSeq ||
-          pointPulledSeqs.includes(prev.seq)
+          points.has(prev.seq)
         ) {
           if (highestPulled === null || prev.seq > highestPulled) {
             highestPulled = prev.seq;
@@ -239,8 +240,9 @@ export function getTargetRoleIds(
   post: Pick<BoardPost, 'authorRole' | 'mentions' | 'explicitMentions'>,
   members: BoardRunMember[],
   replyToAuthorRole?: string | null,
+  enrolledRoleSet = new Set(members.map(m => m.roleId)),
 ): string[] {
-  const enrolledRoleSet = new Set(members.map((m) => m.roleId));
+
   const hasBroadcast = post.mentions.some(
     (m) => m === 'at-all' || m === '@all',
   );
@@ -286,9 +288,15 @@ export function canEditOrRetractInPlace(
   post: StoredBoardPost,
   members: BoardRunMember[],
   analysis: SupersedeChainAnalysis,
+  index?: ReturnType<typeof indexReaders>,
 ): { allowed: boolean; pulledByRoleIds: string[] } {
   const replyAuthor = post.replyToSeq === null ? null : analysis.bySeq.get(post.replyToSeq)?.authorRole;
-  const pulledByRoleIds = getPulledByTargetRoleIds(post, members, replyAuthor);
+  const pulledByRoleIds = index
+    ? getTargetRoleIds(post, members, replyAuthor, index.enrolled).filter(role => {
+        const reader = index.readers.get(role)!;
+        return reader.through >= post.seq || reader.points.has(post.seq);
+      }).sort((a,b) => index.readers.get(a)!.order - index.readers.get(b)!.order)
+    : getPulledByTargetRoleIds(post, members, replyAuthor);
   const isEditableStatus = post.status === 'active' || post.status === 'edited';
   const isEditableKind = post.kind !== 'spec' && post.kind !== 'decision';
   const isNotDead = !analysis.deadSeqs.has(post.seq);
@@ -305,13 +313,25 @@ export function canEditOrRetractInPlace(
 /**
  * Enriches stored posts with computed timeliness flags for UI & RPC responses.
  */
+function indexReaders(members: BoardRunMember[]) {
+  const readers = new Map(members.map((m, order) => [m.roleId, { through: m.lastPulledSeq, points: new Set(m.pointPulledSeqs), order }]));
+  return { enrolled: new Set(readers.keys()), readers };
+}
+
+export function enrichPostsForView(posts: StoredBoardPost[], members: BoardRunMember[], analysis: SupersedeChainAnalysis,
+  ancestors?: Map<number, number>) {
+  const index = indexReaders(members);
+  return posts.map(post => enrichPostForView(post, members, analysis, ancestors?.get(post.seq), index));
+}
+
 export function enrichPostForView(
   post: StoredBoardPost,
   members: BoardRunMember[],
   analysis: SupersedeChainAnalysis,
   supersedesPulledSeq: number | null = null,
+  index?: ReturnType<typeof indexReaders>,
 ): BoardPost {
-  const custody = canEditOrRetractInPlace(post, members, analysis);
+  const custody = canEditOrRetractInPlace(post, members, analysis, index);
   const base = stripStoredPostMeta(post);
   return {
     ...base,
@@ -393,6 +413,7 @@ export function collectUnreadRelevantPosts(
   const pointSet = new Set(member.pointPulledSeqs);
   const enrolledRoleIds = new Set(members.map(m => m.roleId));
   const templateByRoleId = new Map(members.map(m => [m.roleId, m.templateRoleId ?? null]));
+  const readers = indexReaders(members);
   const unread: BoardPost[] = [];
 
   for (const post of posts) {
@@ -408,9 +429,9 @@ export function collectUnreadRelevantPosts(
     const supersedesPulledSeq = analysis.findPulledAncestorSeq(
       post,
       threshold,
-      member.pointPulledSeqs,
+      pointSet,
     );
-    unread.push(enrichPostForView(post, members, analysis, supersedesPulledSeq));
+    unread.push(enrichPostForView(post, members, analysis, supersedesPulledSeq, readers));
   }
   return unread;
 }

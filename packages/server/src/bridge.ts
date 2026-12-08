@@ -101,7 +101,15 @@ export class LocalBridge {
       });
       const mirrorPath = await this.syncMirror(id);
       const detail = this.engine.getRunDetail(id)!;
-      return { run: detail.run, member: detail.members.find(m => m.participantKey === participantKey), mirrorPath, created };
+      const profiles = new Map(this.engine.store.listRoleProfiles(true).map(r => [r.roleId, r]));
+      const team = detail.members
+        .filter(m => m.participantKey !== participantKey)
+        .map(m => {
+          const profile = profiles.get(m.templateRoleId ?? m.roleId);
+          const access = (m.effectiveSandboxMode ?? profile?.sandboxMode) === 'read-only' ? '只读' : '可写';
+          return `@${m.roleId}(${profile?.title ?? m.roleId}/${access})`;
+        });
+      return { run: detail.run, member: detail.members.find(m => m.participantKey === participantKey), team, mirrorPath, created };
     }
     const member = findBinding();
     if (!member) {

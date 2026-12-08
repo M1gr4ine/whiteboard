@@ -19,7 +19,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
   {
     roleId: 'tech-lead',
     title: '技术负责人 / 架构师',
-    responsibilities: '需求定界、源码摸底、模块与协议架构设计、统筹各阶段节奏与最终交付把关',
+    responsibilities: '需求定界、架构设计与任务拆解、按专长派工（调研交 @investigator、审查验收交 @reviewer）并裁决收敛交付',
     client: 'antigravity',
     model: 'gemini-4-neon',
     reasoningEffort: 'xhigh',

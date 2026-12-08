@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AlertTriangle, Loader2, Plus, X } from 'lucide-react';
-import type { DemoAction } from '@whiteboard/protocol';
-import { useWhiteboard } from './api/useWhiteboard';
+import type { BoardPostRequest, BoardStartRunRequest, DemoAction } from '@whiteboard/protocol';
+import {
+  useWhiteboard,
+  type FlightDeltaEvent,
+  type WhiteboardToast,
+} from './api/useWhiteboard';
 import { safeCopyToClipboard, safeStorage } from './api/safeStorage';
 import {
   BoardTransportProvider,
@@ -35,6 +39,8 @@ import { EmbeddedBoardView } from './components/embed/EmbeddedBoardView';
 import { GroupChatPane } from './components/chat/GroupChatPane';
 
 type ThemeMode = 'dark' | 'light';
+
+const EMPTY_FLIGHT_EVENTS: FlightDeltaEvent[] = [];
 
 function readInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'dark';
@@ -332,10 +338,149 @@ export function App() {
 
   const standingApprovals = state.projection?.standingApprovals ?? [];
   const activeRunId = state.activeRunDetail?.run.runId ?? null;
+  const activeRunIdRef = useRef<string | null>(activeRunId);
+  activeRunIdRef.current = activeRunId;
+
+  const activeRunFlightEvents = useMemo(() => {
+    if (!activeRunId || state.flightEvents.length === 0) {
+      return EMPTY_FLIGHT_EVENTS;
+    }
+    const filtered = state.flightEvents.filter((f) => f.runId === activeRunId);
+    return filtered.length === 0 ? EMPTY_FLIGHT_EVENTS : filtered;
+  }, [activeRunId, state.flightEvents]);
+
   const activeRunLastPulled =
     state.lastPulledEvent && state.lastPulledEvent.runId === activeRunId
       ? state.lastPulledEvent
       : null;
+
+  const handleOpenSettings = useCallback(() => {
+    setRoute({ kind: 'settings' });
+  }, []);
+
+  const handleOpenWorkflowSettings = useCallback(() => {
+    setRoute({ kind: 'settings', tab: 'workflows' });
+  }, []);
+
+  const handleCloseNewSession = useCallback(() => {
+    setNewSessionOpen(false);
+  }, []);
+
+  const handleShowToast = useCallback(
+    (msg: string, tone?: WhiteboardToast['tone']) => {
+      showToast(msg, tone);
+    },
+    [showToast],
+  );
+
+  const handleStartRunDialog = useCallback(
+    async (input: BoardStartRunRequest) => {
+      const res = await startRun(input);
+      if (res.ok) {
+        setRoute({ kind: 'chat', runId: res.run.runId });
+      }
+      return res;
+    },
+    [startRun],
+  );
+
+  const handleEmbedPauseRun = useCallback(
+    (runId: string) => updateRun(runId, { status: 'paused' }),
+    [updateRun],
+  );
+
+  const handleEmbedAnswerDecision = useCallback(
+    (
+      runId: string,
+      seq: number,
+      optionIds: string[],
+      freeformText?: string,
+    ) => answerDecision(runId, seq, optionIds, 'embed', freeformText),
+    [answerDecision],
+  );
+
+  const handleHudAnswerDecision = useCallback(
+    (
+      runId: string,
+      seq: number,
+      optionIds: string[],
+      freeformText?: string,
+    ) => answerDecision(runId, seq, optionIds, 'hud', freeformText),
+    [answerDecision],
+  );
+
+  const handleChatStopRun = useCallback(() => {
+    const id = activeRunIdRef.current;
+    if (id) return updateRun(id, { status: 'paused' });
+  }, [updateRun]);
+
+  const handleChatResumeRun = useCallback(() => {
+    const id = activeRunIdRef.current;
+    if (id) return updateRun(id, { status: 'running' });
+  }, [updateRun]);
+
+  const handleChatRecoverRun = useCallback(() => {
+    const id = activeRunIdRef.current;
+    if (id) return recoverRun(id);
+  }, [recoverRun]);
+
+  const handleChatPostMessage = useCallback(
+    (input: Omit<BoardPostRequest, 'runId'>) => {
+      const id = activeRunIdRef.current;
+      return id ? postMessage(id, input) : Promise.resolve(null);
+    },
+    [postMessage],
+  );
+
+  const handleChatEditPost = useCallback(
+    (seq: number, text: string) => {
+      const id = activeRunIdRef.current;
+      return id ? editPost(id, seq, text) : Promise.resolve(null);
+    },
+    [editPost],
+  );
+
+  const handleChatRetractPost = useCallback(
+    (seq: number) => {
+      const id = activeRunIdRef.current;
+      return id ? retractPost(id, seq) : Promise.resolve(null);
+    },
+    [retractPost],
+  );
+
+  const handleChatUndoRetract = useCallback(
+    (seq: number) => {
+      const id = activeRunIdRef.current;
+      return id ? undoRetract(id, seq) : Promise.resolve(null);
+    },
+    [undoRetract],
+  );
+
+  const handleChatPullBoard = useCallback(
+    (roleId: string) => {
+      const id = activeRunIdRef.current;
+      return id ? pullBoard(id, roleId) : Promise.resolve(null);
+    },
+    [pullBoard],
+  );
+
+  const handleChatAnswerDecision = useCallback(
+    (seq: number, optionIds: string[], freeformText?: string) => {
+      const id = activeRunIdRef.current;
+      return id
+        ? answerDecision(id, seq, optionIds, 'hub', freeformText)
+        : Promise.resolve(null);
+    },
+    [answerDecision],
+  );
+
+  const handleChatRetryMember = useCallback(
+    (roleId: string) => {
+      const id = activeRunIdRef.current;
+      if (id) return retryMember(id, roleId);
+    },
+    [retryMember],
+  );
 
   const showHudView = dedicatedHud || browserHudMode;
 
@@ -366,7 +511,7 @@ export function App() {
               roles={state.roles}
               providers={state.providers}
               userAvatarUrl={userAvatarUrl}
-              flightEvents={state.flightEvents}
+              flightEvents={activeRunFlightEvents}
               liveActivities={
                 activeRunId ? state.liveActivitiesByRun[activeRunId] : undefined
               }
@@ -374,12 +519,10 @@ export function App() {
               reducedMotion={reducedMotion}
               onRefresh={refreshAll}
               onSelectRun={selectRun}
-              onPauseRun={(runId) => updateRun(runId, { status: 'paused' })}
+              onPauseRun={handleEmbedPauseRun}
               onRecoverRun={recoverRun}
               onRetryMember={retryMember}
-              onAnswerDecision={(runId, seq, optionIds, freeformText) =>
-                answerDecision(runId, seq, optionIds, 'embed', freeformText)
-              }
+              onAnswerDecision={handleEmbedAnswerDecision}
               onPostNote={postMessage}
             />
           ) : showHudView ? (
@@ -395,9 +538,7 @@ export function App() {
             reducedMotion={reducedMotion}
             onExitHudMode={handleExitHudMode}
             onOpenSession={handleSelectRun}
-            onAnswerDecision={(runId, seq, optionIds, freeformText) =>
-              answerDecision(runId, seq, optionIds, 'hud', freeformText)
-            }
+            onAnswerDecision={handleHudAnswerDecision}
           />
         ) : (
           <motion.div
@@ -428,7 +569,7 @@ export function App() {
               onSelectRun={handleSelectRun}
               onOpenNewSession={handleOpenNewSession}
               onEnterHudMode={handleEnterHudMode}
-              onOpenSettings={() => setRoute({ kind: 'settings' })}
+              onOpenSettings={handleOpenSettings}
               onUpdateRun={updateRun}
               onDeleteRun={deleteRun}
               onUpdateWorkspace={updateWorkspace}
@@ -485,7 +626,7 @@ export function App() {
                   onResetWorkflow={resetWorkflow}
                   onRefreshModels={refreshModels}
                   onRefreshUsage={refreshUsage}
-                  onShowToast={(msg, tone) => showToast(msg, tone)}
+                  onShowToast={handleShowToast}
                 />
               ) : state.loading && !state.activeRunDetail ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-[13px]">
@@ -508,9 +649,7 @@ export function App() {
                   theme={theme}
                   reducedMotion={reducedMotion}
                   userAvatarUrl={userAvatarUrl}
-                  flightEvents={state.flightEvents.filter(
-                    (f) => f.runId === state.activeRunDetail?.run.runId,
-                  )}
+                  flightEvents={activeRunFlightEvents}
                   liveActivities={
                     activeRunId
                       ? state.liveActivitiesByRun[activeRunId]
@@ -524,46 +663,16 @@ export function App() {
                   lastPulledEvent={activeRunLastPulled}
                   retractedUndoMap={state.retractedUndoMap}
                   busyDemoAction={state.busyDemoAction}
-                  onStopRun={() =>
-                    updateRun(state.activeRunDetail!.run.runId, {
-                      status: 'paused',
-                    })
-                  }
-                  onResumeRun={() =>
-                    updateRun(state.activeRunDetail!.run.runId, {
-                      status: 'running',
-                    })
-                  }
-                  onRecoverRun={() =>
-                    recoverRun(state.activeRunDetail!.run.runId)
-                  }
-                  onPostMessage={(input) =>
-                    postMessage(state.activeRunDetail!.run.runId, input)
-                  }
-                  onEditPost={(seq, text) =>
-                    editPost(state.activeRunDetail!.run.runId, seq, text)
-                  }
-                  onRetractPost={(seq) =>
-                    retractPost(state.activeRunDetail!.run.runId, seq)
-                  }
-                  onUndoRetract={(seq) =>
-                    undoRetract(state.activeRunDetail!.run.runId, seq)
-                  }
-                  onPullBoard={(roleId) =>
-                    pullBoard(state.activeRunDetail!.run.runId, roleId)
-                  }
-                  onAnswerDecision={(seq, optionIds, freeformText) =>
-                    answerDecision(
-                      state.activeRunDetail!.run.runId,
-                      seq,
-                      optionIds,
-                      'hub',
-                      freeformText,
-                    )
-                  }
-                  onRetryMember={(roleId) =>
-                    retryMember(state.activeRunDetail!.run.runId, roleId)
-                  }
+                  onStopRun={handleChatStopRun}
+                  onResumeRun={handleChatResumeRun}
+                  onRecoverRun={handleChatRecoverRun}
+                  onPostMessage={handleChatPostMessage}
+                  onEditPost={handleChatEditPost}
+                  onRetractPost={handleChatRetractPost}
+                  onUndoRetract={handleChatUndoRetract}
+                  onPullBoard={handleChatPullBoard}
+                  onAnswerDecision={handleChatAnswerDecision}
+                  onRetryMember={handleChatRetryMember}
                   onRunDemoAction={handleRunDemoAction}
                 />
               ) : (
@@ -600,17 +709,9 @@ export function App() {
               providers={state.providers}
               theme={theme}
               reducedMotion={reducedMotion}
-              onClose={() => setNewSessionOpen(false)}
-              onOpenWorkflowSettings={() =>
-                setRoute({ kind: 'settings', tab: 'workflows' })
-              }
-              onStartRun={async (input) => {
-                const res = await startRun(input);
-                if (res.ok) {
-                  setRoute({ kind: 'chat', runId: res.run.runId });
-                }
-                return res;
-              }}
+              onClose={handleCloseNewSession}
+              onOpenWorkflowSettings={handleOpenWorkflowSettings}
+              onStartRun={handleStartRunDialog}
             />
           </motion.div>
         )}

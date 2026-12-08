@@ -1,7 +1,4 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
 import type { BoardPostRequest } from '@whiteboard/protocol';
 import { BoardEngine, InMemoryDoorbellTransport } from '../src/index.js';
@@ -205,43 +202,11 @@ test('clones of an external coordinator spawn on the host; pause, rehydrate and 
   assert.deepEqual(transport.deliveries.map(p => p.roleId), [clone.roleId]);
 });
 
-test('first schema upgrade backfills only standalone production callers and preserves new hosted bindings on reopen', t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-external-upgrade-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const dbPath = path.join(dir, 'board.sqlite');
-  const request = { presetId: 'quick-fix', bindCallerAs: 'backend', requirement: 'legacy spec' };
-  const old = new BoardEngine({ dbPath });
-  const standalone = old.startRun(request, caller).run.runId;
-  const demo = old.startRun(request, caller).run.runId;
-  old.store.markDemoRun(demo);
-  const spawned = old.startRun({ ...request, bindCallerAs: null }).run.runId;
-  old.store.db.exec('ALTER TABLE board_run_members DROP COLUMN execution_mode; ALTER TABLE board_run_members DROP COLUMN model_source');
-  old.close();
-  const upgraded = new BoardEngine({ dbPath });
-  assert.equal(upgraded.store.getMember(standalone, 'backend')!.executionMode, 'external');
-  assert.equal(upgraded.store.getMember(demo, 'backend')!.executionMode, 'host');
-  assert.equal(upgraded.store.getMember(spawned, 'backend')!.executionMode, 'host');
-  upgraded.post({ runId: standalone, text: '@backend waiting across restart' });
-  const host = upgraded.startRun(request, caller).run.runId;
-  upgraded.close();
-  const reopened = new BoardEngine({ dbPath });
-  try {
-    assert.equal(reopened.store.getMember(host, 'backend')!.executionMode, 'host');
-    assert.equal(reopened.store.getMember(standalone, 'backend')!.executionMode, 'external');
-    assert.equal(reopened.store.getMember(standalone, 'backend')!.awaitingExternalSeq, 2);
-    reopened.read({ runId: standalone }, caller);
-    assert.equal(reopened.store.getMember(standalone, 'backend')!.awaitingExternalSeq, null);
-  } finally { reopened.close(); }
-});
-
-test('legacy start receipts replay with explicit host mode but cannot be reused for an external binding', t => {
+test('start receipts replay with explicit host mode but cannot be reused for an external binding', t => {
   const engine = new BoardEngine();
   t.after(() => engine.close());
   const request = { presetId: 'quick-fix', bindCallerAs: 'backend', requirement: 'test', callId: 'legacy-call' };
   const original = engine.startRun(request, caller);
-  // A stored pre-execution-mode receipt for this exact request.
-  engine.store.db.prepare('UPDATE board_call_idempotency SET params_hash=? WHERE call_id=?')
-    .run('3d89d3ce09da32712d9696780590fe19d79563b9df1dbfb7e6aa84fb67ab3070', request.callId);
   const replay = engine.startRun({ ...request, bindCallerExecutionMode: 'host' }, caller);
   assert.equal(replay.run.runId, original.run.runId);
   assert.equal(replay.idempotentReplay, true);

@@ -22,9 +22,31 @@ async function transcriptModel(host, file, sessionId, turnId, reported) {
   try { fd = await open(file); }
   catch (err) { if (err.code === 'ENOENT') return {}; throw err; }
   try {
-    // Stream JSONL: a Codex rollout may contain images and many MB of past turns.
+    const size = (await fd.stat()).size;
+    const headSize = 16 * 1024, tailSize = 64 * 1024;
+    const read = async (position, length) => {
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await fd.read(buffer, 0, length, position);
+      return buffer.toString('utf8', 0, bytesRead);
+    };
+    let lines;
+    if (size <= headSize + tailSize) {
+      lines = (await read(0, size)).split('\n');
+    } else {
+      const head = (await read(0, headSize)).split('\n');
+      head.pop();
+      if (host === 'codex' && !head.length) {
+        // The first identity record can include large base instructions. Read that record, not the history.
+        for await (const header of fd.readLines({ start: 0, autoClose: false })) {
+          head.push(header);
+          break;
+        }
+      }
+      const tail = (await read(size - tailSize, tailSize)).split('\n').slice(1);
+      lines = head.concat(tail);
+    }
     let model;
-    for await (const line of fd.readLines({ autoClose: false })) {
+    for (const line of lines) {
       if (!line.includes('"session_meta"') && !line.includes('"turn_context"') && !line.includes('"PLANNER_RESPONSE"')) {
         if (reported) break;
         continue;

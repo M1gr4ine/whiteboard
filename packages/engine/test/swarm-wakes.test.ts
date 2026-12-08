@@ -128,17 +128,13 @@ for (const reason of ['blocked', 'changes-requested', 'question', 'user', 'failu
   });
 }
 
-test('older board schemas acquire the optional capped Swarm preset and preserve pending wakes on repeated opens', t => {
+test('capped Swarm presets and pending wakes survive reopen', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'wb-swarm-upgrade-'));
   const dbPath = path.join(dir, 'old.sqlite');
   let engine = new BoardEngine({ dbPath, transport: null });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
   const started = engine.startRun({ presetId: 'swarm-auto', requirement: 'legacy' });
   const event = engine.store.listOutboxRecords({ runId: started.run.runId })[0];
-  engine.store.db.exec(`DELETE FROM board_workflow_presets WHERE preset_id='swarm-budget-12';
-    ALTER TABLE board_posts DROP COLUMN explicit_mentions;
-    ALTER TABLE board_doorbell_outbox DROP COLUMN trigger_seqs_json;
-    ALTER TABLE board_doorbell_outbox DROP COLUMN batch_sealed;`);
   for (let i = 0; i < 2; i++) {
     engine.close();
     engine = new BoardEngine({ dbPath, transport: null });

@@ -85,12 +85,12 @@ export function answerDecision(engine: BoardEngine, req: AnswerCardRequest): Ans
     const targets = new Set<string>();
     const pause = (spec.category==='turn_budget' || spec.category==='hold_confirm') &&
       req.selectedOptionIds.some(id=>id==='pause-run' || id==='pause-reconfigure');
-    store.db.prepare('INSERT INTO board_deferred_decisions(run_id,stage_epoch,seq) VALUES(?,?,?)').run(runId,run.stageEpoch,seq);
+    store.prepare('INSERT INTO board_deferred_decisions(run_id,stage_epoch,seq) VALUES(?,?,?)').run(runId,run.stageEpoch,seq);
     if (run.status==='paused' || pause) patch.status='paused';
     else if (remaining) patch.status='waiting_decision';
     else {
       patch.status='running';
-      const deferred = store.db.prepare('SELECT seq FROM board_deferred_decisions WHERE run_id=? AND stage_epoch=? ORDER BY seq').all(runId,run.stageEpoch);
+      const deferred = store.prepare('SELECT seq FROM board_deferred_decisions WHERE run_id=? AND stage_epoch=? ORDER BY seq').all(runId,run.stageEpoch);
       for (const row of deferred) {
         const answered = analysis.bySeq.get(Number(row.seq));
         const decision = answered?.decision;
@@ -98,7 +98,7 @@ export function answerDecision(engine: BoardEngine, req: AnswerCardRequest): Ans
         const roles = decision.targetRoleIds ?? [answered.authorRole];
         for (const role of roles) targets.add(role);
         if (decision.category==='hold_confirm' && decision.resolution.selectedOptionIds.includes('use-client-default')) {
-          for (const role of roles) store.db.prepare('UPDATE board_run_members SET effective_model=NULL WHERE run_id=? AND role_id=?').run(runId,role);
+          for (const role of roles) store.prepare('UPDATE board_run_members SET effective_model=NULL WHERE run_id=? AND role_id=?').run(runId,role);
         }
       }
       const gate = deferred.map(row=>analysis.bySeq.get(Number(row.seq))?.decision).find(d=>d?.category==='user_gate');
@@ -122,7 +122,7 @@ export function answerDecision(engine: BoardEngine, req: AnswerCardRequest): Ans
           for(const role of nextRoles) targets.add(role);
         }
       }
-      store.db.prepare('DELETE FROM board_deferred_decisions WHERE run_id=? AND stage_epoch=?').run(runId,run.stageEpoch);
+      store.prepare('DELETE FROM board_deferred_decisions WHERE run_id=? AND stage_epoch=?').run(runId,run.stageEpoch);
     }
     const updated=store.updateRun(runId,patch);
     const replyPost=enrichPostForView(reply,members,analysis);

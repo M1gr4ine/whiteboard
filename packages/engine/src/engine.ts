@@ -106,6 +106,7 @@ import {
   canEditOrRetractInPlace,
   collectUnreadRelevantPosts,
   enrichPostForView,
+  enrichPostsForView,
   evaluateLazyExpiry,
   formatTombstone,
   getPulledByTargetRoleIds,
@@ -396,21 +397,34 @@ function normalizeAvatarUrl(raw: unknown): string | null {
   return trimmed;
 }
 
+type RunSummary = { card: RunSummaryCard & { workingRoleIds: string[] }; activeDecisions: ActiveDecision[] };
+type RecoveryStats = import('./store.js').RecoveryStats;
+const noOutbox: RecoveryStats = { outstanding: 0, leaseUntil: null, recovering: 0 };
+
 export class BoardEngine {
   readonly dbPath: string;
   readonly store: BoardStore;
   readonly doorbell: DoorbellManager;
   private readonly now: () => number;
-  private get offeredProjects(): OfferedProject[] { return this.store.listWorkspaces(); }
+  private catalog?: { revision: number; projects: OfferedProject[]; providers: ProviderCapability[] };
   private readonly initialProviders: ProviderCapability[];
-  private get providerCapabilities(): ProviderCapability[] {
-    const row = this.store.db.prepare("SELECT value FROM board_meta WHERE key='providers'").get();
-    return row ? JSON.parse(String(row.value)) as ProviderCapability[] : this.initialProviders;
+  private getCatalog() {
+    const revision = this.store.getLatestChangeRevision();
+    if (this.catalog?.revision !== revision) {
+      const row = this.store.prepare("SELECT value FROM board_meta WHERE key='providers'").get();
+      this.catalog = { revision, projects: this.store.listWorkspaces(),
+        providers: row ? JSON.parse(String(row.value)) as ProviderCapability[] : this.initialProviders };
+    }
+    return this.catalog;
   }
+  private get offeredProjects() { return this.getCatalog().projects; }
+  private get providerCapabilities() { return this.getCatalog().providers; }
+  private readonly summaries = new Map<string, { result: RunSummary; until: number; activeTurn: boolean }>();
+  private summaryWatermark?: ReturnType<BoardStore['readStamp']>;
+  private emptyRead?: { key: string; stamp: string; until: number; response: BoardReadResponse };
+  private bootstrap?: { stamp: string; selected?: string; until: number; turning: boolean[]; snapshot: AtomicBoardSnapshot };
+  private projection?: { revision: number; until: number; result: BoardSnapshotProjection; activeTurns: Set<string> };
   private readonly listeners = new Set<BoardDeltaListener>();
-  private projectionCache: BoardSnapshotProjection | null = null;
-  private projectionRevision = -1;
-  private projectionLeaseExpiry: number | null = null;
 
   constructor(options: BoardEngineOptions = {}) {
     this.dbPath = options.dbPath ?? ':memory:';
@@ -469,35 +483,45 @@ export class BoardEngine {
    */
   getSnapshotWithRevision(activeRunId?: string): AtomicBoardSnapshot {
     return this.store.withReadTransaction(() => {
-      const revision = this.store.getLatestChangeRevision();
+      const stamp = this.store.readStamp();
+      const now = this.now();
+      const cached = this.bootstrap;
+      if (cached && stamp.key === cached.stamp && cached.selected === activeRunId && now < cached.until &&
+          cached.snapshot.runs.every((run,i) => this.doorbell.hasActiveTurn(run.runId) === cached.turning[i])) {
+        const snapshot = structuredClone(cached.snapshot);
+        snapshot.dispatcher.updatedAtMs = now;
+        snapshot.standaloneSessions = this.doorbell.getStandaloneSessions(snapshot.projection.quietSessionIds);
+        return snapshot;
+      }
+      const revision = stamp.revision;
       const globalRevision = this.store.getGlobalRevision();
       const workflows = this.store.listWorkflowPresets();
       const roles = this.store.listRoleProfiles(true);
-      const { dispatcher, runs } = this.computeDispatcherData();
-      const targetRunId =
-        activeRunId ??
-        runs.find((r) => r.status === 'running')?.runId ??
-        runs[0]?.runId ??
-        null;
-      const activeRunDetail = targetRunId
-        ? this.getRunDetail(targetRunId)
-        : null;
-      const projection = this.buildProjection(dispatcher);
-      const standaloneSessions = this.getStandaloneSessions();
+      const allRuns = this.store.listRuns();
+      const target = activeRunId ? allRuns.find(r => r.runId === activeRunId) : allRuns.find(r => r.status === 'running') ?? allRuns[0];
+      const grouped = this.store.listAllMembersGrouped(now);
+      const activeRunDetail = target ? this.loadRunDetail(target, grouped.get(target.runId) ?? [], now) : null;
+      const { dispatcher, runs } = this.computeDispatcherData(allRuns, this.offeredProjects, activeRunDetail ?? undefined, grouped, now);
+      const bound = [...grouped.values()].flat().filter(m => m.materialization === 'bound' && m.participantKey);
+      const projection = this.buildProjection(dispatcher, bound);
+      const standaloneSessions = this.doorbell.getStandaloneSessions(projection.quietSessionIds);
 
-      return {
+      const snapshot = {
         revision,
         globalRevision,
         workflows,
         roles,
-        providers: this.providerCapabilities,
-        offeredProjects: this.offeredProjects,
+        providers: structuredClone(this.providerCapabilities),
+        offeredProjects: structuredClone(this.offeredProjects),
         dispatcher,
         runs,
         activeRunDetail,
         projection,
         standaloneSessions,
       };
+      this.bootstrap = { stamp: stamp.key, selected: activeRunId, until: runs.reduce((min,r) => Math.min(min,this.summaries.get(r.runId)!.until), Infinity),
+        turning: runs.map(r => this.doorbell.hasActiveTurn(r.runId)), snapshot: structuredClone(snapshot) };
+      return snapshot;
     });
   }
 
@@ -506,7 +530,7 @@ export class BoardEngine {
     return this.store.withReadTransaction(() => {
       const detail = runId ? this.getRunDetail(runId) : null;
       const projects = detail ? this.offeredProjects.filter(p => p.projectId === detail.run.projectId) : [];
-      const { dispatcher, runs } = this.computeDispatcherData(detail ? [detail.run] : [], projects);
+      const { dispatcher, runs } = this.computeDispatcherData(detail ? [detail.run] : [], projects, detail ?? undefined);
       const members = detail?.members ?? [];
       const roles = new Set(members.map(m => m.templateRoleId ?? m.roleId));
       const clients = new Set(members.map(m => m.effectiveClient));
@@ -648,8 +672,8 @@ export class BoardEngine {
       if (projects.some(p => p.projectId === project.projectId)) {
         throw new BoardEngineError('INVALID_ARGUMENT','Workspace already exists');
       }
-      this.store.db.prepare('INSERT INTO board_workspaces(project_id,name,workspace_cwd,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?)').run(project.projectId,req.name?.trim() ?? project.name,project.workspaceCwd,now,now);
-      const offeredProjects = this.offeredProjects;
+      this.store.prepare('INSERT INTO board_workspaces(project_id,name,workspace_cwd,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?)').run(project.projectId,req.name?.trim() ?? project.name,project.workspaceCwd,now,now);
+      const offeredProjects = this.store.listWorkspaces();
       const workspace = offeredProjects.find(p=>p.projectId===project.projectId)!;
       const event = this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:offeredProjects,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now);
       return {workspace,offeredProjects,event};
@@ -667,9 +691,9 @@ export class BoardEngine {
     const result = this.store.withWriteTransaction(() => {
       const current = this.offeredProjects.find(p=>p.projectId===projectId);
       if (!current) throw new BoardEngineError('INVALID_ARGUMENT','Workspace not found');
-      this.store.db.prepare('UPDATE board_workspaces SET name=?, pinned=?, archived=?, updated_at_ms=? WHERE project_id=?')
+      this.store.prepare('UPDATE board_workspaces SET name=?, pinned=?, archived=?, updated_at_ms=? WHERE project_id=?')
         .run(req.name?.trim() ?? current.name,(req.pinned ?? current.pinned) ? 1 : 0,(req.archived ?? current.archived) ? 1 : 0,now,projectId);
-      const offeredProjects = this.offeredProjects;
+      const offeredProjects = this.store.listWorkspaces();
       const workspace = offeredProjects.find(p=>p.projectId===projectId)!;
       const event = this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:offeredProjects,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now);
       return {workspace,offeredProjects,event};
@@ -692,8 +716,8 @@ export class BoardEngine {
         }
         events.push(this.store.appendChange(run.runId,{type:'RunDeleted',runId:run.runId,workspaceCwd:run.workspaceCwd,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now));
       }
-      this.store.db.prepare('DELETE FROM board_workspaces WHERE project_id=?').run(projectId);
-      const offeredProjects = this.offeredProjects;
+      this.store.prepare('DELETE FROM board_workspaces WHERE project_id=?').run(projectId);
+      const offeredProjects = this.store.listWorkspaces();
       events.push(this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:offeredProjects,timestampMs:now,globalRevision:this.store.nextGlobalRevision()},now));
       return {runs,events,offeredProjects};
     });
@@ -715,8 +739,8 @@ export class BoardEngine {
     return {
       roles,
       presets,
-      providers: this.providerCapabilities,
-      offeredProjects: this.offeredProjects,
+      providers: structuredClone(this.providerCapabilities),
+      offeredProjects: structuredClone(this.offeredProjects),
     };
   }
 
@@ -791,10 +815,10 @@ export class BoardEngine {
       const project = canonicalizeProject(req.project, projects);
       const workspace = projects.find(p => p.projectId === project.projectId);
       if (!workspace || workspace.archived) {
-        this.store.db.prepare(`INSERT INTO board_workspaces(project_id,name,workspace_cwd,created_at_ms,updated_at_ms)
+        this.store.prepare(`INSERT INTO board_workspaces(project_id,name,workspace_cwd,created_at_ms,updated_at_ms)
           VALUES(?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET archived=0,updated_at_ms=excluded.updated_at_ms`)
           .run(project.projectId,project.name,project.workspaceCwd,nowMs,nowMs);
-        committedEvents.push(this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:this.offeredProjects,timestampMs:nowMs,globalRevision:this.store.nextGlobalRevision()},nowMs));
+        committedEvents.push(this.store.appendChange(null,{type:'WorkspacesUpdated',workspaces:this.store.listWorkspaces(),timestampMs:nowMs,globalRevision:this.store.nextGlobalRevision()},nowMs));
       }
       const runId = allocatedRunId ?? `run_${crypto.randomBytes(6).toString('hex')}`;
       const firstStage = preset.stages[0] ?? null;
@@ -1051,23 +1075,25 @@ export class BoardEngine {
     req: BoardListRunsRequest = {},
     caller?: CallerContext,
   ): BoardListRunsResponse {
-    const projectFilter = req.project
-      ? canonicalizeProject(req.project, this.offeredProjects).projectId
-      : undefined;
+    return this.store.withReadTransaction(() => {
+      const projectFilter = req.project
+        ? canonicalizeProject(req.project, this.offeredProjects).projectId
+        : undefined;
 
-    const runs = this.store.listRuns({
-      projectId: projectFilter,
-      status: req.status,
-      participantKey: req.onlyMine ? caller?.participantKey : undefined,
-      limit: req.limit,
+      const runs = this.store.listRuns({
+        projectId: projectFilter,
+        status: req.status,
+        participantKey: req.onlyMine ? caller?.participantKey : undefined,
+        limit: req.limit,
+      });
+
+      const nowMs = this.now();
+      const summaries = this.summariesFor(runs, nowMs).map(s => s.card);
+      return {
+        runs: summaries,
+        total: summaries.length,
+      };
     });
-
-    const nowMs = this.now();
-    const summaries = runs.map((run) => this.summarizeRun(run, nowMs).card);
-    return {
-      runs: summaries,
-      total: summaries.length,
-    };
   }
 
   /* ------------------------------------------------------------------------ */
@@ -1079,20 +1105,25 @@ export class BoardEngine {
     const nowMs = this.now();
     const committedEvents: BoardDeltaEvent[] = [];
 
-    const response = this.store.withWriteTransaction(() => {
+    const key = JSON.stringify([runId, caller?.participantKey, caller?.roleId, req.asRoleId, req.since, req.seqs, req.limit, req.relevantOnly]);
+    const read = (write: boolean): BoardReadResponse | null => {
+      const stamp = write ? null : this.store.readStamp().key;
+      const cached = this.emptyRead;
+      if (cached && stamp === cached.stamp && key === cached.key && nowMs < cached.until) return structuredClone(cached.response);
       const run = this.requireRun(runId);
       const preset = this.requirePreset(run.runId);
       const members = this.store.listMembers(runId);
       const rawPosts = this.store.listPosts(runId);
 
-      const { posts } = evaluateLazyExpiry(
+      const { posts, expiredSeqs } = evaluateLazyExpiry(
         this.store,
         run,
         rawPosts,
         nowMs,
-        true,
+        write,
         committedEvents,
       );
+      if (!write && expiredSeqs.length) return null;
       const analysis = analyzeSupersedeChains(posts);
 
       const resolvedRole = this.resolveCallerRoleId(
@@ -1107,27 +1138,39 @@ export class BoardEngine {
 
       const prevLastPulledSeq = member?.lastPulledSeq ?? 0;
       const pointPulledSeqs = member?.pointPulledSeqs ?? [];
-      const matched: Array<{ post: StoredBoardPost; ancestor: number | null }> = [];
+      const matched: StoredBoardPost[] = [];
+      const ancestors = new Map<number, number>();
+      const pointSet = new Set(pointPulledSeqs);
       const tombstones: BoardReadTombstone[] = [];
       let returnedPullAckToken: string | undefined;
 
-      const pending = member ? this.pendingBatch(member, posts, analysis) : [];
+      const pending = member ? this.pendingBatch(member, posts, analysis, members, preset) : [];
       const requested = req.seqs?.length ? new Set(req.seqs) : null;
       const since = req.since ?? prevLastPulledSeq;
       const limit = req.limit && req.limit > 0 ? Math.floor(req.limit) : Infinity;
+      const relevant = req.relevantOnly && member && !requested;
+      const roles = relevant ? new Set(members.map(m => m.roleId)) : undefined;
+      const templates = relevant ? new Map(members.map(m => [m.roleId, m.templateRoleId])) : undefined;
+      const coordinator = relevant ? resolveSwarmCoordinatorRoleId(preset, members) : null;
+      const external = relevant && member.executionMode === 'external' ? new Set(this.store.prepare(
+        "SELECT target_seq FROM board_doorbell_outbox WHERE run_id=? AND role_id=? AND status='awaiting_external'"
+      ).all(runId, member.roleId).map(row => Number(row.target_seq))) : null;
       const covered: number[] = [];
       for (const post of posts) {
         const include = requested ? requested.has(post.seq)
           : post.seq > since || (req.since === undefined && pending.includes(post.seq));
         if (!include) continue;
         if (!requested && matched.length >= limit) break;
+        if (relevant && ((!pending.includes(post.seq) && (post.seq <= prevLastPulledSeq || pointSet.has(post.seq))) ||
+            (!external?.has(post.seq) && !isRelevantPostForRole(post, member.roleId, analysis, coordinator, roles, templates?.get(post.authorRole))))) continue;
         covered.push(post.seq);
         if (!analysis.isLiveLeaf(post)) {
           tombstones.push(formatTombstone(post, analysis));
           continue;
         }
-        const ancestor = analysis.findPulledAncestorSeq(post, prevLastPulledSeq, pointPulledSeqs);
-        matched.push({ post, ancestor });
+        const ancestor = analysis.findPulledAncestorSeq(post, prevLastPulledSeq, pointSet);
+        if (ancestor !== null) ancestors.set(post.seq, ancestor);
+        matched.push(post);
       }
 
       let updatedMember: StoredBoardMember | null = null;
@@ -1137,6 +1180,7 @@ export class BoardEngine {
           returnedPullAckToken = member.pendingPullAckToken;
         }
         if (merged.lastPulledSeq !== prevLastPulledSeq || merged.pointPulledSeqs.length !== pointPulledSeqs.length) {
+          if (!write) return null;
           const globalRevision = this.store.nextGlobalRevision();
           if (member.executionMode === 'external') {
             this.store.archiveExternalPull(runId, member.roleId, merged.lastPulledSeq, merged.pointPulledSeqs, nowMs);
@@ -1177,12 +1221,10 @@ export class BoardEngine {
         finalMembers,
         analysis,
       );
-      const finalPosts = matched.map(({ post, ancestor }) =>
-        enrichPostForView(post, finalMembers, analysis, ancestor),
-      );
+      const finalPosts = enrichPostsForView(matched, finalMembers, analysis, ancestors);
       const finalLastPulledSeq = updatedMember?.lastPulledSeq ?? prevLastPulledSeq;
 
-      return {
+      const response = {
         ok: true as const,
         runId,
         runStatus: run.status,
@@ -1200,7 +1242,15 @@ export class BoardEngine {
         joinBarrierState,
         activeDecisions,
       };
-    });
+      if (stamp && !matched.length && !tombstones.length && !returnedPullAckToken) {
+        let until = Infinity;
+        for (const p of posts) if ((p.status === 'active' || p.status === 'edited') && p.expiresAtMs !== null) until = Math.min(until, p.expiresAtMs);
+        this.emptyRead = { key, stamp, until, response: structuredClone(response) };
+      }
+      return response;
+    };
+    const response = this.store.withReadTransaction(() => read(false)) ??
+      this.store.withWriteTransaction(() => read(true)!);
 
     for (const ev of committedEvents) {
       this.emit(ev);
@@ -1263,7 +1313,9 @@ export class BoardEngine {
       if (run.status === 'archived') throw new BoardEngineError('INVALID_ARGUMENT', 'Cannot post to an archived run');
       const preset = this.requirePreset(run.runId);
       const allRoles = this.store.listRoleProfiles(true);
-      const rawPosts = this.store.listPosts(runId);
+      // An ordinary note needs the current barrier and reply author, not earlier message bodies.
+      const needsHistory = req.statusTag || req.kind === 'status' || req.supersedes !== undefined || this.store.hasDueExpiry(run, nowMs);
+      const rawPosts = needsHistory ? this.store.listPosts(runId) : this.store.listBarrierPosts(run, req.replyTo);
 
       const { posts } = evaluateLazyExpiry(
         this.store,
@@ -1358,7 +1410,7 @@ export class BoardEngine {
         }
       }
       if ((req.statusTag === 'done' || req.statusTag === 'approved') && member) {
-        const pending = this.pendingBatch(member, posts, analysis);
+        const pending = this.pendingBatch(member, posts, analysis, members, preset);
         const unconfirmed = req.pullAckToken !== member.pendingPullAckToken ? pending : [];
         const swarmCoordinatorId = resolveSwarmCoordinatorRoleId(preset, members);
         const unread = collectUnreadRelevantPosts(posts, members, member, analysis, swarmCoordinatorId);
@@ -1373,14 +1425,15 @@ export class BoardEngine {
             lastPulledSeq: merged.lastPulledSeq, pointPulledSeqs: merged.pointPulledSeqs,
             pendingPullAckToken: token, pendingPullAckSeqs: batch, updatedAtMs: nowMs,
           });
-          const readers = this.store.listMembers(runId);
+          const readers = members.map(m => m.roleId === authorRole ? updated : m);
+          const priorPoints = new Set(member.pointPulledSeqs);
           const rejection: UnreadBoardUpdatesResult = {
             posted: false, code: 'UNREAD_BOARD_UPDATES', runId,
             message: 'Review the enclosed updates, then retry with the returned token and a new callId.',
             lastPulledSeq: merged.lastPulledSeq, pullAckToken: token,
             unreadPosts: batch.map(seq => {
               const p = analysis.bySeq.get(seq)!;
-              const ancestor = analysis.findPulledAncestorSeq(p, member.lastPulledSeq, member.pointPulledSeqs);
+              const ancestor = analysis.findPulledAncestorSeq(p, member.lastPulledSeq, priorPoints);
               return enrichPostForView(p, readers, analysis, ancestor);
             }),
           };
@@ -1492,7 +1545,7 @@ export class BoardEngine {
           : null;
       const autoTitlePatch = (() => {
         if (!run.titleAuto) return null;
-        if (authorRole === 'user' && rawPosts.length === 0) {
+        if (authorRole === 'user' && run.nextSeq === 1) {
           const fallbackTitle = deriveFallbackSessionTitle(req.text, req.attachments);
           return fallbackTitle !== run.title ? { title: fallbackTitle } : null;
         }
@@ -1574,6 +1627,7 @@ export class BoardEngine {
           sessionState: nextSessionState,
           updatedAtMs: nowMs,
         });
+        Object.assign(member, updatedMember);
         committedEvents.push(
           this.store.appendChange(
             runId,
@@ -1589,12 +1643,19 @@ export class BoardEngine {
         );
       }
 
-      const allPostsAfter = this.store.listPosts(runId);
-      const refreshedMembers = this.store.listMembers(runId);
-      const analysisAfter = analyzeSupersedeChains(allPostsAfter);
+      if (supersedesSeq !== null) {
+        Object.assign(analysis.bySeq.get(supersedesSeq)!, { status: 'superseded', supersededBySeq: seq, globalRevision, updatedAtMs: nowMs });
+      }
+      posts.push(storedPost);
+      const analysisAfter = supersedesSeq === null ? analysis : analyzeSupersedeChains(posts);
+      if (supersedesSeq === null) {
+        analysis.bySeq.set(seq, storedPost);
+        analysis.leafBySeq.set(seq, storedPost);
+        analysis.leafByRootSeq.set(seq, storedPost);
+      }
       const createdPost = enrichPostForView(
         analysisAfter.bySeq.get(seq)!,
-        refreshedMembers,
+        members,
         analysisAfter,
       );
 
@@ -1634,8 +1695,8 @@ export class BoardEngine {
       let joinBarrierState: JoinBarrierState | null = computeJoinBarrierState(
         run,
         preset,
-        allPostsAfter,
-        refreshedMembers,
+        posts,
+        members,
         analysisAfter,
       );
 
@@ -1677,8 +1738,8 @@ export class BoardEngine {
           joinBarrierState = computeJoinBarrierState(
             run,
             preset,
-            allPostsAfter,
-            refreshedMembers,
+            posts,
+            members,
             analysisAfter,
           );
           if (joinBarrierState) {
@@ -1768,8 +1829,8 @@ export class BoardEngine {
             joinBarrierState = computeJoinBarrierState(
               run,
               preset,
-              allPostsAfter,
-              refreshedMembers,
+              posts,
+              members,
               analysisAfter,
             );
           } else if (joinBarrierState.handoff === 'user_gate') {
@@ -1852,11 +1913,10 @@ export class BoardEngine {
             };
             this.store.insertPost(gateStored);
 
-            const gatePosts = this.store.listPosts(runId);
-            const gateAnalysis = analyzeSupersedeChains(gatePosts);
+            const gateAnalysis = analyzeSupersedeChains([gateStored]);
             const gatePost = enrichPostForView(
               gateStored,
-              refreshedMembers,
+              members,
               gateAnalysis,
             );
             const gateDecision: ActiveDecision = {
@@ -1915,7 +1975,7 @@ export class BoardEngine {
       const doorbellTargets = this.computeDoorbellTargetsAfterPost({
         run,
         preset,
-        members: refreshedMembers,
+        members,
         authorRole,
         statusTag: req.statusTag,
         mentions,
@@ -2136,8 +2196,7 @@ export class BoardEngine {
       this.store.insertPost(stored);
       committedEvents.push(this.store.appendChange(runId,{type:'RunUpdated',runId,run:updatedRun,globalRevision,timestampMs:nowMs},nowMs));
 
-      const allPosts = this.store.listPosts(runId);
-      const analysis = analyzeSupersedeChains(allPosts);
+      const analysis = analyzeSupersedeChains([stored]);
       const post = enrichPostForView(stored, members, analysis);
       const decision: ActiveDecision = {
         decisionId,
@@ -2231,7 +2290,7 @@ export class BoardEngine {
   }):
     | { status: 'hit'; response: T }
     | { status: 'pulled'; response: AlreadyPulledError }
-    | { status: 'ready'; members: StoredBoardMember[]; post: StoredBoardPost; mentions?: string[] } {
+    | { status: 'ready'; analysis: ReturnType<typeof analyzeSupersedeChains>; members: StoredBoardMember[]; post: StoredBoardPost; mentions?: string[] } {
     const run = this.requireRun(params.runId);
     const members = this.store.listMembers(params.runId);
     const callerRole = this.resolveCallerRoleId(params.asRoleId, params.caller, members);
@@ -2341,7 +2400,7 @@ export class BoardEngine {
       );
     }
 
-    return { status: 'ready', members, post, ...(normalizedNewMentions ? { mentions: normalizedNewMentions } : {}) };
+    return { status: 'ready', analysis, members, post, ...(normalizedNewMentions ? { mentions: normalizedNewMentions } : {}) };
   }
 
   edit(req: BoardEditRequest, caller?: CallerContext): BoardEditResponse {
@@ -2399,8 +2458,7 @@ export class BoardEngine {
         updatedAtMs: nowMs,
       });
 
-      const postsAfter = this.store.listPosts(runId);
-      const analysisAfter = analyzeSupersedeChains(postsAfter);
+      const analysisAfter = prep.analysis;
       const editedPost = enrichPostForView(
         updatedStored,
         prep.members,
@@ -2431,7 +2489,7 @@ export class BoardEngine {
         replyToAuthorRole: prep.post.replyToSeq === null ? null : analysisAfter.bySeq.get(prep.post.replyToSeq)?.authorRole });
       if (targets.length !== previousTargets.length || previousTargets.some(id => !targets.includes(id))) {
         // A decision resume may have explicit recipients beyond the author mentioned in its reply.
-        const retired = this.store.db.prepare(`UPDATE board_doorbell_outbox SET status='delivered', lease_until_ms=NULL, lease_token=NULL, delivered_at_ms=?
+        const retired = this.store.prepare(`UPDATE board_doorbell_outbox SET status='delivered', lease_until_ms=NULL, lease_token=NULL, delivered_at_ms=?
           WHERE run_id=? AND target_seq=? AND status IN ('pending','awaiting_external')
             AND (trigger_seqs_json IS NULL OR json_array_length(trigger_seqs_json)=1)
             AND role_id NOT IN (SELECT value FROM json_each(?)) AND kind IN ('spawn','doorbell','edit_redelivery','decision_resume')
@@ -2445,7 +2503,7 @@ export class BoardEngine {
       for (const roleId of targets) {
         const member = prep.members.find(m => m.roleId === roleId)!;
         if (member.lastPulledSeq >= req.seq || member.pointPulledSeqs.includes(req.seq)) continue;
-        const pending = this.store.db.prepare("SELECT event_id FROM board_doorbell_outbox WHERE run_id=? AND role_id=? AND target_seq=? AND (status='awaiting_external' OR (kind='edit_redelivery' AND status='pending')) LIMIT 1")
+        const pending = this.store.prepare("SELECT event_id FROM board_doorbell_outbox WHERE run_id=? AND role_id=? AND target_seq=? AND (status='awaiting_external' OR (kind='edit_redelivery' AND status='pending')) LIMIT 1")
           .get(runId, roleId, req.seq) as {event_id: string} | undefined;
         if (!pending) editRecords.push(this.store.enqueueOutbox({ runId, roleId, targetSeq: req.seq,
           kind: 'edit_redelivery', nowMs, countTowardAutonomousBudget: false,
@@ -2521,7 +2579,7 @@ export class BoardEngine {
         });
 
         // The notice was withdrawn, not delivered. A null delivery time lets undo restore exactly those rows.
-        const retired = this.store.db.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=NULL
+        const retired = this.store.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=NULL
           WHERE run_id=? AND target_seq=? AND status='awaiting_external' AND kind<>'stage_handoff' RETURNING role_id`).all(runId, req.seq);
         for (const roleId of new Set(retired.map(row => String(row.role_id)))) {
           committedEvents.push(this.externalNoticeChange(runId, roleId, nowMs));
@@ -2617,7 +2675,8 @@ export class BoardEngine {
           };
         }
 
-        const pulledBy = getPulledByTargetRoleIds(post, members);
+        const parent = post.replyToSeq === null ? null : this.store.getPost(req.runId, post.replyToSeq);
+        const pulledBy = getPulledByTargetRoleIds(post, members, parent?.authorRole);
         if (pulledBy.length > 0) {
           return {
             ok: false,
@@ -2635,10 +2694,10 @@ export class BoardEngine {
           updatedAtMs: nowMs,
         });
 
-        const allPosts = this.store.listPosts(req.runId);
-        const analysis = analyzeSupersedeChains(allPosts);
+        const analysis = analyzeSupersedeChains([restored]);
+        if (parent) analysis.bySeq.set(parent.seq, parent);
         const restoredPost = enrichPostForView(restored, members, analysis);
-        const revived = this.store.db.prepare(`UPDATE board_doorbell_outbox SET status='awaiting_external'
+        const revived = this.store.prepare(`UPDATE board_doorbell_outbox SET status='awaiting_external'
           WHERE run_id=? AND target_seq=? AND status='delivered' AND delivered_at_ms IS NULL RETURNING role_id`).all(req.runId, req.seq);
         for (const roleId of new Set(revived.map(row => String(row.role_id)))) {
           committedEvents.push(this.externalNoticeChange(req.runId, roleId, nowMs));
@@ -2687,11 +2746,13 @@ export class BoardEngine {
 
   getRunDetail(runId: string): RunDetail | null {
     const run = this.store.getRun(runId);
-    if (!run) return null;
-    const preset = this.requirePreset(run.runId);
-    const members = this.store.listMembers(runId);
+    return run ? this.loadRunDetail(run, this.store.listMembers(runId)) : null;
+  }
+
+  private loadRunDetail(run: BoardRun, members: StoredBoardMember[], now = this.now()): RunDetail {
+    const runId = run.runId;
+    const preset = this.requirePreset(runId);
     const rawPosts = this.store.listPosts(runId);
-    const now = this.now();
 
     const { posts } = evaluateLazyExpiry(
       this.store,
@@ -2701,9 +2762,7 @@ export class BoardEngine {
       false,
     );
     const analysis = analyzeSupersedeChains(posts);
-    const enrichedPosts = posts.map((p) =>
-      enrichPostForView(p, members, analysis),
-    );
+    const enrichedPosts = enrichPostsForView(posts, members, analysis);
     const stages = computeStagesProgress(run, preset, posts, analysis);
     const joinBarrierState = computeJoinBarrierState(
       run,
@@ -2740,14 +2799,13 @@ export class BoardEngine {
   }
 
   getDispatcherSummary(): DispatcherSummary {
-    return this.computeDispatcherData().dispatcher;
+    return this.store.withReadTransaction(() => this.computeDispatcherData().dispatcher);
   }
 
-  private computeDispatcherData(allRuns = this.store.listRuns(), projects = this.offeredProjects): {
+  private computeDispatcherData(allRuns = this.store.listRuns(), projects = this.offeredProjects, detail?: RunDetail, grouped?: Map<string, StoredBoardMember[]>, nowMs = this.now()): {
     dispatcher: DispatcherSummary;
     runs: RunSummaryCard[];
   } {
-    const nowMs = this.now();
     const needsDecision: ActiveDecision[] = [];
     const runningAutonomously: RunSummaryCard[] = [];
     const completedToday: RunSummaryCard[] = [];
@@ -2772,11 +2830,9 @@ export class BoardEngine {
     let totalCost = 0;
     let activeRunsCount = 0;
 
-    for (const run of allRuns) {
-      const { card: summary, activeDecisions: decisions } = this.summarizeRun(
-        run,
-        nowMs,
-      );
+    const summaries = this.summariesFor(allRuns, nowMs, detail, grouped);
+    for (const [index, run] of allRuns.entries()) {
+      const { card: summary, activeDecisions: decisions } = summaries[index];
       runs.push(summary);
 
       totalTokens += summary.tokensTotal;
@@ -2841,15 +2897,17 @@ export class BoardEngine {
   getProjection(): BoardSnapshotProjection {
     return this.store.withReadTransaction(() => {
       const revision = this.store.getLatestChangeRevision();
-      const now = this.now();
-      if (!this.projectionCache || revision !== this.projectionRevision ||
-          (this.projectionLeaseExpiry !== null && now >= this.projectionLeaseExpiry)) {
-        this.projectionCache = this.buildProjection();
-        this.projectionRevision = revision;
-        const expiry = this.store.db.prepare("SELECT MIN(lease_until_ms) AS expiry FROM board_doorbell_outbox WHERE status='leased' AND lease_until_ms>?").get(now);
-        this.projectionLeaseExpiry = expiry?.expiry == null ? null : Number(expiry.expiry);
+      const cached = this.projection;
+      if (cached && cached.revision === revision && this.now() < cached.until &&
+          cached.result.summary.runningAutonomously.every(run => this.doorbell.hasActiveTurn(run.runId) === cached.activeTurns.has(run.runId))) {
+        return cached.result;
       }
-      return this.projectionCache;
+      const { dispatcher, runs } = this.computeDispatcherData();
+      const result = this.buildProjection(dispatcher);
+      const until = runs.reduce((min,r) => Math.min(min, this.summaries.get(r.runId)!.until), Infinity);
+      const activeTurns = new Set(runs.filter(r => this.doorbell.hasActiveTurn(r.runId)).map(r => r.runId));
+      this.projection = { revision, until, activeTurns, result };
+      return result;
     });
   }
 
@@ -2858,7 +2916,7 @@ export class BoardEngine {
       ? this.providerCapabilities.filter((p) => p.client === req.client)
       : this.providerCapabilities;
     return {
-      providers,
+      providers: structuredClone(providers),
       fetchedAtMs: this.now(),
     };
   }
@@ -2866,9 +2924,9 @@ export class BoardEngine {
   updateProviderCapabilities(providers: ProviderCapability[]): void {
     const encoded = JSON.stringify(providers);
     const change = this.store.withWriteTransaction(() => {
-      const prior = this.store.db.prepare("SELECT value FROM board_meta WHERE key='providers'").get();
+      const prior = this.store.prepare("SELECT value FROM board_meta WHERE key='providers'").get();
       if (encoded === (prior?.value ?? JSON.stringify(this.initialProviders))) return;
-      this.store.db.prepare("INSERT OR REPLACE INTO board_meta(key,value) VALUES('providers',?)").run(encoded);
+      this.store.prepare("INSERT OR REPLACE INTO board_meta(key,value) VALUES('providers',?)").run(encoded);
       const timestampMs = this.now();
       return this.store.appendChange(null, { type: 'ProvidersUpdated', providers,
         timestampMs, globalRevision: this.store.nextGlobalRevision() }, timestampMs);
@@ -2877,8 +2935,8 @@ export class BoardEngine {
     if (change) this.emit(change);
   }
 
-  private recoveryPlan(run: BoardRun, members: StoredBoardMember[], postCount: number,
-    barrier: JoinBarrierState | null, swarm: boolean, now: number) {
+  private recoveryPlan(run: BoardRun, members: BoardRunMember[], postCount: number,
+    barrier: JoinBarrierState | null, swarm: boolean, now: number, stats?: RecoveryStats) {
     const targets = (swarm ? barrier?.requiredRoleIds : barrier?.pendingRoleIds)?.filter(id =>
       members.some(member => member.roleId === id)) ?? [];
     const unavailable = { canRecover: false, interruptedReason: null };
@@ -2890,12 +2948,8 @@ export class BoardEngine {
     if (this.doorbell.hasActiveTurn(run.runId)) {
       return { targets, fields: unavailable, blocker: 'A host turn is still active in this run' };
     }
-    const outbox = this.store.db.prepare(`SELECT COUNT(*) AS outstanding,
-        MAX(status='leased' AND lease_until_ms>?) AS in_flight,
-        MAX(status='pending' AND event_id GLOB 'recover_*') AS recovering
-      FROM board_doorbell_outbox o JOIN board_run_members m USING (run_id, role_id)
-      WHERE o.run_id=? AND m.execution_mode='host' AND status IN ('pending','leased')`).get(now, run.runId)!;
-    if (outbox.in_flight) return { targets, fields: unavailable, blocker: 'A delivery is still in flight' };
+    const outbox = stats ?? this.store.listOutboxRecoveryStats(run.runId).get(run.runId) ?? noOutbox;
+    if (outbox.leaseUntil !== null && outbox.leaseUntil > now) return { targets, fields: unavailable, blocker: 'A delivery is still in flight' };
     if (outbox.recovering) return { targets, fields: unavailable, blocker: 'Recovery is already in progress' };
     const failedMember = hosted.find(member => member.statusReason);
     const reason = run.status === 'paused' ? '会话已暂停'
@@ -2910,7 +2964,7 @@ export class BoardEngine {
   restoreHostedSessions(bindings: { runId: string; roleId: string; participantKey: string }[]): void {
     const now = this.now();
     // Only the host calls this startup hook. Other SQLite clients keep an active wave intact.
-    for (const row of this.store.db.prepare('SELECT DISTINCT run_id FROM board_swarm_wait').all()) {
+    for (const row of this.store.prepare('SELECT DISTINCT run_id FROM board_swarm_wait').all()) {
       const runId = String(row.run_id);
       const change = this.store.withWriteTransaction(() => {
         if (!this.releaseSwarmWait(this.requireRun(runId))) return;
@@ -3048,11 +3102,11 @@ export class BoardEngine {
       }
       const targetSeq = run.nextSeq - 1;
       this.store.supersedePendingOutbox(runId, roleId, targetSeq, now);
-      const pending = this.store.db.prepare(`SELECT event_id FROM board_doorbell_outbox
+      const pending = this.store.prepare(`SELECT event_id FROM board_doorbell_outbox
         WHERE run_id=? AND role_id=? AND target_seq=? AND (status='pending' OR (status='leased' AND kind='manual_retry'))
         ORDER BY status LIMIT 1`).get(runId, roleId, targetSeq);
       if (pending) {
-        this.store.db.prepare(`UPDATE board_doorbell_outbox SET kind='manual_retry',count_toward_autonomous_budget=0,trigger_seqs_json=NULL
+        this.store.prepare(`UPDATE board_doorbell_outbox SET kind='manual_retry',count_toward_autonomous_budget=0,trigger_seqs_json=NULL
           WHERE event_id=? AND status='pending'`).run(pending.event_id);
       } else {
         this.store.enqueueOutbox({ runId, roleId, targetSeq, kind: 'manual_retry', nowMs: now,
@@ -3208,7 +3262,7 @@ export class BoardEngine {
     const { workflows, change } = this.store.withWriteTransaction(() => {
       const preset = this.store.getWorkflowPreset(presetId);
       if (!preset || preset.builtin) throw new BoardEngineError('INVALID_ARGUMENT', 'Only custom workflow presets can be deleted');
-      this.store.db.prepare('DELETE FROM board_workflow_presets WHERE preset_id=?').run(presetId);
+      this.store.prepare('DELETE FROM board_workflow_presets WHERE preset_id=?').run(presetId);
       const workflows = this.store.listWorkflowPresets();
       const now = this.now();
       const change = this.store.appendChange(null, { type: 'WorkflowsUpdated', workflows,
@@ -3426,13 +3480,14 @@ export class BoardEngine {
     member: StoredBoardMember,
     posts: StoredBoardPost[],
     analysis: ReturnType<typeof analyzeSupersedeChains>,
+    members: StoredBoardMember[],
+    preset: WorkflowPreset,
   ): number[] {
     if (!member.pendingPullAckToken || member.pendingPullAckSeqs.length === 0) {
       return [];
     }
     const exact = new Set(member.pendingPullAckSeqs);
-    const members = this.store.listMembers(member.runId);
-    const coordinator = resolveSwarmCoordinatorRoleId(this.requirePreset(member.runId), members);
+    const coordinator = resolveSwarmCoordinatorRoleId(preset, members);
     const enrolled = new Set(members.map(m => m.roleId));
     const templateByRoleId = new Map(members.map(m => [m.roleId, m.templateRoleId ?? null]));
     return posts
@@ -3682,7 +3737,7 @@ export class BoardEngine {
         throw new BoardEngineError('INVALID_ARGUMENT', 'waitFor must name roles dispatched by the Swarm coordinator in this post');
       }
       this.releaseSwarmWait(run);
-      const insert = this.store.db.prepare('INSERT INTO board_swarm_wait(run_id,role_id,coordinator,dispatch_seq,stage_epoch) VALUES(?,?,?,?,?)');
+      const insert = this.store.prepare('INSERT INTO board_swarm_wait(run_id,role_id,coordinator,dispatch_seq,stage_epoch) VALUES(?,?,?,?,?)');
       for (const id of roles) insert.run(runId, id, coordinator, seq, run.stageEpoch);
       return;
     }
@@ -3697,7 +3752,7 @@ export class BoardEngine {
       return;
     }
     if (!completion || !member) return;
-    const wave = this.store.db.prepare('SELECT dispatch_seq FROM board_swarm_wait WHERE run_id=? AND role_id=? AND stage_epoch=?')
+    const wave = this.store.prepare('SELECT dispatch_seq FROM board_swarm_wait WHERE run_id=? AND role_id=? AND stage_epoch=?')
       .get(runId, authorRole, post.stageEpoch);
     if (!wave) return;
     const dispatchSeq = Number(wave.dispatch_seq);
@@ -3708,21 +3763,21 @@ export class BoardEngine {
       const refs = Array.from(post.body.matchAll(/#([0-9]+)/g), match => Number(match[1]));
       if (!refs.includes(dispatchSeq) && refs.some(ref => ref > 0 && ref < dispatchSeq)) return 'held';
     }
-    this.store.db.prepare(`UPDATE board_swarm_wait SET completion_seq=COALESCE(completion_seq,?)
+    this.store.prepare(`UPDATE board_swarm_wait SET completion_seq=COALESCE(completion_seq,?)
       WHERE run_id=? AND role_id=? AND dispatch_seq=?`).run(seq, runId, authorRole, dispatchSeq);
     // Persist the coordinator subscription even on a peer handoff. A transition can clear the wave.
     if (!targets.includes(coordinator)) targets.push(coordinator);
-    if (this.store.db.prepare('SELECT 1 FROM board_swarm_wait WHERE run_id=? AND completion_seq IS NULL LIMIT 1').get(runId)) return 'held';
+    if (this.store.prepare('SELECT 1 FROM board_swarm_wait WHERE run_id=? AND completion_seq IS NULL LIMIT 1').get(runId)) return 'held';
     this.releaseSwarmWait(run, seq);
     return 'released';
   }
 
   private releaseSwarmWait(run: BoardRun, currentSeq?: number): string | null {
-    const results = this.store.db.prepare('DELETE FROM board_swarm_wait WHERE run_id=? RETURNING coordinator,completion_seq').all(run.runId);
+    const results = this.store.prepare('DELETE FROM board_swarm_wait WHERE run_id=? RETURNING coordinator,completion_seq').all(run.runId);
     if (!results.length) return null;
     const coordinator = String(results[0].coordinator);
     const member = this.store.getMember(run.runId, coordinator)!;
-    const queued = this.store.db.prepare(`SELECT 1 FROM board_doorbell_outbox WHERE run_id=? AND role_id=?
+    const queued = this.store.prepare(`SELECT 1 FROM board_doorbell_outbox WHERE run_id=? AND role_id=?
       AND status IN ('pending','leased','awaiting_external') AND kind IN ('spawn','doorbell')
       AND (target_seq=? OR EXISTS (SELECT 1 FROM json_each(trigger_seqs_json) WHERE value=?)) LIMIT 1`);
     for (const { completion_seq } of results) {
@@ -3913,16 +3968,56 @@ export class BoardEngine {
     return active;
   }
 
+  private summariesFor(runs: BoardRun[], now: number, detail?: RunDetail, grouped?: Map<string, StoredBoardMember[]>): RunSummary[] {
+    const stamp = this.store.readStamp();
+    const prior = this.summaryWatermark;
+    if (prior && stamp.revision > prior.revision) {
+      const changed = this.store.prepare('SELECT DISTINCT run_id FROM board_changes WHERE revision>?').all(prior.revision);
+      for (const row of changed) {
+        if (row.run_id === null) { this.summaries.clear(); break; }
+        this.summaries.delete(String(row.run_id));
+      }
+    } else if (stamp.key !== prior?.key) {
+      this.summaries.clear();
+    }
+    this.summaryWatermark = stamp;
+    let presets: Map<string,WorkflowPreset> | undefined;
+    let outbox: Map<string,RecoveryStats> | undefined;
+    return runs.map(run => {
+      const id = run.runId;
+      const cached = this.summaries.get(id);
+      const activeTurn = this.doorbell.hasActiveTurn(id);
+      if (cached && now < cached.until && activeTurn === cached.activeTurn) {
+        const { card, activeDecisions } = cached.result;
+        return { card: { ...card, activeRoleIds: [...card.activeRoleIds], workingRoleIds: [...card.workingRoleIds],
+          completedRoleIds: [...card.completedRoleIds] }, activeDecisions: activeDecisions.length ? structuredClone(activeDecisions) : [] };
+      }
+      if (runs.length > 1 && !presets) {
+        grouped ??= this.store.listAllMembersGrouped(now);
+        presets = this.store.listAllRunPresets();
+        outbox = this.store.listOutboxRecoveryStats();
+      }
+      const activeDetail = detail?.run.runId === id ? detail : undefined;
+      const stats = (outbox ?? this.store.listOutboxRecoveryStats(id)).get(id) ?? noOutbox;
+      const ttl = this.store.prepare("SELECT MIN(expires_at_ms) AS expiry FROM board_posts WHERE run_id=? AND status IN ('active','edited') AND expires_at_ms>?").get(id,now)!.expiry;
+      const until = Math.min(ttl == null ? Infinity : Number(ttl), stats.leaseUntil !== null && stats.leaseUntil > now ? stats.leaseUntil : Infinity);
+      const result = this.summarizeRun(run, now, activeDetail?.members ?? grouped?.get(id),
+        activeDetail?.preset ?? presets?.get(id), stats, activeDetail);
+      this.summaries.set(id, { result: structuredClone(result), until, activeTurn });
+      return result;
+    });
+  }
+
   private summarizeRun(
     run: BoardRun,
     nowMs: number,
-  ): { card: RunSummaryCard; activeDecisions: ActiveDecision[] } {
-    const preset = this.store.getRunPreset(run.runId);
-    const members = this.store.listMembers(run.runId);
-    const rawPosts = this.store.listPosts(run.runId);
-    const { posts } = evaluateLazyExpiry(this.store, run, rawPosts, nowMs, false);
+    members: BoardRunMember[] = this.store.listMembers(run.runId),
+    preset = this.store.getRunPreset(run.runId),
+    stats?: RecoveryStats,
+    detail?: RunDetail,
+  ): RunSummary {
+    const posts = detail ? [] : this.store.listSummaryPosts(run, nowMs);
     const analysis = analyzeSupersedeChains(posts);
-
     const stageCount = preset?.stages.length ?? 1;
     const currentStageIdx =
       preset && run.currentStageId
@@ -3937,11 +4032,11 @@ export class BoardEngine {
           ? currentStageIdx + 1
           : 1;
 
-    const joinBarrier = preset
+    const joinBarrier = detail ? detail.joinBarrierState : preset
       ? computeJoinBarrierState(run, preset, posts, members, analysis)
       : null;
 
-    const activeDecisions = this.collectActiveDecisions(
+    const activeDecisions = detail?.activeDecisions ?? this.collectActiveDecisions(
       run,
       posts,
       members,
@@ -3949,12 +4044,10 @@ export class BoardEngine {
     );
     const firstDecision = activeDecisions[0] ?? null;
 
-    const latestDeliverable = [...posts]
-      .reverse()
-      .find(
+    const latestDeliverable = (detail?.posts ?? posts).findLast(
         (p) =>
           p.seq > 1 &&
-          analysis.isLiveLeaf(p) &&
+          (p.status === 'active' || p.status === 'edited') && p.supersededBySeq === null &&
           (p.kind === 'deliverable' || p.kind === 'note'),
       );
 
@@ -3964,7 +4057,8 @@ export class BoardEngine {
     return {
       activeDecisions,
       card: {
-        ...this.recoveryPlan(run, members, posts.length, joinBarrier, preset?.mode === 'swarm', nowMs).fields,
+        ...(detail ? { canRecover: detail.run.canRecover, interruptedReason: detail.run.interruptedReason } :
+          this.recoveryPlan(run, members, run.nextSeq - 1, joinBarrier, preset?.mode === 'swarm', nowMs, stats).fields),
         runId: run.runId,
         projectId: run.projectId,
         workspaceCwd: run.workspaceCwd,

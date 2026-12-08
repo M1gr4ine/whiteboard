@@ -266,16 +266,6 @@ export function GroupChatPane({
     [members, runDetail],
   );
 
-  const runRecoveryMeta = run as typeof run & {
-    canRecover?: boolean;
-    interruptedReason?: string | null;
-  };
-
-  const hostMembers = useMemo(
-    () => members.filter((m) => m.executionMode !== 'external'),
-    [members],
-  );
-
   const hasExternalMember = useMemo(
     () => members.some((m) => m.executionMode === 'external'),
     [members],
@@ -292,64 +282,19 @@ export function GroupChatPane({
     return pick;
   }, [members]);
 
-  // Whether the session is actively working (drives Stop vs Recover vs Send in ChatComposer)
   // Strictly counts `host` members only so an external coordinator never locks the input composer.
   const isWorking = useMemo(
     () =>
       run.status === 'running' &&
-      (hostMembers.some(
-        (m) => m.sessionState === 'working' || m.materialization === 'spawning',
-      ) ||
-        (runRecoveryMeta.canRecover === undefined &&
-          hostMembers.some(
-            (m) => m.doorbellSeq > m.lastPulledSeq && !m.statusReason,
-          ))),
-    [run.status, runRecoveryMeta.canRecover, hostMembers],
+      members.some(
+        (m) =>
+          m.executionMode !== 'external' &&
+          (m.sessionState === 'working' || m.materialization === 'spawning'),
+      ),
+    [run.status, members],
   );
 
-  // Unified recovery predicate matching Requirement 7 frozen contract (#31)
-  const canRecover = useMemo(() => {
-    if (typeof runRecoveryMeta.canRecover === 'boolean') {
-      return runRecoveryMeta.canRecover;
-    }
-    if (posts.length === 0) return false;
-    if (
-      run.status === 'completed' ||
-      run.status === 'archived' ||
-      run.status === 'waiting_decision'
-    ) {
-      return false;
-    }
-    if (
-      hostMembers.some(
-        (m) => m.sessionState === 'working' || m.materialization === 'spawning',
-      )
-    ) {
-      return false;
-    }
-    if (run.status === 'paused') return true;
-    if (run.status === 'running') {
-      const hasErroredMember = hostMembers.some((m) =>
-        Boolean(m.statusReason?.trim()),
-      );
-      const hasPendingDoorbell = hostMembers.some(
-        (m) => m.doorbellSeq > m.lastPulledSeq,
-      );
-      const hasOpenSwarmGroup = Boolean(
-        run.swarmPlan?.groups?.some(
-          (g) => g.status === 'in_progress' || g.status === 'pending',
-        ),
-      );
-      return hasErroredMember || hasPendingDoorbell || hasOpenSwarmGroup;
-    }
-    return false;
-  }, [
-    runRecoveryMeta.canRecover,
-    posts.length,
-    run.status,
-    run.swarmPlan,
-    hostMembers,
-  ]);
+  const canRecover = Boolean(run.canRecover);
 
   // Compact header avatars: in Swarm mode, prioritize woken members so 7+ standby bots don't crowd the header
   const headerMembers = useMemo(() => {
@@ -1165,6 +1110,7 @@ export function GroupChatPane({
                       const isFirstRow =
                         topAnchoredMembers.length === 0 && idx === 0;
                       const isLastRow = idx === streamPosts.length - 1;
+                      const isRowSwept = sweptSeqs.has(post.seq);
 
                       return (
                         <div
@@ -1183,8 +1129,8 @@ export function GroupChatPane({
                                 post.seq
                               }
                               undoDeadlineMs={retractedUndoMap?.[post.seq]}
-                              isSwept={sweptSeqs.has(post.seq)}
-                              sweepTick={sweepTick}
+                              isSwept={isRowSwept}
+                              sweepTick={isRowSwept ? sweepTick : 0}
                               isLight={isLight}
                               reducedMotion={effectiveReducedMotion}
                               onEditPost={onEditPost}
@@ -1232,7 +1178,7 @@ export function GroupChatPane({
               pendingMention={pendingMention}
               isWorking={isWorking}
               canRecover={canRecover}
-              interruptedReason={runRecoveryMeta.interruptedReason ?? null}
+              interruptedReason={run.interruptedReason ?? null}
               onStopRun={onStopRun}
               onRecoverRun={onRecoverRun ?? onResumeRun}
               isLight={isLight}

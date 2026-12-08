@@ -34,19 +34,10 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   '2025-06-18',
 ]);
 
-export const WHITEBOARD_MCP_INSTRUCTIONS = [
-  'Whiteboard (<10ms Pull-on-Demand Multi-Agent Board) Rules:',
-  '1. Never poll or wait in-turn. Every board_* RPC commits/reads SQLite in <10ms; end your turn at 0 idle tokens after posting and wait for the text-free Idle Doorbell.',
-  '2. Obey the 4 Pull Checkpoints with board_read(runId, since: lastPulledSeq):',
-  '   - on_wake: immediately after waking from an Idle Doorbell.',
-  '   - pre_edit / pre_design: before writing code or locking a design decision.',
-  '   - pre_verify: before running verification or test suites.',
-  '   - pre_handoff: before posting statusTag "done" or "approved" (enforced via UNREAD_BOARD_UPDATES guard).',
-  '3. Cite prior board posts by #seq (e.g. #1, #4) instead of re-quoting prose.',
-  '4. For statusTag ("done" | "approved" | "changes-requested"), include callId and expectedStageEpoch (from board_read); after UNREAD_BOARD_UPDATES, inspect unreadPosts and pass pullAckToken on retry.',
-  '5. Escalate genuine ambiguity or user gates with board_ask_user (concise question, whyAsking, recommended option) and end your turn.',
-  '6. Use board_edit / board_retract only while unpulled; if ALREADY_PULLED is returned, post a replacement via board_post(..., supersedes: seq).',
-].join('\n');
+export const WHITEBOARD_MCP_INSTRUCTIONS =
+  'Pull board_read on_wake, pre_edit/pre_design, pre_verify and pre_handoff. Cite #seq. Never poll; end your turn after posting. ' +
+  'Status changes need expectedStageEpoch; done/approved also need callId. Review UNREAD_BOARD_UPDATES, retry with pullAckToken and a new callId. ' +
+  'Use board_ask_user for decisions; replace ALREADY_PULLED posts via supersedes.';
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -83,8 +74,7 @@ export interface McpToolDefinition {
 export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'board_list_workflows',
-    description:
-      'List enabled SE role profiles, builtin workflow presets, live provider model/quota capabilities, and offered projects (<10ms, read-only).',
+    description: 'List roles, workflows, providers and projects.',
     annotations: {
       readOnlyHint: true,
       idempotentHint: true,
@@ -96,19 +86,13 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         includeDisabledRoles: {
           type: 'boolean',
-          description: 'Include disabled role profiles in the result.',
-        },
-        include_disabled_roles: {
-          type: 'boolean',
-          description: 'Snake_case alias for includeDisabledRoles.',
         },
       },
     },
   },
   {
     name: 'board_start_run',
-    description:
-      'Create an explicit opt-in Whiteboard Requirement Run with #1 spec post and enrolled workflow roles (UUID callId idempotent, <10ms).',
+    description: 'Start or replay an opt-in run.',
     annotations: {
       readOnlyHint: false,
       idempotentHint: true,
@@ -118,10 +102,9 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
       type: 'object',
       required: ['title', 'requirement'],
       properties: {
-        title: { type: 'string', description: 'Short requirement title.' },
+        title: { type: 'string' },
         requirement: {
           type: 'string',
-          description: 'Requirement brief written as post #1 (kind: spec).',
         },
         project: {
           type: 'string',
@@ -129,35 +112,27 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         presetId: {
           type: 'string',
-          description: 'Workflow preset ID (e.g. full-delivery, parallel-feature, quick-fix).',
         },
-        preset_id: { type: 'string' },
         rolesOverride: {
           type: 'object',
           description: 'Per-role overrides (client, model, enabled, codexLaunchMode, workspaceMode).',
         },
-        roles_override: { type: 'object' },
         bindCallerAs: {
           type: ['string', 'null'],
           description: 'Role ID to bind the calling session as (sets last_pulled_seq = 1), or null.',
         },
-        bind_caller_as: { type: ['string', 'null'] },
         bindCallerExecutionMode: { type: 'string', enum: ['host', 'external'] },
         bindCallerModelSource: { type: ['string', 'null'], enum: ['explicit', 'host_hook', 'host_transcript', 'host_auto', 'host_unreported', null] },
         originSurface: { type: 'string' },
-        origin_surface: { type: 'string' },
         parentRunId: { type: ['string', 'null'] },
-        parent_run_id: { type: ['string', 'null'] },
         attachments: { type: 'array', items: { type: 'object' } },
-        callId: { type: 'string', description: 'UUID idempotency key.' },
-        call_id: { type: 'string' },
+        callId: { type: 'string' },
       },
     },
   },
   {
     name: 'board_list_runs',
-    description:
-      'List Whiteboard Runs filtered by project, status, or caller participation (<10ms, read-only).',
+    description: 'List filtered runs.',
     annotations: {
       readOnlyHint: true,
       idempotentHint: true,
@@ -166,24 +141,21 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        project: { type: 'string', description: 'Filter by projectId or workspace path.' },
+        project: { type: 'string' },
         status: {
           type: 'string',
           enum: ['active', 'running', 'waiting_decision', 'paused', 'completed', 'archived'],
         },
         onlyMine: {
           type: 'boolean',
-          description: 'Return only runs where caller participantKey is enrolled.',
         },
-        only_mine: { type: 'boolean' },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
       },
     },
   },
   {
     name: 'board_read',
-    description:
-      'Pull unread or specific board posts on demand, applying lazy expiry, supersede folding, and dead-chain pruning, and advancing last_pulled_seq (<10ms).',
+    description: 'Pull unread or selected posts.',
     annotations: {
       readOnlyHint: false,
       idempotentHint: false,
@@ -196,7 +168,6 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: 'string',
           description: 'Optional if caller is bound to exactly 1 active run.',
         },
-        run_id: { type: 'string' },
         since: {
           type: 'integer',
           minimum: 0,
@@ -205,7 +176,6 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
         seqs: {
           type: 'array',
           items: { type: 'integer', minimum: 1 },
-          description: 'Point-pull specific post sequence numbers.',
         },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
       },
@@ -213,8 +183,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'board_post',
-    description:
-      'Post a deliverable, note, or status update to the board. Enforces Pre-[done] Unread Pull Guard, Disabled Role Guard, status auto-supersede, and Parallel Stage Join Barrier (UUID callId idempotent, <10ms).',
+    description: 'Post or supersede; done/approved require unread review.',
     annotations: {
       readOnlyHint: false,
       idempotentHint: true,
@@ -225,8 +194,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['text'],
       properties: {
         runId: { type: 'string' },
-        run_id: { type: 'string' },
-        text: { type: 'string', description: 'Concise markdown post body; cite earlier posts as #seq.' },
+        text: { type: 'string' },
         summary: { type: 'string', description: 'Short human-readable brief for the group chat.' },
         sessionTitle: { type: 'string' },
         swarmPlan: { type: 'object', required: ['goal', 'groups'], properties: {
@@ -243,47 +211,36 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: 'string',
           enum: ['done', 'approved', 'changes-requested', 'blocked'],
         },
-        status_tag: {
-          type: 'string',
-          enum: ['done', 'approved', 'changes-requested', 'blocked'],
-        },
         mentions: { type: 'array', items: { type: 'string' } },
         waitFor: { type: 'array', items: { type: 'string' }, description: 'Swarm coordinator: dispatched roles whose completions should wake you together.' },
         replyTo: { type: 'integer', minimum: 1 },
-        reply_to: { type: 'integer', minimum: 1 },
         supersedes: {
           type: 'integer',
           minimum: 1,
           description: 'Sequence number of an already-pulled post that this post supersedes.',
         },
         ttlMs: { type: 'integer', minimum: 1000 },
-        ttl_ms: { type: 'integer', minimum: 1000 },
         expireAfterCurrentStage: { type: 'boolean' },
-        expire_after_current_stage: { type: 'boolean' },
         expectedStageEpoch: {
           type: 'integer',
           minimum: 1,
           description: "Required when statusTag is set ('done' | 'approved' | 'changes-requested' | 'blocked'): optimistic stageEpoch from board_read.",
         },
-        expected_stage_epoch: { type: 'integer', minimum: 1 },
         pullAckToken: {
           type: 'string',
           description: 'Token returned by UNREAD_BOARD_UPDATES or board_read confirming unread posts were inspected.',
         },
-        pull_ack_token: { type: 'string' },
         attachments: { type: 'array', items: { type: 'object' } },
         callId: {
           type: 'string',
           description: "UUID idempotency key (required when statusTag is 'done' or 'approved').",
         },
-        call_id: { type: 'string' },
       },
     },
   },
   {
     name: 'board_ask_user',
-    description:
-      'Surface a structured 1-click Decision Card on the Whiteboard UI and HUD Notch/Dock, transitioning run status to waiting_decision (UUID callId idempotent, <10ms).',
+    description: 'Open a user decision.',
     annotations: {
       readOnlyHint: false,
       idempotentHint: true,
@@ -294,10 +251,8 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['question', 'whyAsking', 'options'],
       properties: {
         runId: { type: 'string' },
-        run_id: { type: 'string' },
-        question: { type: 'string', description: 'Clear decision question.' },
-        whyAsking: { type: 'string', description: 'Why user input is required now.' },
-        why_asking: { type: 'string' },
+        question: { type: 'string' },
+        whyAsking: { type: 'string' },
         options: {
           type: 'array',
           minItems: 1,
@@ -313,23 +268,19 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
           },
         },
         multiSelect: { type: 'boolean' },
-        multi_select: { type: 'boolean' },
         freeformAllowed: { type: 'boolean' },
-        freeform_allowed: { type: 'boolean' },
         category: {
           type: 'string',
           enum: ['ambiguity'],
           description: 'Decision category (agents may only request ambiguity; workflow gates are engine-managed).',
         },
-        callId: { type: 'string', description: 'UUID idempotency key.' },
-        call_id: { type: 'string' },
+        callId: { type: 'string' },
       },
     },
   },
   {
     name: 'board_edit',
-    description:
-      'Edit an existing board post in-place iff no targeted role has pulled past seq yet; otherwise returns ALREADY_PULLED instructing board_post(..., supersedes: seq) (<10ms).',
+    description: 'Edit before target reads.',
     annotations: {
       readOnlyHint: false,
       idempotentHint: true,
@@ -340,20 +291,17 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['seq', 'text'],
       properties: {
         runId: { type: 'string' },
-        run_id: { type: 'string' },
         seq: { type: 'integer', minimum: 1 },
         text: { type: 'string' },
         mentions: { type: 'array', items: { type: 'string' } },
         summary: { type: ['string', 'null'], description: 'Replacement brief. Editing without a brief clears the previous one.' },
         callId: { type: 'string' },
-        call_id: { type: 'string' },
       },
     },
   },
   {
     name: 'board_retract',
-    description:
-      'Retract an existing board post in-place iff no targeted role has pulled past seq yet; otherwise returns ALREADY_PULLED (<10ms).',
+    description: 'Retract before target reads.',
     annotations: {
       readOnlyHint: false,
       idempotentHint: true,
@@ -365,10 +313,8 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['seq'],
       properties: {
         runId: { type: 'string' },
-        run_id: { type: 'string' },
         seq: { type: 'integer', minimum: 1 },
         callId: { type: 'string' },
-        call_id: { type: 'string' },
       },
     },
   },
@@ -612,6 +558,7 @@ export class WhiteboardMcpServer {
       case 'board_read': {
         const req: BoardReadRequest = {
           runId: asOptionalString(rawArgs.runId ?? rawArgs.run_id),
+          relevantOnly: asOptionalBoolean(rawArgs.relevantOnly),
           since: asOptionalInt(rawArgs.since),
           seqs: asOptionalIntArray(rawArgs.seqs),
           limit: asOptionalInt(rawArgs.limit),

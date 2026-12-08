@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { it } from 'node:test';
 import { BoardEngine } from '../src/engine.js';
 import { InMemoryDoorbellTransport } from '../src/doorbell.js';
@@ -117,26 +116,6 @@ it('ignores a delivery acknowledgement arriving after archive', async () => {
   } finally { engine.close(); }
 });
 
-it('migrates legacy runs and preserves their workspace and workflow snapshot across reopen', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'whiteboard-legacy-'));
-  const dbPath = path.join(dir,'board.sqlite');
-  let engine = new BoardEngine({dbPath,offeredProjects:[]});
-  try {
-    const run = engine.startRun({title:'Legacy',requirement:'Do it',project:'E:\\legacy',presetId:'quick-fix'}).run;
-    const preset = engine.getRunDetail(run.runId)!.preset;
-    engine.close();
-    const db = new DatabaseSync(dbPath);
-    db.exec(`DROP TABLE board_workspaces; DELETE FROM board_meta WHERE key='workspaces_seeded';
-      ALTER TABLE board_runs DROP COLUMN pinned; ALTER TABLE board_runs DROP COLUMN unread;
-      ALTER TABLE board_runs DROP COLUMN pre_archive_status; ALTER TABLE board_runs DROP COLUMN workflow_snapshot_json;`);
-    db.close();
-    engine = new BoardEngine({dbPath,offeredProjects:[]});
-    assert.equal(engine.getRunDetail(run.runId)?.run.pinned,false);
-    assert.deepEqual(engine.getRunDetail(run.runId)?.preset,preset);
-    assert.equal(engine.listWorkflows().offeredProjects.find(p=>p.projectId===run.projectId)?.workspaceCwd,run.workspaceCwd);
-  } finally { engine.close(); rmSync(dir,{recursive:true,force:true}); }
-});
-
 it('populates RunSummaryCard.workingRoleIds strictly from working or spawning members', () => {
   const engine = new BoardEngine({ transport: null });
   try {
@@ -163,5 +142,38 @@ it('populates RunSummaryCard.workingRoleIds strictly from working or spawning me
     assert.deepEqual(card.workingRoleIds, []);
   } finally {
     engine.close();
+  }
+});
+
+it('reads a stable board under a WAL writer and invalidates cached views on commit and TTL', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'whiteboard-views-'));
+  const dbPath = path.join(dir, 'board.sqlite');
+  let now = 1_000;
+  const options = { dbPath, now: () => now, transport: null };
+  const writer = new BoardEngine(options);
+  const reader = new BoardEngine(options);
+  try {
+    const { run: { runId } } = writer.startRun({ requirement: 'spec', presetId: 'swarm-auto' });
+    const read = () => reader.read({runId, asRoleId: 'backend', relevantOnly:true});
+    read();
+    writer.post({runId, asRoleId:'frontend', text:'private', mentions:['reviewer']});
+    writer.store.withWriteTransaction(() => {
+      assert.equal(read().posts.length, 0);
+      assert.equal(reader.getSnapshotWithRevision(runId).runs[0].summaryNote, 'private');
+      writer.post({runId, asRoleId:'frontend', text:'temporary', mentions:['backend'], ttlMs:50});
+      assert.equal(read().posts.length, 0);
+    });
+    assert.deepEqual(read().posts.map(p => p.body), ['temporary']);
+    assert.deepEqual(reader.store.getMember(runId, 'backend')!.pointPulledSeqs,[3]);
+    assert.equal(reader.listRuns().runs[0].summaryNote, 'temporary');
+    assert.equal(reader.getSnapshotWithRevision(runId).runs[0].summaryNote, 'temporary');
+    now += 50;
+    assert.equal(reader.getSnapshotWithRevision(runId).runs[0].summaryNote, 'private');
+    assert.equal(reader.listRuns().runs[0].summaryNote, 'private');
+    assert.equal(reader.read({runId, asRoleId:'backend', seqs:[2]}).posts[0].body, 'private');
+  } finally {
+    reader.close();
+    writer.close();
+    rmSync(dir, {recursive:true, force:true});
   }
 });

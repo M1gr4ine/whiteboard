@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowRight,
@@ -60,7 +60,7 @@ export interface BriefMessageRowProps {
   onOpenInBoard?: (seq: number) => void;
 }
 
-export function BriefMessageRow({
+function BriefMessageRowInner({
   post,
   runDetail,
   roles,
@@ -813,3 +813,46 @@ export function BriefMessageRow({
     </motion.article>
   );
 }
+
+function areBriefMessageRowPropsEqual(
+  prev: BriefMessageRowProps,
+  next: BriefMessageRowProps,
+): boolean {
+  if (
+    prev.post !== next.post ||
+    prev.roles !== next.roles ||
+    prev.userAvatarUrl !== next.userAvatarUrl ||
+    prev.isLatestByAuthor !== next.isLatestByAuthor ||
+    prev.undoDeadlineMs !== next.undoDeadlineMs ||
+    prev.isSwept !== next.isSwept ||
+    (next.isSwept && prev.sweepTick !== next.sweepTick) ||
+    prev.isLight !== next.isLight ||
+    prev.reducedMotion !== next.reducedMotion ||
+    prev.onEditPost !== next.onEditPost ||
+    prev.onRetractPost !== next.onRetractPost ||
+    prev.onUndoRetract !== next.onUndoRetract ||
+    prev.onRequestSupersede !== next.onRequestSupersede ||
+    prev.onAnswerDecision !== next.onAnswerDecision ||
+    prev.onOpenInBoard !== next.onOpenInBoard
+  ) {
+    return false;
+  }
+  if (prev.runDetail === next.runDetail) {
+    return true;
+  }
+  // Historical rows (`!isLatestByAuthor`) only read `runDetail.members` (pull horizon & speaker)
+  // and `runDetail.run.runId` (attachment key); new post appends never invalidate them.
+  if (
+    !next.isLatestByAuthor &&
+    prev.runDetail.members === next.runDetail.members &&
+    prev.runDetail.run.runId === next.runDetail.run.runId
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export const BriefMessageRow = memo(
+  BriefMessageRowInner,
+  areBriefMessageRowPropsEqual,
+);

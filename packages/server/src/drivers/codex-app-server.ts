@@ -152,6 +152,8 @@ export class CodexAppServerDriver implements AgentDriver {
   readonly client = 'codex' as const;
   private connection?: Promise<StdioRpc>;
   private rpc?: StdioRpc;
+  private readonly modelLists = new WeakMap<StdioRpc, Promise<Model[]>>();
+  private readonly readiness = new WeakMap<StdioRpc, Promise<void>>();
   private readonly loaded = new Map<string, { cwd: string; model: string }>();
   private readonly loading = new Map<string, Promise<void>>();
   private readonly turns = new Map<string, TurnState>();
@@ -308,6 +310,15 @@ export class CodexAppServerDriver implements AgentDriver {
 
   private async models(): Promise<Model[]> {
     const rpc = await this.connect();
+    let pending = this.modelLists.get(rpc);
+    if (!pending) {
+      pending = this.fetchModels(rpc).catch(error => { this.modelLists.delete(rpc); throw error; });
+      this.modelLists.set(rpc, pending);
+    }
+    return pending;
+  }
+
+  private async fetchModels(rpc: StdioRpc): Promise<Model[]> {
     const models: Model[] = [];
     let cursor: string | null = null;
     do {
@@ -349,10 +360,15 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   private async checkReadiness(rpc: StdioRpc): Promise<void> {
-    if (process.platform === 'win32') {
-      const readiness = await rpc.request<{ status: string }>('windowsSandbox/readiness', {});
-      if (readiness.status !== 'ready') throw new Error(`Codex Windows sandbox unavailable: ${readiness.status}`);
+    if (process.platform !== 'win32') return;
+    let pending = this.readiness.get(rpc);
+    if (!pending) {
+      pending = rpc.request<{ status: string }>('windowsSandbox/readiness', {}).then(result => {
+        if (result.status !== 'ready') throw new Error(`Codex Windows sandbox unavailable: ${result.status}`);
+      }).catch(error => { this.readiness.delete(rpc); throw error; });
+      this.readiness.set(rpc, pending);
     }
+    return pending;
   }
 
   async readUsage(): Promise<[PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]> {
