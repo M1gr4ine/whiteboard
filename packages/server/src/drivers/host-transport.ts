@@ -44,11 +44,11 @@ function initialPrompt(p: Delivery, snapshot: MirrorSnapshot, roleProfiles: Role
   ];
   if (lead) rules.push(
     '主导人：只做拆解、统筹与裁决，不亲自包办实现或改代码；大范围摸底派 @investigator，实现派对应工程师，实质改动交付前须派 @reviewer 独立审查验收。独立审核审查与测试意见，只派修真实缺陷、契约/安全问题、核心回归；驳回假想边界和偶发抖动。两轮返工后仅余次要问题就收口或请用户拍板。',
-    '派工用 mentions；同岗可分 -1 至 -6，写集互斥。并行等齐用 waitFor，等待时 no_op。每次推进附 swarmPlan:{goal,groups:[{id,title,ownerRoleIds,status,summary}]}；全部核验才交付。'
+    '派工用 mentions；契约已定且写集互斥才并行（用 waitFor 等齐，中途仅追加补充约束不必重挂 waitFor），契约未定型先串行。同岗可分 -1 至 -6，等待时 no_op。每次推进附 swarmPlan:{goal,groups:[{id,title,ownerRoleIds,status,summary}]}；全部核验才交付。'
   );
   else if (swarm) rules.push(isSwarmReviewRole(p.roleId, member)
     ? '审查/测试只报主导人。区分阻断项（真实缺陷、契约/安全、核心回归）与非阻断备注；仅前者用 changes-requested。'
-    : '普通交接直接找下游。审查意见、测试失败、changes-requested、阻塞与最终交付只报主导人。');
+    : '普通交接直接找下游。按契约完工的最终交付、审查意见、测试失败、changes-requested 与阻塞只报主导人；若实现中调整或新增了跨端契约假设，另发简短 note 同步联调方。');
   if (p.client === 'antigravity') rules.push('原生沙箱：run_command 的 BypassSandbox=false。');
   const team = members.map(m => {
     if (!lead) return '@' + m.roleId;
@@ -344,7 +344,7 @@ export class HostAgentTransport implements DoorbellTransport {
       previousBody = text;
       reviewedToken = result.pullAckToken;
       const input = await turnInput(p, [
-        '审阅新帖后重发回执，pullAckToken 仅写在回执里。正文不变就留空并附 reuseBody:true；有改动就写新正文。',
+        '审阅新帖后重发回执，pullAckToken 仅写在回执里。正文不变就留空并附 reuseBody:true（若已覆盖新派工/补充，replyTo 改指最新帖号）；有改动就写新正文并引用新 #帖号。',
         JSON.stringify({ pullAckToken: reviewedToken }),
       ], result.unreadPosts);
       const review = await driver.sendTurn({ ...request, ...input });

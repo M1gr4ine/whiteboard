@@ -411,6 +411,7 @@ test('Swarm initial prompts instruct coordinator to triage/veto review feedback 
     presetId: 'swarm-auto',
     rolesOverride: {
       'tech-lead': { client: 'codex', model: 'mock' },
+      backend: { client: 'codex', model: 'mock' },
       reviewer: { client: 'codex', model: 'mock', sandboxMode: 'read-only' },
     },
   }).run.runId;
@@ -418,14 +419,20 @@ test('Swarm initial prompts instruct coordinator to triage/veto review feedback 
   const leadPrompt = driver.turns[0].request.prompt;
   assert.match(leadPrompt, /独立审核/);
   assert.match(leadPrompt, /驳回假想边界/);
+  assert.match(leadPrompt, /契约已定且写集互斥才并行/);
+  assert.match(leadPrompt, /不必重挂 waitFor/);
 
-  driver.turns[0].finish(output('@reviewer 请审查交付结果', { action: 'post', kind: 'note', mentions: ['@reviewer'] }));
-  await waitUntil(() => driver.turns.length === 2);
-  const reviewerPrompt = driver.turns[1].request.prompt;
+  driver.turns[0].finish(output('@backend @reviewer 派工与审查', { action: 'post', kind: 'note', mentions: ['@backend', '@reviewer'] }));
+  await waitUntil(() => driver.turns.length === 3);
+  const byPrompt = (pattern: RegExp) => driver.turns.slice(1).find(turn => pattern.test(turn.request.prompt))?.request.prompt ?? '';
+  const reviewerPrompt = byPrompt(/岗位 @reviewer/);
+  const backendPrompt = byPrompt(/岗位 @backend/);
   assert.match(reviewerPrompt, /审查\/测试只报主导人/);
   assert.match(reviewerPrompt, /主导人 @tech-lead/);
   assert.match(reviewerPrompt, /阻断项/);
   assert.match(reviewerPrompt, /非阻断备注/);
+  assert.match(backendPrompt, /跨端契约假设/);
+  assert.match(backendPrompt, /简短 note 同步联调方/);
   assert.deepEqual(errors, []);
 });
 

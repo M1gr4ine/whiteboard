@@ -216,3 +216,44 @@ test('breaking a persisted wave recovers a recorded result missing from the coor
   assert.equal(wakes.length, before + 1);
   assert.deepEqual(wakes.at(-1)!.triggerSeqs, [early.post.seq, interruption.post.seq]);
 });
+
+test('replying to main dispatch while citing a pulled addendum fulfills waitFor without hex false positives', t => {
+  const { runId, engine, transport, idle, post, waves, lead } = swarm(t);
+  idle(lead);
+  const main = post(lead, { mentions: ['backend', 'frontend'], waitFor: ['backend', 'frontend'], text: 'main spec' });
+  engine.read({ runId, asRoleId: 'backend' });
+  engine.read({ runId, asRoleId: 'frontend' });
+  post('user', { mentions: [lead], text: 'use fixed RMB rate' });
+  const addendum = post(lead, { mentions: ['backend', 'frontend'], waitFor: ['backend', 'frontend'], text: 'add RMB label' });
+  const before = transport.deliveries.filter(d => d.roleId === lead).length;
+
+  // Guard delivers addendum; hex token containing the seq digit must not satisfy the wave on an old replyTo.
+  const feGuard = engine.post({ runId, asRoleId: 'frontend', text: `done #${main.post.seq} color #${addendum.post.seq}a7b8c`,
+    replyTo: main.post.seq, statusTag: 'done', expectedStageEpoch: 1, callId: 'fe-guard' });
+  assert.ok(!feGuard.posted && feGuard.code === 'UNREAD_BOARD_UPDATES');
+  const hexOnly = engine.post({ runId, asRoleId: 'frontend', text: `done #${main.post.seq} color #${addendum.post.seq}a7b8c`,
+    replyTo: main.post.seq, statusTag: 'done', expectedStageEpoch: 1, callId: 'fe-hex', pullAckToken: feGuard.pullAckToken });
+  assert.ok(hexOnly.posted);
+  assert.equal(engine.store.db.prepare('SELECT completion_seq FROM board_swarm_wait WHERE run_id=? AND role_id=?')
+    .get(runId, 'frontend')!.completion_seq, null);
+
+  // Explicit citation in body/summary satisfies the pulled addendum even when replyTo still points to main.
+  const feDone = engine.post({ runId, asRoleId: 'frontend', text: `Finished #${main.post.seq} and #${addendum.post.seq}`,
+    summary: `已完成 #${main.post.seq} 与 #${addendum.post.seq} 交付`,
+    replyTo: main.post.seq, statusTag: 'done', expectedStageEpoch: 1, callId: 'fe-done' });
+  assert.ok(feDone.posted);
+  assert.equal(engine.store.db.prepare('SELECT completion_seq FROM board_swarm_wait WHERE run_id=? AND role_id=?')
+    .get(runId, 'frontend')!.completion_seq, feDone.post.seq);
+  assert.equal(waves(), 2);
+
+  // Backend finishes via summary citation while replying to main; wave releases with both completions.
+  engine.read({ runId, asRoleId: 'backend' });
+  const beDone = engine.post({ runId, asRoleId: 'backend', text: 'Backend complete',
+    summary: `覆盖 #${addendum.post.seq} 汇率要求`,
+    replyTo: main.post.seq, statusTag: 'done', expectedStageEpoch: 1, callId: 'be-done' });
+  assert.ok(beDone.posted);
+  assert.equal(waves(), 0);
+  const wakes = transport.deliveries.filter(d => d.roleId === lead);
+  assert.equal(wakes.length, before + 1);
+  assert.deepEqual(wakes.at(-1)!.triggerSeqs, [hexOnly.post.seq, feDone.post.seq, beDone.post.seq]);
+});

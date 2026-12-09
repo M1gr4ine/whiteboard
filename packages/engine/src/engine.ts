@@ -3757,12 +3757,13 @@ export class BoardEngine {
     if (!wave) return;
     const dispatchSeq = Number(wave.dispatch_seq);
     if (!hasMemberPulledSeq(member, dispatchSeq)) return 'held';
-    if (post.replyToSeq !== null) {
-      if (post.replyToSeq !== dispatchSeq) return 'held';
-    } else {
-      const refs = Array.from(post.body.matchAll(/#([0-9]+)/g), match => Number(match[1]));
-      if (!refs.includes(dispatchSeq) && refs.some(ref => ref > 0 && ref < dispatchSeq)) return 'held';
-    }
+    const refs = Array.from(
+      `${post.body}\n${post.summary ?? ''}`.matchAll(/(?<![0-9A-Za-z_])#([0-9]+)(?![0-9A-Za-z_])/g),
+      match => Number(match[1]),
+    );
+    const citesCurrent = post.replyToSeq === dispatchSeq || refs.includes(dispatchSeq);
+    const citesOther = post.replyToSeq !== null || refs.some(ref => ref > 0 && ref < dispatchSeq);
+    if (!citesCurrent && citesOther) return 'held';
     this.store.prepare(`UPDATE board_swarm_wait SET completion_seq=COALESCE(completion_seq,?)
       WHERE run_id=? AND role_id=? AND dispatch_seq=?`).run(seq, runId, authorRole, dispatchSeq);
     // Persist the coordinator subscription even on a peer handoff. A transition can clear the wave.

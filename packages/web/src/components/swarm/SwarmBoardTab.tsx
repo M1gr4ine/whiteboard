@@ -561,7 +561,10 @@ export function SwarmBoardTab({
       return { text: '[目标]', color: 'var(--md-sys-color-primary)' };
     }
     if (post.kind === 'decision') {
-      const resolved = Boolean(post.decision?.resolution);
+      if (!post.decision) {
+        return { text: '[决策]', color: 'var(--md-sys-color-primary)' };
+      }
+      const resolved = Boolean(post.decision.resolution);
       return {
         text: resolved ? '[已拍板]' : '[待决策]',
         color: resolved
