@@ -271,7 +271,7 @@ export class AcpDriver implements AgentDriver {
       let timer: NodeJS.Timeout | undefined;
       try {
         const result = await Promise.race([
-          rpc.request<InitializeResult>('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'whiteboard', version: '0.2.0' } }),
+          rpc.request<InitializeResult>('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'whiteboard', version: '0.2.1' } }),
           new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('ACP initialize timed out')), 25000); timer.unref(); }),
         ]);
         if (result.protocolVersion !== 1) throw new Error(`Unsupported ACP protocol version: ${result.protocolVersion}`);

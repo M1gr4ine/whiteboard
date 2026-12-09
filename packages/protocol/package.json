@@ -1,6 +1,6 @@
 {
   "name": "@whiteboard/protocol",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Shared TypeScript domain types, RPC contracts, and workflow defaults for Whiteboard",
   "main": "./dist/index.js",
