@@ -5,9 +5,11 @@ import { answerDecision } from '../src/decision.js';
 import { analyzeSupersedeChains } from '../src/timeliness.js';
 import { computeJoinBarrierState, computeStagesProgress } from '../src/workflow.js';
 import type { BoardDecisionSpec } from '@whiteboard/protocol';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 function setup(presetId = 'quick-fix') {
   const engine = new BoardEngine({ dbPath: ':memory:', platform: 'win32', autoSeedIfEmpty: false });
+  installLegacyPresets(engine);
   const { run } = engine.startRun({ title: 'Decision tests', requirement: 'Validate decisions', presetId }, undefined);
   return { engine, runId: run.runId };
 }

@@ -6,6 +6,7 @@ import {
   type DoorbellTransport,
   type SpawnResult,
 } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 class ControlledTransport implements DoorbellTransport {
   calls: DoorbellDeliveryPayload[] = [];
@@ -23,6 +24,7 @@ function fixture() {
   let now = 1000;
   const transport = new ControlledTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport, now: () => now });
+  installLegacyPresets(engine);
   const { run } = engine.startRun(
     { title: 'outbox', requirement: 'outbox test', presetId: 'quick-fix', bindCallerAs: 'backend' },
     { participantKey: 'codex:test', roleId: 'backend', client: 'codex' },

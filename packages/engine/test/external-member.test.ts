@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BoardPostRequest } from '@whiteboard/protocol';
 import { BoardEngine, InMemoryDoorbellTransport } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 const caller = { client: 'codex' as const, participantKey: 'codex:original-thread' };
 const externalStart = {
@@ -204,6 +205,7 @@ test('clones of an external coordinator spawn on the host; pause, rehydrate and 
 
 test('start receipts replay with explicit host mode but cannot be reused for an external binding', t => {
   const engine = new BoardEngine();
+  installLegacyPresets(engine);
   t.after(() => engine.close());
   const request = { presetId: 'quick-fix', bindCallerAs: 'backend', requirement: 'test', callId: 'legacy-call' };
   const original = engine.startRun(request, caller);
@@ -221,6 +223,7 @@ test('start receipts replay with explicit host mode but cannot be reused for an 
 
 test('a Pipeline stage handoff remains visible to an external owner until the transition is pulled', t => {
   const engine = new BoardEngine({ transport: null });
+  installLegacyPresets(engine);
   t.after(() => engine.close());
   const { run: { runId } } = engine.startRun({ ...externalStart, presetId: 'quick-fix', bindCallerAs: 'reviewer' }, caller);
   engine.read({ runId, asRoleId: 'backend' });

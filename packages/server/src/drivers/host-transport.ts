@@ -1,6 +1,6 @@
 import { setImmediate as nextEventLoop } from 'node:timers/promises';
 import { isPostAddressedToRole, isSwarmReviewRole, type BoardEngine, type DoorbellDeliveryPayload as Delivery, type DoorbellTransport, type DeliveryResult } from '@whiteboard/engine';
-import { DEFAULT_ROLE_PROFILES, type BoardPost, type ClientKind, type ProviderCapability, type RecoverRunResponse, type RoleProfile } from '@whiteboard/protocol';
+import { DEFAULT_ROLE_PROFILES, resolveSwarmStyle, type BoardPost, type ClientKind, type ProviderCapability, type RecoverRunResponse, type RoleProfile } from '@whiteboard/protocol';
 import { resolveDriverAttachments } from '../attachments.js';
 import { LiveActivityHub } from './live-activity.js';
 import { renderBoardPost, WorkspaceBoardMirror, type MirrorSnapshot } from './mirror.js';
@@ -37,30 +37,63 @@ function initialPrompt(p: Delivery, snapshot: MirrorSnapshot, roleProfiles: Role
   const profile = profiles.get(member.templateRoleId ?? p.roleId);
   const coordinator = preset.coordinatorRoleId ?? members[0]?.roleId;
   const swarm = preset.mode === 'swarm';
+  const capability = resolveSwarmStyle(preset) === 'capability';
   const lead = swarm && coordinator === p.roleId;
   const rules = [
     '引用 #帖号，末尾 whiteboard-receipt 围栏：{"action":"post","kind":"deliverable","statusTag":"done"}。完成才 done，审查通过 approved；交接 kind=note，mentions 只列接手人。长帖 summary≤280字，可带 replyTo。',
     '等待用 {"action":"no_op"}，不轮询。用户拍板用 action=ask_user，附 question、whyAsking、options:[{id,label}]。',
   ];
-  if (lead) rules.push(
-    '主导人：只做拆解、统筹与裁决，不亲自包办实现或改代码；大范围摸底派 @investigator，实现派对应工程师，实质改动交付前须派 @reviewer 独立审查验收。独立审核审查与测试意见，只派修真实缺陷、契约/安全问题、核心回归；驳回假想边界和偶发抖动。两轮返工后仅余次要问题就收口或请用户拍板。',
-    '派工用 mentions；契约已定且写集互斥才并行（用 waitFor 等齐，中途仅追加补充约束不必重挂 waitFor），契约未定型先串行。同岗可分 -1 至 -6，等待时 no_op。每次推进附 swarmPlan:{goal,groups:[{id,title,ownerRoleIds,status,summary}]}；全部核验才交付。'
-  );
-  else if (swarm) rules.push(isSwarmReviewRole(p.roleId, member)
-    ? '审查/测试只报主导人。区分阻断项（真实缺陷、契约/安全、核心回归）与非阻断备注；仅前者用 changes-requested。'
-    : '普通交接直接找下游。按契约完工的最终交付、审查意见、测试失败、changes-requested 与阻塞只报主导人；若实现中调整或新增了跨端契约假设，另发简短 note 同步联调方。');
+  if (lead) {
+    if (capability) {
+      rules.push(
+        '主导人：团队成员按模型区分。按任务性质匹配成员的模型与擅长派工；只读成员用于调研与审查。小而明确的改动可亲自完成，或克隆自己的实例去做；实质或高风险改动交付前须指派一位非作者成员独立审查。自行裁决审查与测试意见：只派修真实缺陷、契约/安全问题、核心回归；两轮返工后仅余次要问题就收口或请用户拍板。',
+        '派工用 mentions，帖子正文就是任务说明（目标、范围、验收、点对点交接链如调研→实现→审查⇄实现，让成员直接交接协作而非每步都经你中转；审查者可直接 @ 实现者返工，系统会抄送你）。契约已定且写集互斥才并行（用 waitFor 等齐），否则串行。同一成员可分 -1 至 -6 个并行实例（同模型）。等待时 no_op。每次推进附 swarmPlan:{goal,groups:[{id,title,ownerRoleIds,status,summary}]}；全部核验后才交付。',
+      );
+    } else {
+      rules.push(
+        '主导人：只做拆解、统筹与裁决，不亲自包办实现或改代码；大范围摸底派 @investigator，实现派对应工程师，实质改动交付前须派 @reviewer 独立审查验收。独立审核审查与测试意见，只派修真实缺陷、契约/安全问题、核心回归；驳回假想边界和偶发抖动。两轮返工后仅余次要问题就收口或请用户拍板。',
+        '派工用 mentions；契约已定且写集互斥才并行（用 waitFor 等齐，中途仅追加补充约束不必重挂 waitFor），契约未定型先串行。同岗可分 -1 至 -6，等待时 no_op。每次推进附 swarmPlan:{goal,groups:[{id,title,ownerRoleIds,status,summary}]}；全部核验才交付。',
+      );
+    }
+  } else if (swarm) {
+    if (capability) {
+      rules.push('帖子正文就是你的任务说明。把 @ 当作唤醒门铃，仅 @ 下一位接手同伴（引用前帖用 #帖号），日常交接与讨论勿顺带 @ 主导人；审查结论可直接 @ 被审者，approved / changes-requested / blocked 会自动抄送主导人；最终交付与阻塞找主导人。同一问题返工或复测最多两轮，未解决即停手并只报主导人裁决，避免反复拉锯。');
+      if ((member.effectiveSandboxMode ?? profile?.sandboxMode ?? p.sandboxMode) === 'read-only') {
+        rules.push('你是只读成员：只做调研与审查，不改文件。');
+      }
+    } else {
+      rules.push(isSwarmReviewRole(p.roleId, member)
+        ? '审查/测试只报主导人。区分阻断项（真实缺陷、契约/安全、核心回归）与非阻断备注；仅前者用 changes-requested。'
+        : '普通交接直接找下游。按契约完工的最终交付、审查意见、测试失败、changes-requested 与阻塞只报主导人；若实现中调整或新增了跨端契约假设，另发简短 note 同步联调方。');
+    }
+  }
   if (p.client === 'antigravity') rules.push('原生沙箱：run_command 的 BypassSandbox=false。');
+  const memberModel = (m: typeof member, role?: RoleProfile) =>
+    m.effectiveModel || role?.model || `${m.effectiveClient}默认`;
   const team = members.map(m => {
-    if (!lead) return '@' + m.roleId;
     const role = profiles.get(m.templateRoleId ?? m.roleId);
+    if (capability) {
+      const model = memberModel(m, role);
+      if (!lead) return `@${m.roleId}（${model}）`;
+      const access = (m.effectiveSandboxMode ?? role?.sandboxMode) === 'read-only' ? '只读' : '可写';
+      const status = m.materialization === 'standby' ? '待命' : m.sessionState;
+      const groups = (run.swarmPlan?.groups ?? [])
+        .filter(g => g.status !== 'done' && g.ownerRoleIds.some(id => id.replace(/^@/, '') === m.roleId))
+        .map(g => g.title);
+      const doing = groups.length ? `· 在做：${groups.join('、')}` : '';
+      return `@${m.roleId} ${model} · 擅长：${role?.responsibilities ?? m.roleId}（${access}/${status}）${doing}`;
+    }
+    if (!lead) return '@' + m.roleId;
     const builtin = DEFAULT_ROLE_PROFILES.find(r => r.roleId === role?.roleId);
     const remit = role?.responsibilities === builtin?.responsibilities ? role?.title : role?.responsibilities;
     const access = (m.effectiveSandboxMode ?? role?.sandboxMode) === 'read-only' ? '只读' : '可写';
     return `@${m.roleId} ${remit ?? m.roleId}（${access}/${m.materialization === 'standby' ? '待命' : m.sessionState}）`;
   }).join(lead ? '\n' : ' ');
   const stage = preset.stages.find(s => s.id === run.currentStageId);
-  return [...rules, `岗位 @${p.roleId}：${lead ? profile?.title : profile?.responsibilities ?? p.roleId}。${swarm ? '主导人 @' + coordinator : stage?.description ?? ''}`,
-    `团队：${team}\n工作区：${p.workspaceCwd}\n只读镜像：${snapshot.file}`].join('\n');
+  const identity = capability
+    ? `成员 @${p.roleId}（${memberModel(member, profile)}）：擅长 ${profile?.responsibilities ?? p.roleId}。主导人 @${coordinator}`
+    : `岗位 @${p.roleId}：${lead ? profile?.title : profile?.responsibilities ?? p.roleId}。${swarm ? '主导人 @' + coordinator : stage?.description ?? ''}`;
+  return [...rules, identity, `团队：${team}\n工作区：${p.workspaceCwd}\n只读镜像：${snapshot.file}`].join('\n');
 }
 
 async function turnInput(delivery: Delivery, introduction: string[], posts: BoardPost[]) {
@@ -199,6 +232,7 @@ export class HostAgentTransport implements DoorbellTransport {
     const authors = new Map(snapshot.detail.posts.map(post => [post.seq, post.authorRole]));
     const enrolled = new Set(members.map(m => m.roleId));
     const templateByRoleId = new Map(members.map(m => [m.roleId, m.templateRoleId ?? null]));
+    const swarmStyle = resolveSwarmStyle(preset);
     // A coordinator may subscribe to wave results whose original recipients are peers.
     const triggerSeqs = new Set(p.triggerSeqs);
     const sentPosts = snapshot.livePosts.filter(post => {
@@ -206,7 +240,7 @@ export class HostAgentTransport implements DoorbellTransport {
       // Pipeline handoffs can wake the next role without an explicit mention, including parallel deliverables.
       const stageHandoff = takesHandoff && post.authorRole !== p.roleId && post.stageEpoch === run.stageEpoch - 1
         && (post.seq === run.stageStartedSeq || post.statusTag === 'done' || post.statusTag === 'approved');
-      return stageHandoff || triggerSeqs.has(post.seq) || isPostAddressedToRole(post, p.roleId, coordinator, post.replyToSeq === null ? null : authors.get(post.replyToSeq), enrolled, templateByRoleId.get(post.authorRole) ?? null);
+      return stageHandoff || triggerSeqs.has(post.seq) || isPostAddressedToRole(post, p.roleId, coordinator, post.replyToSeq === null ? null : authors.get(post.replyToSeq), enrolled, templateByRoleId.get(post.authorRole) ?? null, swarmStyle);
     });
     const intro = p.isLazySpawn ? [initialPrompt(p, snapshot, this.engine.store.listRoleProfiles(true))] : [];
     if (run.titleAuto) intro.push('回执附 sessionTitle：4–16 字概括需求。');

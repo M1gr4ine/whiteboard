@@ -5,12 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { BoardEngine } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 test('expired persisted lease wakes other processes once even when the run is paused', () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'whiteboard-lease-notification-'));
   const dbPath = path.join(dir, 'board.sqlite');
   let now = 1000;
   const initial = new BoardEngine({ dbPath, now: () => now, transport: null });
+  installLegacyPresets(initial);
   const { run } = initial.startRun({ title: 'paused', requirement: 'lease', presetId: 'quick-fix',
     bindCallerAs: 'backend' }, { participantKey: 'codex:external' });
   initial.post({ runId: run.runId, text: 'persisted trigger', asRoleId: 'reviewer', mentions: [] });
@@ -55,6 +57,7 @@ test('lease acquisition and failed delivery publish refreshes', async () => {
     spawnSession() { throw new Error('unexpected spawn'); },
     enqueueDoorbell() { return new Promise<void>((_resolve, reject) => { rejectDelivery = reject; }); },
   } });
+  installLegacyPresets(engine);
   try {
     const { run } = engine.startRun({ title: 'claim', requirement: 'lease', presetId: 'quick-fix',
       bindCallerAs: 'backend' }, { participantKey: 'codex:bound' });

@@ -21,11 +21,13 @@ import {
   type PostKind,
   type PostStatus,
   type RoleProfile,
+  type RoleProfileKind,
   type RunStatus,
   type SandboxMode,
   type SessionRunState,
   type StatusTag,
   type SwarmPlan,
+  type SwarmStyle,
   type WorkflowMode,
   type WorkflowPreset,
   type WorkflowStage,
@@ -156,6 +158,7 @@ interface MemberRow {
 
 interface RoleRow {
   role_id: string;
+  kind: string | null;
   title: string;
   responsibilities: string;
   client: string;
@@ -177,6 +180,7 @@ interface PresetRow {
   description: string | null;
   builtin: number;
   mode: string | null;
+  swarm_style: string | null;
   coordinator_role_id: string | null;
   include_all_enabled_roles: number | null;
   max_autonomous_turns: number;
@@ -358,6 +362,7 @@ export function stripStoredMemberMeta(member: StoredBoardMember): BoardRunMember
 }
 
 function mapRoleRow(row: RoleRow): RoleProfile {
+  const kind: RoleProfileKind = row.kind === 'capability' ? 'capability' : 'role';
   const sandboxMode: SandboxMode =
     row.sandbox_mode === 'read-only' || row.sandbox_mode === 'workspace-write'
       ? row.sandbox_mode
@@ -366,6 +371,7 @@ function mapRoleRow(row: RoleRow): RoleProfile {
         : 'workspace-write';
   return {
     roleId: row.role_id,
+    kind,
     title: row.title,
     responsibilities: row.responsibilities,
     client: row.client as ClientKind,
@@ -384,12 +390,17 @@ function mapRoleRow(row: RoleRow): RoleProfile {
 
 function mapPresetRow(row: PresetRow): WorkflowPreset {
   const mode: WorkflowMode = row.mode === 'swarm' ? 'swarm' : 'pipeline';
+  const swarmStyle: SwarmStyle | undefined =
+    mode === 'swarm'
+      ? (row.swarm_style === 'capability' ? 'capability' : 'roles')
+      : undefined;
   return {
     presetId: row.preset_id,
     name: row.name,
     description: row.description ?? undefined,
     builtin: row.builtin !== 0,
     mode,
+    ...(swarmStyle ? { swarmStyle } : {}),
     ...(row.coordinator_role_id ? { coordinatorRoleId: row.coordinator_role_id } : {}),
     ...(row.include_all_enabled_roles ? { includeAllEnabledRoles: true } : {}),
     maxAutonomousTurns: row.max_autonomous_turns,
@@ -959,15 +970,16 @@ export class BoardStore {
   }
 
   upsertRoleProfile(profile: RoleProfile): RoleProfile {
+    const kind: RoleProfileKind = profile.kind === 'capability' ? 'capability' : 'role';
     const sandboxMode: SandboxMode =
       profile.sandboxMode ??
       (profile.roleId === 'reviewer' ? 'read-only' : 'workspace-write');
     this.prepare(
       `INSERT INTO board_role_profiles (
-           role_id, title, responsibilities, client, model, reasoning_effort,
+           role_id, kind, title, responsibilities, client, model, reasoning_effort,
            codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, accent_color,
            avatar_url, builtin
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(role_id) DO UPDATE SET
            title = excluded.title,
            responsibilities = excluded.responsibilities,
@@ -983,6 +995,7 @@ export class BoardStore {
            avatar_url = excluded.avatar_url`,
     ).run(
         profile.roleId,
+        kind,
         profile.title,
         profile.responsibilities,
         profile.client,
@@ -1022,15 +1035,19 @@ export class BoardStore {
   }
 
   saveWorkflowPreset(preset: WorkflowPreset): void {
+    const mode = preset.mode ?? 'pipeline';
+    const swarmStyle = mode === 'swarm'
+      ? (preset.swarmStyle === 'capability' ? 'capability' : 'roles')
+      : null;
     this.prepare(`INSERT INTO board_workflow_presets
-      (preset_id, name, description, builtin, mode, coordinator_role_id, include_all_enabled_roles, max_autonomous_turns, stages_json)
-      VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(preset_id) DO UPDATE SET
+      (preset_id, name, description, builtin, mode, swarm_style, coordinator_role_id, include_all_enabled_roles, max_autonomous_turns, stages_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(preset_id) DO UPDATE SET
       name=excluded.name, description=excluded.description,
-      mode=excluded.mode, coordinator_role_id=excluded.coordinator_role_id,
+      mode=excluded.mode, swarm_style=excluded.swarm_style, coordinator_role_id=excluded.coordinator_role_id,
       include_all_enabled_roles=excluded.include_all_enabled_roles,
       max_autonomous_turns=excluded.max_autonomous_turns, stages_json=excluded.stages_json`)
       .run(preset.presetId, preset.name, preset.description ?? null, Number(preset.builtin),
-        preset.mode ?? 'pipeline', preset.coordinatorRoleId ?? null,
+        mode, swarmStyle, preset.coordinatorRoleId ?? null,
         preset.includeAllEnabledRoles ? 1 : 0,
         preset.maxAutonomousTurns, JSON.stringify(preset.stages));
   }

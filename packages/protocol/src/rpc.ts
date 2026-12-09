@@ -29,12 +29,14 @@ import type {
   ProviderCapability,
   ReasoningEffort,
   RoleProfile,
+  RoleProfileKind,
   RunDetail,
   RunStatus,
   RunSummaryCard,
   SandboxMode,
   StandaloneSessionInfo,
   StatusTag,
+  SwarmStyle,
   SwarmWorkGroup,
   WorkflowMode,
   WorkflowPreset,
@@ -455,6 +457,7 @@ export interface CreateWorkflowPresetRequest {
   name: string;
   description?: string;
   mode?: WorkflowMode;
+  swarmStyle?: SwarmStyle;
   coordinatorRoleId?: string;
   includeAllEnabledRoles?: boolean;
   maxAutonomousTurns?: number;
@@ -467,6 +470,7 @@ export interface UpdateWorkflowPresetRequest {
   name?: string;
   description?: string;
   mode?: WorkflowMode;
+  swarmStyle?: SwarmStyle;
   coordinatorRoleId?: string;
   includeAllEnabledRoles?: boolean;
   maxAutonomousTurns?: number;
@@ -544,6 +548,7 @@ export interface UpdateRoleProfileResponse {
 export interface CreateRoleProfileRequest {
   reasoningEffort?: ReasoningEffort | null;
   roleId: string;
+  kind?: RoleProfileKind;
   title: string;
   responsibilities: string;
   client: ClientKind;

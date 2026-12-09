@@ -18,10 +18,15 @@
 - [ ] **[P1] `autoloop` 自动任务发现与配额感知退避**（`packages/server` · `packages/engine`）：监听仓库 `TODO.autoloop.md`、GitHub Issue / PR 检查失败及定时健康巡检，内置指纹去重与配额阈值自动退避，支持「推入待确认卡片」与「静默自驱开跑」两种策略。
 - [ ] **[P1] 飞书（`lark-ws`）交互式卡片双向同步**（`packages/server` · `packages/protocol`）：基于飞书出站 WebSocket 无公网长连接，仅在 `board_ask_user` 拍板、交付完成或暂停时推送卡片 2.0，实现移动端拍板与桌面 HUD 原子单赢同步。
 - [ ] **[P2] 原版 HUD 通知提醒功能整合**（`packages/web` · `apps/desktop`）：参考原版 Agent HUD 提醒能力，在任务完成、需要拍板（`ask_user` / `user_gate`）或出现阻塞/失败时提供轻量 HUD 状态/提示音提醒与一键跳转对应会话（低优先级 / 非紧急）。
+- [ ] **[P2] 能力编排同伴返工熔断守卫**（`packages/engine`）：在 `swarmStyle = 'capability'` 下统计同主题/同对成员的连续 `changes-requested` 返工轮次，超过阈值（默认 2 轮）时由引擎硬收口至主导人裁决，防止同伴自发往返死循环。
 
 ---
 
 ## 已完成（Shipped）
+
+### Unreleased
+
+- [x] **[feat] 能力编排模式（Beta）与内置预设精简**（`packages/protocol` · `packages/engine` · `packages/server` · `packages/web`）：新增基于模型能力卡（`neon`/`astra`/`carbon`/`sol`/`terra`）的 `swarm-capability` 能力编排模式（UI 标注 Beta 测试功能，支持自定义主导人与模型/推理档），将 `investigator` 迁至 Codex `gpt-6.1-terra` 只读沙箱，内置工作流精简为 `岗位编排` 与 `能力编排`（默认 12 轮预算），并落地 schema v4 迁移、按 `kind` 隔离成员池及关键结论自动抄送主导人路由。
 
 ### v0.2.1
 

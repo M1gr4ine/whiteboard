@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { BoardEngine, type DoorbellTransport } from '@whiteboard/engine';
+import { LEGACY_QUICK_FIX_PRESET } from './fixtures/legacy-presets.js';
 
 for (const boundary of ['after-command-commit', 'after-host-ack']) {
   test('recovers the committed wake after process exit ' + boundary, t => {
@@ -28,6 +29,7 @@ for (const boundary of ['after-command-commit', 'after-host-ack']) {
           process.exit(73);
         }
       }});
+      engine.store.saveWorkflowPreset(${JSON.stringify(LEGACY_QUICK_FIX_PRESET)});
       const {run} = engine.startRun({title:'recover',requirement:'deliver',presetId:'quick-fix',bindCallerAs:'backend'},{participantKey:'codex:recovery'});
       engine.post({runId:run.runId,text:'persisted trigger',asRoleId:'reviewer',mentions:[]});
       engine.store.withWriteTransaction(()=>engine.store.enqueueOutbox({eventId:'wake',runId:run.runId,roleId:'backend',kind:'doorbell',targetSeq:2,payloadText:'',nowMs:1000}));

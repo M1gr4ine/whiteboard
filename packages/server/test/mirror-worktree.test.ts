@@ -6,9 +6,11 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { BoardEngine } from '@whiteboard/engine';
 import { WorkspaceBoardMirror } from '../src/drivers/mirror.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 async function syncTwice(cwd: string) {
   const engine = new BoardEngine({ transport: null });
+  installLegacyPresets(engine);
   const mirror = new WorkspaceBoardMirror(engine);
   try {
     const { run } = engine.startRun({ title: 'worktree', requirement: 'test', project: cwd, presetId: 'quick-fix' });

@@ -18,6 +18,7 @@ import {
 } from '../src/drivers/live-activity.js';
 import type { DriverProgressEvent } from '../src/drivers/types.js';
 import { createHttpServer } from '../src/http.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 test('LiveActivityHub sanitizes thoughts, normalizes workspace paths, bounds 10 steps, and trailing-throttles', async () => {
   const events: LiveActivitySseEvent[] = [];
@@ -278,6 +279,7 @@ if (args.includes('--help')) {
 
 test('HTTP /events streams named live_activity frames without id: or SQLite writes, and /api/bootstrap + bridge expose snapshots', async (t) => {
   const engine = new BoardEngine({ transport: null, offeredProjects: [] });
+  installLegacyPresets(engine);
   const liveActivity = new LiveActivityHub({ throttleMs: 0 });
   const httpServer = createHttpServer(engine, {
     host: '127.0.0.1',

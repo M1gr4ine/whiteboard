@@ -128,23 +128,32 @@ for (const reason of ['blocked', 'changes-requested', 'question', 'user', 'failu
   });
 }
 
-test('capped Swarm presets and pending wakes survive reopen', t => {
+test('Swarm presets default to 12 autonomous turns, support updating budget to 0 or 30, and pending wakes survive reopen', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'wb-swarm-upgrade-'));
   const dbPath = path.join(dir, 'old.sqlite');
   let engine = new BoardEngine({ dbPath, transport: null });
   t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
-  const started = engine.startRun({ presetId: 'swarm-auto', requirement: 'legacy' });
+  const started = engine.startRun({ presetId: 'swarm-auto', requirement: 'default budget' });
   const event = engine.store.listOutboxRecords({ runId: started.run.runId })[0];
   for (let i = 0; i < 2; i++) {
     engine.close();
     engine = new BoardEngine({ dbPath, transport: null });
     assert.equal(engine.store.getOutboxRecord(event.eventId)!.status, 'pending');
-    assert.equal(engine.store.getRun(started.run.runId)!.maxAutonomousTurns, 0);
-    assert.equal(engine.store.getWorkflowPreset('swarm-auto')!.maxAutonomousTurns, 0);
-    assert.equal(engine.store.getWorkflowPreset('swarm-budget-12')!.maxAutonomousTurns, 12);
+    assert.equal(engine.store.getRun(started.run.runId)!.maxAutonomousTurns, 12);
+    assert.equal(engine.store.getWorkflowPreset('swarm-auto')!.maxAutonomousTurns, 12);
+    assert.equal(engine.store.getWorkflowPreset('swarm-capability')!.maxAutonomousTurns, 12);
+    assert.equal(engine.store.getWorkflowPreset('swarm-budget-12'), null);
   }
-  const capped = engine.startRun({ presetId: 'swarm-budget-12', requirement: 'bounded' });
-  assert.equal(capped.run.maxAutonomousTurns, 12);
+  engine.updateWorkflowPreset({ presetId: 'swarm-auto', maxAutonomousTurns: 0 });
+  const unlimited = engine.startRun({ presetId: 'swarm-auto', requirement: 'unlimited' });
+  assert.equal(unlimited.run.maxAutonomousTurns, 0);
+
+  engine.updateWorkflowPreset({ presetId: 'swarm-auto', maxAutonomousTurns: 30 });
+  engine.close();
+  engine = new BoardEngine({ dbPath, transport: null });
+  assert.equal(engine.store.getWorkflowPreset('swarm-auto')!.maxAutonomousTurns, 30);
+  const thirty = engine.startRun({ presetId: 'swarm-auto', requirement: 'thirty' });
+  assert.equal(thirty.run.maxAutonomousTurns, 30);
 });
 
 test('a reply to an older dispatch does not fulfill a new wave for the same role', t => {

@@ -357,6 +357,11 @@ export function Sidebar({
           type="button"
           data-testid={`sidebar-session-${run.runId}`}
           onClick={() => onSelectRun(run.runId)}
+          title={
+            run.swarmStyle === 'capability'
+              ? `${run.title} · 能力编排（Beta 测试功能）`
+              : run.title
+          }
           className="m3-interactive flex w-full items-center justify-between gap-2 px-3 py-2 pr-8 text-left"
           style={{
             borderRadius: '20px',

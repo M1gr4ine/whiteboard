@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { BoardEngine } from '@whiteboard/engine';
 import { createHttpServer, createMcpServer, resolveDbPath, resolveServerConfig, resolveWorkspaceRoot, startWhiteboardServer } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 test('normal HTTP service does not fabricate standalone session observations', async () => {
   const server = await startWhiteboardServer({ dbPath: ':memory:', port: 0, autoSeed: false });
@@ -45,6 +46,7 @@ test('MCP rejects role and participant claims supplied in tool arguments and met
 
 test('HTTP rejects role impersonation and user bindCallerAs on production runs', async () => {
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: false });
+  installLegacyPresets(engine);
   const run = engine.startRun({ title: 'Production', requirement: 'Protect role', presetId: 'parallel-feature' });
   const server = createHttpServer(engine, { port: 0 });
   try {

@@ -12,6 +12,7 @@ import {
   formatRelativeTime,
   formatResetCountdown,
   getRoleDisplayName,
+  parseRoleInstance,
   quotaColor,
 } from '../api/format';
 
@@ -46,12 +47,20 @@ export function HudAgentHoverCard({
   );
   const matchingRoleIds = new Set(matchingRoles.map((r) => r.roleId));
 
-  // Active runs involving any role on this provider
+  // Active runs involving any role or capability card (including -1..-6 clones) on this provider
   const activeRuns = runs.filter(
     (r) =>
       (r.status === 'running' || r.status === 'waiting_decision') &&
-      (r.activeRoleIds.some((rid) => matchingRoleIds.has(rid)) ||
-        r.completedRoleIds.some((rid) => matchingRoleIds.has(rid))),
+      (r.activeRoleIds.some(
+        (rid) =>
+          matchingRoleIds.has(rid) ||
+          matchingRoleIds.has(parseRoleInstance(rid, roles).baseRoleId),
+      ) ||
+        r.completedRoleIds.some(
+          (rid) =>
+            matchingRoleIds.has(rid) ||
+            matchingRoleIds.has(parseRoleInstance(rid, roles).baseRoleId),
+        )),
   );
 
   const pendingForProvider = standingApprovals.filter(
@@ -294,7 +303,7 @@ export function HudAgentHoverCard({
       <div className="space-y-1.5">
         {matchingRoles.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
-            {matchingRoles.map((r) => (
+            {matchingRoles.slice(0, 4).map((r) => (
               <span
                 key={r.roleId}
                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
@@ -313,6 +322,22 @@ export function HudAgentHoverCard({
                 </span>
               </span>
             ))}
+            {matchingRoles.length > 4 && (
+              <span
+                className="wb-tnum inline-flex items-center px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  borderRadius: '10px',
+                  backgroundColor: 'var(--md-sys-color-surface-container-high)',
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                }}
+                title={matchingRoles
+                  .slice(4)
+                  .map((r) => `${getRoleDisplayName(r.roleId, roles)} (@${r.roleId})`)
+                  .join('、')}
+              >
+                +{matchingRoles.length - 4}
+              </span>
+            )}
           </div>
         )}
 

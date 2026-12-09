@@ -8,6 +8,7 @@ import { BoardEngine } from '@whiteboard/engine';
 import { claimInboxAttachments, cleanInbox, cleanOrphanScopes, createAttachmentScope, readUploadedAttachment,
   listWorkspaceFiles, removeAttachmentScope, resolveDriverAttachments, storeUpload } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 const image = Buffer.from('89504e470d0a1a0a00000000', 'hex');
 const runId = 'run_111111111111';
@@ -120,6 +121,7 @@ test('stale inbox and orphan run folders are removed without touching live run f
 test('HTTP inbox preview, run claim, idempotent replay and run-scoped download', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-http-files-'));
   const engine = new BoardEngine({ transport: null });
+  installLegacyPresets(engine);
   const server = createHttpServer(engine, { port: 0 });
   try {
     const { workspace } = engine.createWorkspace({ workspaceCwd: cwd, name: 'files' });
@@ -166,6 +168,7 @@ test('HTTP inbox preview, run claim, idempotent replay and run-scoped download',
 test('run creation retains committed attachments on dispatch failure, rolls back failures and deduplicates concurrent calls', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-claim-failure-'));
   const engine = new BoardEngine({ transport: null });
+  installLegacyPresets(engine);
   const server = createHttpServer(engine, { port: 0 });
   try {
     const { workspace } = engine.createWorkspace({ workspaceCwd: cwd, name: 'claims' });

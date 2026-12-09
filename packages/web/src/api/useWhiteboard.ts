@@ -13,6 +13,7 @@ import type {
   BoardUndoRetractResponse,
   BootstrapResponse,
   CreateRoleProfileRequest,
+  CreateWorkflowPresetRequest,
   DecisionSurface,
   DemoAction,
   DemoActionResponse,
@@ -26,8 +27,8 @@ import type {
   RunSummaryCard,
   StandaloneSessionInfo,
   UpdateRoleProfileRequest,
+  UpdateWorkflowPresetRequest,
   WorkflowPreset,
-  WorkflowStage,
 } from '@whiteboard/protocol';
 import { whiteboardApi } from './client';
 import { applyBoardDelta, type DeltaSliceState } from './deltaReducer';
@@ -1159,7 +1160,12 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
               res.role,
             ].sort((a, b) => a.sortOrder - b.sortOrder),
           );
-          showToast(`已添加角色「${res.role.title}」`, 'emerald');
+          showToast(
+            res.role.kind === 'capability'
+              ? `已添加能力卡「${res.role.title}」`
+              : `已添加岗位「${res.role.title}」`,
+            'emerald',
+          );
         }
         return res;
       } catch (err) {
@@ -1291,16 +1297,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
   }, [showToast, updateBoardSlice]);
 
   const createWorkflow = useCallback(
-    async (input: {
-      presetId?: string;
-      name: string;
-      description?: string;
-      mode?: 'pipeline' | 'swarm';
-      coordinatorRoleId?: string;
-      includeAllEnabledRoles?: boolean;
-      maxAutonomousTurns: number;
-      stages: WorkflowStage[];
-    }) => {
+    async (input: Omit<CreateWorkflowPresetRequest, 'callId'>) => {
       try {
         const res = await whiteboardApi.createWorkflow(input);
         if (res.ok) {
@@ -1319,15 +1316,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
   const updateWorkflow = useCallback(
     async (
       presetId: string,
-      patch: {
-        name?: string;
-        description?: string;
-        mode?: 'pipeline' | 'swarm';
-        coordinatorRoleId?: string;
-        includeAllEnabledRoles?: boolean;
-        maxAutonomousTurns?: number;
-        stages?: WorkflowStage[];
-      },
+      patch: Omit<UpdateWorkflowPresetRequest, 'presetId' | 'callId'>,
     ) => {
       try {
         const res = await whiteboardApi.updateWorkflow(presetId, patch);

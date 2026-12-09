@@ -7,6 +7,7 @@ import {
   DEMO_RUN_IDS,
   InMemoryDoorbellTransport,
 } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 function data(engine: BoardEngine, runId: string) {
   const detail = engine.getRunDetail(runId);
@@ -17,6 +18,7 @@ function data(engine: BoardEngine, runId: string) {
 
 test('reset preserves real runs (including child FK), receipts and outbox while replacing demo data', () => {
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: true });
+  installLegacyPresets(engine);
   try {
     const demo = DEMO_RUN_IDS.AUTH_REFACTOR;
     const request = { title: 'real work', requirement: 'retain real data', presetId: 'quick-fix', callId: 'real-start' };
@@ -54,6 +56,7 @@ test('reset preserves real runs (including child FK), receipts and outbox while 
 
 test('non-reset demo actions reject an explicitly selected real run with NOT_AUTHOR', () => {
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: true });
+  installLegacyPresets(engine);
   try {
     const real = engine.startRun({ title: 'real work', requirement: 'must not be touched', presetId: 'quick-fix' });
     const before = data(engine, real.run.runId);
@@ -73,6 +76,7 @@ test('non-reset demo actions reject an explicitly selected real run with NOT_AUT
 
 test('failed reset rolls back data, child FK, receipts, outbox, projection and events', () => {
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: true });
+  installLegacyPresets(engine);
   try {
     const demo = DEMO_RUN_IDS.AUTH_REFACTOR;
     const child = engine.startRun({

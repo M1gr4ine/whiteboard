@@ -16,15 +16,28 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type {
-  ProviderCapability,
-  RoleProfile,
-  StageHandoff,
-  WorkflowMode,
-  WorkflowPreset,
-  WorkflowStage,
+import {
+  profileKindForStyle,
+  resolveSwarmStyle,
+  type ProviderCapability,
+  type RoleProfile,
+  type StageHandoff,
+  type SwarmStyle,
+  type WorkflowMode,
+  type WorkflowPreset,
+  type WorkflowStage,
 } from '@whiteboard/protocol';
-import { getRoleDisplayName } from '../api/format';
+import { getEffectiveModelLabel, getRoleDisplayName } from '../api/format';
+import {
+  CAPABILITY_BETA_TOOLTIP,
+  filterRolesByKind,
+  getSwarmStyleLabel,
+  orderWorkflowPresets,
+  reconcileSwarmStyleSelection,
+  resolveRoleKind,
+} from '../api/swarmUi';
+import { CapabilityBetaBadge } from './CapabilityBetaBadge';
+import { M3SegmentedControl } from './M3SegmentedControl';
 import { WorkflowPipelinePreview } from './WorkflowPipelinePreview';
 
 export interface WorkflowPresetDraftInput {
@@ -32,6 +45,7 @@ export interface WorkflowPresetDraftInput {
   name: string;
   description?: string;
   mode?: WorkflowMode;
+  swarmStyle?: SwarmStyle;
   coordinatorRoleId?: string;
   includeAllEnabledRoles?: boolean;
   maxAutonomousTurns: number;
@@ -278,6 +292,18 @@ function StageListEditor({ stages, roles, onChange }: StageListEditorProps) {
                     <span className="wb-mono text-[10.5px] opacity-75">
                       @{role.roleId}
                     </span>
+                    {resolveRoleKind(role) === 'capability' && (
+                      <span
+                        className="rounded-[5px] px-1 py-0 text-[9.5px]"
+                        style={{
+                          backgroundColor:
+                            'var(--md-sys-color-tertiary-container)',
+                          color: 'var(--md-sys-color-on-tertiary-container)',
+                        }}
+                      >
+                        能力卡
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -290,11 +316,14 @@ function StageListEditor({ stages, roles, onChange }: StageListEditorProps) {
 }
 
 interface SwarmConfigEditorProps {
+  swarmStyle: SwarmStyle;
   coordinatorRoleId: string;
   includeAllEnabledRoles: boolean;
   poolRoleIds: string[];
   handoff: StageHandoff;
   roles: RoleProfile[];
+  providers: ProviderCapability[];
+  onChangeSwarmStyle: (style: SwarmStyle) => void;
   onChangeCoordinator: (roleId: string) => void;
   onChangeIncludeAll: (next: boolean) => void;
   onChangePoolRoles: (roleIds: string[]) => void;
@@ -302,16 +331,30 @@ interface SwarmConfigEditorProps {
 }
 
 function SwarmConfigEditor({
+  swarmStyle,
   coordinatorRoleId,
   includeAllEnabledRoles,
   poolRoleIds,
   handoff,
   roles,
+  providers,
+  onChangeSwarmStyle,
   onChangeCoordinator,
   onChangeIncludeAll,
   onChangePoolRoles,
   onChangeHandoff,
 }: SwarmConfigEditorProps) {
+  const isCapability = swarmStyle === 'capability';
+  const matchingKind = profileKindForStyle(swarmStyle);
+  const matchingRoles = filterRolesByKind(roles, matchingKind);
+  const enabledMatchingRoles = matchingRoles.filter((r) => r.enabled);
+  const coordinatorOptions = matchingRoles.filter(
+    (r) => r.enabled || r.roleId === coordinatorRoleId,
+  );
+  const selectedCoordValid = coordinatorOptions.some(
+    (r) => r.roleId === coordinatorRoleId,
+  );
+
   const togglePoolRole = (roleId: string) => {
     if (roleId === coordinatorRoleId) return;
     const has = poolRoleIds.includes(roleId);
@@ -331,6 +374,64 @@ function SwarmConfigEditor({
         borderColor: 'var(--md-sys-color-outline-variant)',
       }}
     >
+      {/* M3 Segmented Button: 岗位编排 / 能力编排 (Beta) */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2 text-[12px]">
+          <span
+            className="font-medium"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            Swarm 编排方式
+          </span>
+          <span
+            className="text-[11px]"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+          >
+            {isCapability ? '仅从「能力卡」池调度' : '仅从「岗位」池调度'}
+          </span>
+        </div>
+
+        <M3SegmentedControl<SwarmStyle>
+          ariaLabel="选择 Swarm 编排方式"
+          testId="swarm-style-segmented"
+          size="sm"
+          value={swarmStyle}
+          onChange={onChangeSwarmStyle}
+          options={[
+            {
+              value: 'roles',
+              label: '岗位编排',
+              title: '按岗位职责分工，审查意见统一由主导人裁决',
+              testId: 'swarm-style-roles',
+            },
+            {
+              value: 'capability',
+              label: '能力编排',
+              badge: <CapabilityBetaBadge size="xs" />,
+              title: CAPABILITY_BETA_TOOLTIP,
+              testId: 'swarm-style-capability',
+            },
+          ]}
+        />
+
+        {isCapability && (
+          <div
+            data-testid="swarm-capability-beta-hint"
+            className="flex flex-wrap items-center gap-2 rounded-[10px] border px-3 py-2 text-[11.5px]"
+            style={{
+              backgroundColor: 'var(--md-sys-color-surface-container-low)',
+              borderColor: 'var(--md-sys-color-outline-variant)',
+              color: 'var(--md-sys-color-on-surface-variant)',
+            }}
+          >
+            <CapabilityBetaBadge showFullLabel size="xs" />
+            <span>
+              按模型能力卡动态派工，成员间可直接交接与返工；可在下方自由更换主导人，或在「角色与模型」调整各能力卡模型与思考等级。
+            </span>
+          </div>
+        )}
+      </div>
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="space-y-1 text-[12px]">
           <span
@@ -338,14 +439,19 @@ function SwarmConfigEditor({
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
             <Crown size={12} style={{ color: 'var(--md-sys-color-primary)' }} />
-            <span>主导人（Coordinator）</span>
+            <span>
+              {isCapability
+                ? '主导人能力卡（Coordinator）'
+                : '主导人（Coordinator）'}
+            </span>
           </span>
           <select
-            value={coordinatorRoleId}
+            data-testid="swarm-coordinator-select"
+            value={selectedCoordValid ? coordinatorRoleId : ''}
             onChange={(e) => {
               const nextCoord = e.target.value;
               onChangeCoordinator(nextCoord);
-              if (!poolRoleIds.includes(nextCoord)) {
+              if (nextCoord && !poolRoleIds.includes(nextCoord)) {
                 onChangePoolRoles([nextCoord, ...poolRoleIds]);
               }
             }}
@@ -357,11 +463,32 @@ function SwarmConfigEditor({
               color: 'var(--md-sys-color-on-surface)',
             }}
           >
-            {roles.map((r) => (
-              <option key={r.roleId} value={r.roleId}>
-                {r.title} (@{r.roleId})
+            {!selectedCoordValid && (
+              <option value="">
+                {enabledMatchingRoles.length > 0
+                  ? isCapability
+                    ? '请选择主导能力卡…'
+                    : '请选择主导岗位…'
+                  : isCapability
+                    ? '暂无已启用能力卡'
+                    : '暂无已启用岗位'}
               </option>
-            ))}
+            )}
+            {coordinatorOptions.map((r) => {
+              const modelLabel = getEffectiveModelLabel(
+                r.client,
+                r.model,
+                providers,
+              );
+              const disabledSuffix = r.enabled ? '' : ' · 已停用';
+              return (
+                <option key={r.roleId} value={r.roleId}>
+                  {isCapability
+                    ? `@${r.roleId} · ${r.title} (${modelLabel})${disabledSuffix}`
+                    : `${r.title} (@${r.roleId})${disabledSuffix}`}
+                </option>
+              );
+            })}
           </select>
         </label>
 
@@ -395,13 +522,15 @@ function SwarmConfigEditor({
             className="font-medium"
             style={{ color: 'var(--md-sys-color-on-surface)' }}
           >
-            自动纳入全部已启用角色
+            {isCapability ? '自动纳入全部已启用能力卡' : '自动纳入全部已启用岗位'}
           </div>
           <div
             className="text-[11px]"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            开启后只需在「角色与模型」维护角色擅长内容，新角色会自动进入 Swarm 调度池
+            {isCapability
+              ? '开启后只需在「角色与模型」维护能力卡的模型与擅长，新能力卡会自动进入能力编排调度池'
+              : '开启后只需在「角色与模型」维护岗位职责，新岗位会自动进入岗位编排调度池'}
           </div>
         </div>
         <button
@@ -439,12 +568,17 @@ function SwarmConfigEditor({
             className="text-[11.5px]"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            选择允许主导人调度的专家池（主导人必选）
+            {isCapability
+              ? '选择允许主导人调度的能力卡池（主导人必选）'
+              : '选择允许主导人调度的岗位专家池（主导人必选）'}
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {roles.map((role) => {
+            {matchingRoles.map((role) => {
               const isCoord = role.roleId === coordinatorRoleId;
               const selected = isCoord || poolRoleIds.includes(role.roleId);
+              const modelLabel = isCapability
+                ? getEffectiveModelLabel(role.client, role.model, providers)
+                : null;
               return (
                 <button
                   key={role.roleId}
@@ -466,11 +600,20 @@ function SwarmConfigEditor({
                     opacity: role.enabled ? 1 : 0.55,
                   }}
                 >
-                  {isCoord ? <Crown size={12} /> : selected ? <Check size={12} /> : null}
+                  {isCoord ? (
+                    <Crown size={12} />
+                  ) : selected ? (
+                    <Check size={12} />
+                  ) : null}
                   <span>{getRoleDisplayName(role.roleId, roles)}</span>
                   <span className="wb-mono text-[10.5px] opacity-75">
                     @{role.roleId}
                   </span>
+                  {modelLabel && (
+                    <span className="wb-mono text-[10px] opacity-70">
+                      ({modelLabel})
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -491,16 +634,19 @@ export function WorkflowSettingsPanel({
   onDeleteWorkflow,
   onResetWorkflow,
 }: WorkflowSettingsPanelProps) {
+  const orderedWorkflows = orderWorkflowPresets(workflows);
+  const defaultRoleProfiles = filterRolesByKind(roles, 'role');
   const [expandedId, setExpandedId] = useState<string | null>(
-    workflows[0]?.presetId ?? null,
+    orderedWorkflows[0]?.presetId ?? null,
   );
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
   const [draftDesc, setDraftDesc] = useState('');
   const [draftMode, setDraftMode] = useState<WorkflowMode>('pipeline');
+  const [draftSwarmStyle, setDraftSwarmStyle] = useState<SwarmStyle>('roles');
   const [draftCoordinator, setDraftCoordinator] = useState('tech-lead');
   const [draftIncludeAll, setDraftIncludeAll] = useState(true);
-  const [draftMaxTurns, setDraftMaxTurns] = useState(0);
+  const [draftMaxTurns, setDraftMaxTurns] = useState(12);
   const [draftStages, setDraftStages] = useState<WorkflowStage[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -509,19 +655,20 @@ export function WorkflowSettingsPanel({
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newMode, setNewMode] = useState<WorkflowMode>('swarm');
+  const [newSwarmStyle, setNewSwarmStyle] = useState<SwarmStyle>('roles');
   const [newCoordinator, setNewCoordinator] = useState(
-    roles.find((r) => r.roleId === 'tech-lead')?.roleId ??
-      roles.find((r) => r.enabled)?.roleId ??
+    defaultRoleProfiles.find((r) => r.roleId === 'tech-lead')?.roleId ??
+      defaultRoleProfiles.find((r) => r.enabled)?.roleId ??
       'tech-lead',
   );
   const [newIncludeAll, setNewIncludeAll] = useState(true);
-  const [newMaxTurns, setNewMaxTurns] = useState(0);
+  const [newMaxTurns, setNewMaxTurns] = useState(12);
   const [newStages, setNewStages] = useState<WorkflowStage[]>(() => [
     {
       id: 'swarm-collab',
-      title: 'Swarm 智能编排',
-      description: '由主导人按角色擅长动态拆解与并行调度',
-      roleIds: roles.filter((r) => r.enabled).map((r) => r.roleId),
+      title: '岗位编排',
+      description: '由主导人按岗位职责动态拆解与并行调度',
+      roleIds: defaultRoleProfiles.filter((r) => r.enabled).map((r) => r.roleId),
       handoff: 'user_gate',
     },
   ]);
@@ -530,6 +677,9 @@ export function WorkflowSettingsPanel({
 
   const validateDraft = (
     name: string,
+    mode: WorkflowMode,
+    swarmStyle: SwarmStyle,
+    coordinator: string,
     maxTurns: number,
     stages: WorkflowStage[],
   ): string | null => {
@@ -537,25 +687,40 @@ export function WorkflowSettingsPanel({
     if (!Number.isInteger(maxTurns) || maxTurns < 0 || maxTurns > 100) {
       return '自驱轮次上限需为 0（不限）或 1–100 之间的整数';
     }
+    if (mode === 'swarm') {
+      const targetKind = profileKindForStyle(swarmStyle);
+      const validIds = new Set(
+        filterRolesByKind(roles, targetKind).map((r) => r.roleId),
+      );
+      if (!coordinator || !validIds.has(coordinator)) {
+        return swarmStyle === 'capability'
+          ? '请选择一个能力卡作为主导人'
+          : '请选择一个岗位作为主导人';
+      }
+    }
     if (stages.length === 0) return '至少需要保留一个阶段';
     for (let i = 0; i < stages.length; i++) {
       const s = stages[i];
       if (!s.title.trim()) return `第 ${i + 1} 阶段名称不能为空`;
       if (s.roleIds.length === 0) {
-        return `第 ${i + 1} 阶段（${s.title}）至少选择一个参与角色`;
+        return `第 ${i + 1} 阶段（${s.title}）至少选择一个参与成员`;
       }
     }
     return null;
   };
 
   const beginEdit = (wf: WorkflowPreset) => {
+    const resolvedStyle = resolveSwarmStyle(wf) ?? 'roles';
     setExpandedId(wf.presetId);
     setEditingId(wf.presetId);
     setDraftName(wf.name);
     setDraftDesc(wf.description ?? '');
     setDraftMode(wf.mode ?? 'pipeline');
+    setDraftSwarmStyle(resolvedStyle);
     setDraftCoordinator(
-      wf.coordinatorRoleId ?? wf.stages[0]?.roleIds[0] ?? 'tech-lead',
+      wf.coordinatorRoleId ??
+        wf.stages[0]?.roleIds[0] ??
+        (resolvedStyle === 'capability' ? 'neon' : 'tech-lead'),
     );
     setDraftIncludeAll(Boolean(wf.includeAllEnabledRoles));
     setDraftMaxTurns(wf.maxAutonomousTurns);
@@ -563,29 +728,88 @@ export function WorkflowSettingsPanel({
     setFormError(null);
   };
 
+  const handleChangeNewSwarmStyle = (nextStyle: SwarmStyle) => {
+    const reconciled = reconcileSwarmStyleSelection(
+      nextStyle,
+      newCoordinator,
+      newStages[0]?.roleIds ?? [],
+      roles,
+    );
+    setNewSwarmStyle(nextStyle);
+    setNewCoordinator(reconciled.coordinatorRoleId);
+    setNewStages((prev) => [
+      {
+        ...(prev[0] ?? {
+          id: 'swarm-collab',
+          title: getSwarmStyleLabel(nextStyle),
+          handoff: 'user_gate',
+        }),
+        title: getSwarmStyleLabel(nextStyle),
+        roleIds: reconciled.poolRoleIds,
+      },
+    ]);
+    setCreateError(null);
+  };
+
+  const handleChangeDraftSwarmStyle = (nextStyle: SwarmStyle) => {
+    const reconciled = reconcileSwarmStyleSelection(
+      nextStyle,
+      draftCoordinator,
+      draftStages[0]?.roleIds ?? [],
+      roles,
+    );
+    setDraftSwarmStyle(nextStyle);
+    setDraftCoordinator(reconciled.coordinatorRoleId);
+    setDraftStages((prev) => [
+      {
+        ...(prev[0] ?? {
+          id: 'swarm-collab',
+          title: getSwarmStyleLabel(nextStyle),
+          handoff: 'user_gate',
+        }),
+        roleIds: reconciled.poolRoleIds,
+      },
+    ]);
+    setFormError(null);
+  };
+
   const buildPayloadStages = (
     mode: WorkflowMode,
+    swarmStyle: SwarmStyle,
     coordinator: string,
     includeAll: boolean,
     stages: WorkflowStage[],
   ): WorkflowStage[] => {
     if (mode === 'swarm') {
       const base = stages[0];
+      const matchingKind = profileKindForStyle(swarmStyle);
+      const matchingRoles = filterRolesByKind(roles, matchingKind);
+      const matchingSet = new Set(matchingRoles.map((r) => r.roleId));
       const poolRoles = includeAll
         ? Array.from(
-            new Set([
-              coordinator,
-              ...roles.filter((r) => r.enabled).map((r) => r.roleId),
-            ]),
+            new Set(
+              [
+                coordinator,
+                ...matchingRoles.filter((r) => r.enabled).map((r) => r.roleId),
+              ].filter((id) => Boolean(id) && matchingSet.has(id)),
+            ),
           )
-        : Array.from(new Set([coordinator, ...(base?.roleIds ?? [])]));
+        : Array.from(
+            new Set(
+              [coordinator, ...(base?.roleIds ?? [])].filter(
+                (id) => Boolean(id) && matchingSet.has(id),
+              ),
+            ),
+          );
       return [
         {
           id: base?.id?.trim() || 'swarm-collab',
-          title: base?.title?.trim() || 'Swarm 智能编排',
+          title: base?.title?.trim() || getSwarmStyleLabel(swarmStyle),
           description:
             base?.description?.trim() ||
-            '主导人按角色擅长动态拆解任务组并并行调度',
+            (swarmStyle === 'capability'
+              ? '主导人按模型能力动态拆解、并行派发并收敛验收'
+              : '主导人按岗位职责动态拆解工作组并并行调度'),
           roleIds: poolRoles,
           handoff: base?.handoff ?? 'user_gate',
         },
@@ -603,11 +827,19 @@ export function WorkflowSettingsPanel({
   const handleSaveEdit = async (presetId: string) => {
     const normalizedStages = buildPayloadStages(
       draftMode,
+      draftSwarmStyle,
       draftCoordinator,
       draftIncludeAll,
       draftStages,
     );
-    const err = validateDraft(draftName, draftMaxTurns, normalizedStages);
+    const err = validateDraft(
+      draftName,
+      draftMode,
+      draftSwarmStyle,
+      draftCoordinator,
+      draftMaxTurns,
+      normalizedStages,
+    );
     if (err) {
       setFormError(err);
       return;
@@ -621,6 +853,7 @@ export function WorkflowSettingsPanel({
         mode: draftMode,
         ...(draftMode === 'swarm'
           ? {
+              swarmStyle: draftSwarmStyle,
               coordinatorRoleId: draftCoordinator,
               includeAllEnabledRoles: draftIncludeAll,
             }
@@ -640,11 +873,19 @@ export function WorkflowSettingsPanel({
     e.preventDefault();
     const normalizedStages = buildPayloadStages(
       newMode,
+      newSwarmStyle,
       newCoordinator,
       newIncludeAll,
       newStages,
     );
-    const err = validateDraft(newName, newMaxTurns, normalizedStages);
+    const err = validateDraft(
+      newName,
+      newMode,
+      newSwarmStyle,
+      newCoordinator,
+      newMaxTurns,
+      normalizedStages,
+    );
     if (err) {
       setCreateError(err);
       return;
@@ -658,6 +899,7 @@ export function WorkflowSettingsPanel({
         mode: newMode,
         ...(newMode === 'swarm'
           ? {
+              swarmStyle: newSwarmStyle,
               coordinatorRoleId: newCoordinator,
               includeAllEnabledRoles: newIncludeAll,
             }
@@ -666,17 +908,24 @@ export function WorkflowSettingsPanel({
         stages: normalizedStages,
       });
       if (res) {
+        const resetRoles = filterRolesByKind(roles, 'role');
         setCreating(false);
         setNewName('');
         setNewDesc('');
         setNewMode('swarm');
-        setNewMaxTurns(0);
+        setNewSwarmStyle('roles');
+        setNewCoordinator(
+          resetRoles.find((r) => r.roleId === 'tech-lead')?.roleId ??
+            resetRoles.find((r) => r.enabled)?.roleId ??
+            'tech-lead',
+        );
+        setNewMaxTurns(12);
         setNewStages([
           {
             id: 'swarm-collab',
-            title: 'Swarm 智能编排',
-            description: '由主导人按角色擅长动态拆解与并行调度',
-            roleIds: roles.filter((r) => r.enabled).map((r) => r.roleId),
+            title: '岗位编排',
+            description: '由主导人按岗位职责动态拆解与并行调度',
+            roleIds: resetRoles.filter((r) => r.enabled).map((r) => r.roleId),
             handoff: 'user_gate',
           },
         ]);
@@ -835,7 +1084,31 @@ export function WorkflowSettingsPanel({
                   type="button"
                   onClick={() => {
                     setNewMode(opt.id);
-                    if (opt.id === 'pipeline' && newStages.length === 1 && newStages[0].id === 'swarm-collab') {
+                    if (opt.id === 'swarm') {
+                      const reconciled = reconcileSwarmStyleSelection(
+                        newSwarmStyle,
+                        newCoordinator,
+                        newStages[0]?.roleIds ?? [],
+                        roles,
+                      );
+                      setNewCoordinator(reconciled.coordinatorRoleId);
+                      setNewStages((prev) => [
+                        {
+                          ...(prev[0] ?? {
+                            id: 'swarm-collab',
+                            title: getSwarmStyleLabel(newSwarmStyle),
+                            handoff: 'user_gate',
+                          }),
+                          id: 'swarm-collab',
+                          title: getSwarmStyleLabel(newSwarmStyle),
+                          roleIds: reconciled.poolRoleIds,
+                        },
+                      ]);
+                    } else if (
+                      opt.id === 'pipeline' &&
+                      newStages.length === 1 &&
+                      newStages[0].id === 'swarm-collab'
+                    ) {
                       setNewStages([
                         makeEmptyStage(
                           0,
@@ -874,11 +1147,14 @@ export function WorkflowSettingsPanel({
 
           {newMode === 'swarm' ? (
             <SwarmConfigEditor
+              swarmStyle={newSwarmStyle}
               coordinatorRoleId={newCoordinator}
               includeAllEnabledRoles={newIncludeAll}
               poolRoleIds={newStages[0]?.roleIds ?? []}
               handoff={newStages[0]?.handoff ?? 'user_gate'}
               roles={roles}
+              providers={providers}
+              onChangeSwarmStyle={handleChangeNewSwarmStyle}
               onChangeCoordinator={setNewCoordinator}
               onChangeIncludeAll={setNewIncludeAll}
               onChangePoolRoles={(roleIds) =>
@@ -886,7 +1162,7 @@ export function WorkflowSettingsPanel({
                   {
                     ...(prev[0] ?? {
                       id: 'swarm-collab',
-                      title: 'Swarm 智能编排',
+                      title: getSwarmStyleLabel(newSwarmStyle),
                       handoff: 'user_gate',
                     }),
                     roleIds,
@@ -898,8 +1174,8 @@ export function WorkflowSettingsPanel({
                   {
                     ...(prev[0] ?? {
                       id: 'swarm-collab',
-                      title: 'Swarm 智能编排',
-                      roleIds: [newCoordinator],
+                      title: getSwarmStyleLabel(newSwarmStyle),
+                      roleIds: newCoordinator ? [newCoordinator] : [],
                     }),
                     handoff,
                   },
@@ -960,10 +1236,29 @@ export function WorkflowSettingsPanel({
 
       {/* Existing Workflow Presets */}
       <div className="space-y-3">
-        {workflows.map((wf) => {
+        {orderedWorkflows.map((wf) => {
           const isExpanded = expandedId === wf.presetId;
           const isEditing = editingId === wf.presetId;
           const isBusy = busyId === wf.presetId;
+          const wfSwarmStyle = resolveSwarmStyle(wf);
+          const isCapabilityPreset = wfSwarmStyle === 'capability';
+          const coordId =
+            wf.coordinatorRoleId ??
+            wf.stages[0]?.roleIds[0] ??
+            (isCapabilityPreset ? 'neon' : 'tech-lead');
+          const coordProfile = roles.find((r) => r.roleId === coordId);
+          const coordModel =
+            isCapabilityPreset && coordProfile
+              ? getEffectiveModelLabel(
+                  coordProfile.client,
+                  coordProfile.model,
+                  providers,
+                )
+              : null;
+          const budgetLabel =
+            wf.maxAutonomousTurns > 0
+              ? `上限 ${wf.maxAutonomousTurns} 轮`
+              : '不限轮次';
 
           return (
             <section
@@ -1013,32 +1308,38 @@ export function WorkflowSettingsPanel({
                         style={{
                           borderRadius: '8px',
                           backgroundColor:
-                            wf.mode === 'swarm'
+                            wfSwarmStyle !== null
                               ? 'var(--md-sys-color-primary-container)'
                               : wf.builtin
                                 ? 'var(--md-sys-color-surface-container-high)'
                                 : 'var(--md-sys-color-secondary-container)',
                           color:
-                            wf.mode === 'swarm'
+                            wfSwarmStyle !== null
                               ? 'var(--md-sys-color-on-primary-container)'
                               : wf.builtin
                                 ? 'var(--md-sys-color-on-surface-variant)'
                                 : 'var(--md-sys-color-on-secondary-container)',
                         }}
                       >
-                        {wf.mode === 'swarm'
-                          ? 'Swarm 智能编排'
+                        {wfSwarmStyle !== null
+                          ? getSwarmStyleLabel(wfSwarmStyle)
                           : wf.builtin
                             ? '内置流水线'
-                            : '自定义'}
+                            : '自定义流水线'}
                       </span>
+                      {isCapabilityPreset && (
+                        <CapabilityBetaBadge
+                          size="xs"
+                          testId={`workflow-beta-badge-${wf.presetId}`}
+                        />
+                      )}
                       <span
                         className="wb-tnum text-[11.5px]"
                         style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                       >
-                        {wf.mode === 'swarm'
-                          ? `主导 @${wf.coordinatorRoleId ?? 'tech-lead'} · ${wf.maxAutonomousTurns > 0 ? `上限 ${wf.maxAutonomousTurns} 轮` : '不限轮次'}`
-                          : `${wf.stages.length} 个阶段 · ${wf.maxAutonomousTurns > 0 ? `上限 ${wf.maxAutonomousTurns} 轮` : '不限轮次'}`}
+                        {wfSwarmStyle !== null
+                          ? `主导 @${coordId}${coordModel ? ` (${coordModel})` : ''} · ${budgetLabel}`
+                          : `${wf.stages.length} 个阶段 · ${budgetLabel}`}
                       </span>
                     </div>
                     {!isExpanded && (
@@ -1048,9 +1349,13 @@ export function WorkflowSettingsPanel({
                           color: 'var(--md-sys-color-on-surface-variant)',
                         }}
                       >
-                        {wf.mode === 'swarm'
-                          ? wf.description || '主导人动态拆解并按需并行调度专家池'
-                          : wf.stages.map((s) => s.title).join(' → ')}
+                        {isCapabilityPreset
+                          ? wf.description ||
+                            '按模型能力动态派工，成员间可直接交接与返工（Beta 测试功能）'
+                          : wfSwarmStyle === 'roles'
+                            ? wf.description ||
+                              '主导人按岗位职责动态拆解并按需并行调度专家池'
+                            : wf.stages.map((s) => s.title).join(' → ')}
                       </div>
                     )}
                   </div>
@@ -1204,7 +1509,32 @@ export function WorkflowSettingsPanel({
                               <button
                                 key={opt.id}
                                 type="button"
-                                onClick={() => setDraftMode(opt.id)}
+                                onClick={() => {
+                                  setDraftMode(opt.id);
+                                  if (opt.id === 'swarm') {
+                                    const reconciled =
+                                      reconcileSwarmStyleSelection(
+                                        draftSwarmStyle,
+                                        draftCoordinator,
+                                        draftStages[0]?.roleIds ?? [],
+                                        roles,
+                                      );
+                                    setDraftCoordinator(
+                                      reconciled.coordinatorRoleId,
+                                    );
+                                    setDraftStages((prev) => [
+                                      {
+                                        ...(prev[0] ?? {
+                                          id: 'swarm-collab',
+                                          title:
+                                            getSwarmStyleLabel(draftSwarmStyle),
+                                          handoff: 'user_gate',
+                                        }),
+                                        roleIds: reconciled.poolRoleIds,
+                                      },
+                                    ]);
+                                  }
+                                }}
                                 className="m3-interactive inline-flex h-9 items-center justify-center gap-1.5 border text-[12.5px] font-medium"
                                 style={{
                                   borderRadius: '12px',
@@ -1232,11 +1562,14 @@ export function WorkflowSettingsPanel({
 
                         {draftMode === 'swarm' ? (
                           <SwarmConfigEditor
+                            swarmStyle={draftSwarmStyle}
                             coordinatorRoleId={draftCoordinator}
                             includeAllEnabledRoles={draftIncludeAll}
                             poolRoleIds={draftStages[0]?.roleIds ?? []}
                             handoff={draftStages[0]?.handoff ?? 'user_gate'}
                             roles={roles}
+                            providers={providers}
+                            onChangeSwarmStyle={handleChangeDraftSwarmStyle}
                             onChangeCoordinator={setDraftCoordinator}
                             onChangeIncludeAll={setDraftIncludeAll}
                             onChangePoolRoles={(roleIds) =>
@@ -1244,7 +1577,7 @@ export function WorkflowSettingsPanel({
                                 {
                                   ...(prev[0] ?? {
                                     id: 'swarm-collab',
-                                    title: 'Swarm 智能编排',
+                                    title: getSwarmStyleLabel(draftSwarmStyle),
                                     handoff: 'user_gate',
                                   }),
                                   roleIds,
@@ -1256,8 +1589,10 @@ export function WorkflowSettingsPanel({
                                 {
                                   ...(prev[0] ?? {
                                     id: 'swarm-collab',
-                                    title: 'Swarm 智能编排',
-                                    roleIds: [draftCoordinator],
+                                    title: getSwarmStyleLabel(draftSwarmStyle),
+                                    roleIds: draftCoordinator
+                                      ? [draftCoordinator]
+                                      : [],
                                   }),
                                   handoff,
                                 },

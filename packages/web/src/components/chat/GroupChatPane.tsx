@@ -46,6 +46,8 @@ import {
   type FlightDeltaEvent,
   type SwarmTabId,
 } from '../swarm';
+import { isCapabilityWorkflow } from '../../api/swarmUi';
+import { CapabilityBetaBadge } from '../CapabilityBetaBadge';
 import { AttachmentGallery } from './AttachmentGallery';
 import { BriefMessageRow } from './BriefMessageRow';
 import { ChatComposer } from './ChatComposer';
@@ -145,6 +147,7 @@ export function GroupChatPane({
 
   const { run, preset, members, posts, stages } = runDetail;
   const isSwarm = preset?.mode === 'swarm';
+  const isCapabilityRun = isCapabilityWorkflow(preset);
 
   const [specExpanded, setSpecExpanded] = useState(false);
   const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(() =>
@@ -568,10 +571,20 @@ export function GroupChatPane({
                       ? 'var(--md-sys-color-on-secondary-container)'
                       : 'var(--md-sys-color-on-surface-variant)',
                   }}
-                  title="打开或收起右侧协作侧边栏"
+                  title={
+                    isCapabilityRun
+                      ? '能力编排（Beta 测试功能）· 打开或收起右侧协作侧边栏'
+                      : '打开或收起右侧协作侧边栏'
+                  }
                 >
                   {isSwarm ? <Sparkles size={12} /> : <GitBranch size={12} />}
                   <span className="max-w-[140px] truncate">{preset.name}</span>
+                  {isCapabilityRun && (
+                    <CapabilityBetaBadge
+                      size="xs"
+                      testId="chat-header-capability-beta"
+                    />
+                  )}
                   {(() => {
                     if (run.status === 'completed') {
                       return <span className="opacity-75">· 已交付</span>;

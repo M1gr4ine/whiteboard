@@ -11,15 +11,24 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type {
-  BoardStartRunRequest,
-  BoardStartRunResponse,
-  OfferedProject,
-  ProviderCapability,
-  RoleProfile,
-  WorkflowPreset,
+import {
+  resolveSwarmStyle,
+  type BoardStartRunRequest,
+  type BoardStartRunResponse,
+  type OfferedProject,
+  type ProviderCapability,
+  type RoleProfile,
+  type WorkflowPreset,
 } from '@whiteboard/protocol';
 import { whiteboardApi } from '../api/client';
+import {
+  CAPABILITY_BETA_TOOLTIP,
+  countWorkflowExperts,
+  filterRolesForWorkflow,
+  getSwarmStyleLabel,
+  orderWorkflowPresets,
+} from '../api/swarmUi';
+import { CapabilityBetaBadge } from './CapabilityBetaBadge';
 import { WorkflowPipelinePreview } from './WorkflowPipelinePreview';
 
 function normalizePathKey(p: string): string {
@@ -64,12 +73,7 @@ export function NewSessionDialog({
   );
 
   const orderedWorkflows = useMemo(
-    () =>
-      [...workflows].sort((a, b) => {
-        const aSwarm = a.mode === 'swarm' ? 1 : 0;
-        const bSwarm = b.mode === 'swarm' ? 1 : 0;
-        return bSwarm - aSwarm;
-      }),
+    () => orderWorkflowPresets(workflows),
     [workflows],
   );
   const defaultPresetId =
@@ -161,9 +165,17 @@ export function NewSessionDialog({
   }, [open, handleDismiss]);
 
   const selectedWorkflow = useMemo(
-    () => workflows.find((w) => w.presetId === presetId) ?? workflows[0] ?? null,
-    [workflows, presetId],
+    () =>
+      orderedWorkflows.find((w) => w.presetId === presetId) ??
+      orderedWorkflows[0] ??
+      null,
+    [orderedWorkflows, presetId],
   );
+  const selectedWorkflowRoles = useMemo(
+    () => filterRolesForWorkflow(roles, selectedWorkflow),
+    [roles, selectedWorkflow],
+  );
+  const selectedSwarmStyle = resolveSwarmStyle(selectedWorkflow);
 
   const activeInitialFolder = useMemo(() => {
     if (useCustomPath && customPath.trim()) return customPath.trim();
@@ -450,13 +462,26 @@ export function NewSessionDialog({
                 <div className="grid grid-cols-2 gap-2">
                   {orderedWorkflows.map((wf) => {
                     const active = wf.presetId === presetId;
-                    const isSwarmPreset = wf.mode === 'swarm';
-                    const enabledRoleCount = roles.filter((r) => r.enabled).length;
+                    const swarmStyle = resolveSwarmStyle(wf);
+                    const isSwarmPreset = swarmStyle !== null;
+                    const isCapabilityPreset = swarmStyle === 'capability';
+                    const expertCount = isSwarmPreset
+                      ? countWorkflowExperts(wf, roles)
+                      : 0;
+                    const fallbackCoordinator = isCapabilityPreset
+                      ? 'neon'
+                      : 'tech-lead';
                     return (
                       <button
                         key={wf.presetId}
                         type="button"
+                        data-testid={`new-session-preset-${wf.presetId}`}
                         disabled={submitting}
+                        title={
+                          isCapabilityPreset
+                            ? CAPABILITY_BETA_TOOLTIP
+                            : wf.description
+                        }
                         onClick={() => {
                           if (submittingRef.current) return;
                           setPresetId(wf.presetId);
@@ -487,6 +512,12 @@ export function NewSessionDialog({
                               />
                             )}
                             <span className="truncate">{wf.name}</span>
+                            {isCapabilityPreset && (
+                              <CapabilityBetaBadge
+                                size="xs"
+                                testId={`new-session-beta-badge-${wf.presetId}`}
+                              />
+                            )}
                           </span>
                           <span
                             className="wb-tnum shrink-0 px-1.5 py-0.5 text-[10.5px]"
@@ -502,7 +533,7 @@ export function NewSessionDialog({
                             }}
                           >
                             {isSwarmPreset
-                              ? `智能编排 · ${wf.includeAllEnabledRoles ? enabledRoleCount : wf.stages[0]?.roleIds.length ?? 0} 位专家`
+                              ? `${getSwarmStyleLabel(swarmStyle)} · ${expertCount} 位专家`
                               : `${wf.stages.length} 阶段`}
                           </span>
                         </div>
@@ -510,9 +541,15 @@ export function NewSessionDialog({
                           className="mt-1 truncate text-[11px]"
                           style={{ opacity: 0.78 }}
                         >
-                          {isSwarmPreset
-                            ? `主导人 @${wf.coordinatorRoleId ?? 'tech-lead'} 按角色擅长动态拆解任务组、按需并行调度并实时展示流转`
-                            : wf.stages.map((s) => s.title.replace(/^\d+\.\s*/, '')).join(' → ')}
+                          {isCapabilityPreset
+                            ? wf.description ||
+                              `Beta 测试功能：主导人 @${wf.coordinatorRoleId ?? fallbackCoordinator} 按模型能力与擅长动态派工，成员可直接交接与返工`
+                            : isSwarmPreset
+                              ? wf.description ||
+                                `主导人 @${wf.coordinatorRoleId ?? fallbackCoordinator} 按岗位职责动态拆解任务组、按需并行调度并由主导人裁决`
+                              : wf.stages
+                                  .map((s) => s.title.replace(/^\d+\.\s*/, ''))
+                                  .join(' → ')}
                         </div>
                       </button>
                     );
@@ -545,20 +582,29 @@ export function NewSessionDialog({
                         <span className="truncate">
                           {workflowExpanded
                             ? `收起「${selectedWorkflow.name}」编排详情`
-                            : selectedWorkflow.mode === 'swarm'
-                              ? `展开查看「${selectedWorkflow.name}」主导人与专家池`
-                              : `展开查看「${selectedWorkflow.name}」各阶段与成员分工`}
+                            : selectedSwarmStyle === 'capability'
+                              ? `展开查看「${selectedWorkflow.name}」主导人与能力卡池（Beta 测试功能）`
+                              : selectedSwarmStyle === 'roles'
+                                ? `展开查看「${selectedWorkflow.name}」主导人与岗位专家池`
+                                : `展开查看「${selectedWorkflow.name}」各阶段与成员分工`}
                         </span>
                       </span>
                       <span
-                        className="wb-tnum shrink-0 text-[11px]"
+                        className="wb-tnum flex shrink-0 items-center gap-1.5 text-[11px]"
                         style={{
                           color: 'var(--md-sys-color-on-surface-variant)',
                         }}
                       >
-                        {selectedWorkflow.mode === 'swarm'
-                          ? 'Swarm 模式'
-                          : `${selectedWorkflow.stages.length} 阶段`}
+                        {selectedSwarmStyle === 'capability' ? (
+                          <>
+                            <span>能力编排</span>
+                            <CapabilityBetaBadge size="xs" />
+                          </>
+                        ) : selectedSwarmStyle === 'roles' ? (
+                          <span>岗位编排</span>
+                        ) : (
+                          <span>{selectedWorkflow.stages.length} 阶段</span>
+                        )}
                       </span>
                     </button>
 
@@ -575,7 +621,7 @@ export function NewSessionDialog({
                         >
                           <WorkflowPipelinePreview
                             workflow={selectedWorkflow}
-                            roles={roles}
+                            roles={selectedWorkflowRoles}
                             providers={providers}
                             theme={theme}
                             compact

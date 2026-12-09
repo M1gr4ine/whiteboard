@@ -28,6 +28,8 @@ import {
   getMemberModelLabel,
   getRoleDisplayName,
 } from '../../api/format';
+import { isCapabilityWorkflow } from '../../api/swarmUi';
+import { CapabilityBetaBadge } from '../CapabilityBetaBadge';
 import type {
   ConnectionState,
   FlightDeltaEvent,
@@ -396,7 +398,8 @@ export function EmbeddedBoardView({
   }
 
   // 3. Bound Run View
-  const { run, members } = activeRunDetail;
+  const { run, preset, members } = activeRunDetail;
+  const isCapabilityRun = isCapabilityWorkflow(preset);
   const runFlightEvents = flightEvents.filter((f) => f.runId === run.runId);
   const coordActivity = coordinator
     ? getMemberBotActivity(coordinator, activeRunDetail)
@@ -569,6 +572,19 @@ export function EmbeddedBoardView({
                   title={`负责人模型：${coordModelLabel}`}
                 >
                   {coordModelLabel}
+                </span>
+              )}
+              {isCapabilityRun && (
+                <span
+                  className="inline-flex shrink-0 items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium"
+                  style={{
+                    backgroundColor:
+                      'var(--md-sys-color-surface-container-high)',
+                    color: 'var(--md-sys-color-on-surface-variant)',
+                  }}
+                >
+                  <span>能力编排</span>
+                  <CapabilityBetaBadge size="xs" />
                 </span>
               )}
             </div>

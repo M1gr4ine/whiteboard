@@ -21,6 +21,7 @@ import {
   type CreateRoleProfileRequest,
   type ProviderCapability,
   type RoleProfile,
+  type RoleProfileKind,
   type StandaloneSessionInfo,
   type UpdateRoleProfileRequest,
   type WorkflowPreset,
@@ -55,7 +56,14 @@ import {
   quitDesktopApp,
   setCloseToTray,
 } from '../api/tauriHud';
+import {
+  filterRolesByKind,
+  resolveRoleKind,
+  suggestUniqueCapabilityRoleId,
+} from '../api/swarmUi';
+import { CapabilityBetaBadge } from './CapabilityBetaBadge';
 import { IntegrationsSettingsPanel } from './IntegrationsSettingsPanel';
+import { M3SegmentedControl } from './M3SegmentedControl';
 import {
   WorkflowSettingsPanel,
   type WorkflowPresetDraftInput,
@@ -217,8 +225,9 @@ export function SettingsView({
   const [editTitle, setEditTitle] = useState('');
   const [editResp, setEditResp] = useState('');
 
-  // Inline Create Role form
+  // Inline Create Role / Capability Card form
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [newKind, setNewKind] = useState<RoleProfileKind>('role');
   const [newRoleId, setNewRoleId] = useState('');
   const [newTitle, setNewTitle] = useState('');
   const [newResp, setNewResp] = useState('');
@@ -233,6 +242,8 @@ export function SettingsView({
   const [createError, setCreateError] = useState<string | null>(null);
   const [creatingRole, setCreatingRole] = useState(false);
   const newRoleFileRef = useRef<HTMLInputElement | null>(null);
+  const createFormRef = useRef<HTMLFormElement | null>(null);
+  const roleIdManualRef = useRef(false);
 
   const isLight = theme === 'light';
   const ringTrack = markTrack(isLight);
@@ -315,18 +326,69 @@ export function SettingsView({
     setEditingRoleId(null);
   };
 
+  const getSuggestedCapabilityId = (
+    client: ClientKind,
+    modelChoice: string,
+  ): string => {
+    const prov = providers.find((p) => p.client === client);
+    const effectiveModel =
+      modelChoice === '__default__' ? prov?.defaultModel : modelChoice;
+    return suggestUniqueCapabilityRoleId(
+      effectiveModel || client,
+      roles.map((r) => r.roleId),
+    );
+  };
+
+  const openCreateFormForKind = (kind: RoleProfileKind) => {
+    setShowCreateForm(true);
+    setNewKind(kind);
+    setCreateError(null);
+    if (kind === 'capability') {
+      if (!roleIdManualRef.current) {
+        setNewRoleId(getSuggestedCapabilityId(newClient, newModel));
+      }
+    } else if (!roleIdManualRef.current) {
+      setNewRoleId('');
+    }
+    window.requestAnimationFrame(() => {
+      createFormRef.current?.scrollIntoView({
+        behavior: reducedMotion ? 'auto' : 'smooth',
+        block: 'nearest',
+      });
+    });
+  };
+
+  const handleSelectNewKind = (kind: RoleProfileKind) => {
+    setNewKind(kind);
+    setCreateError(null);
+    if (kind === 'capability') {
+      if (!roleIdManualRef.current) {
+        setNewRoleId(getSuggestedCapabilityId(newClient, newModel));
+      }
+    } else if (!roleIdManualRef.current) {
+      setNewRoleId('');
+    }
+  };
+
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const id = newRoleId.trim().toLowerCase();
     const title = newTitle.trim();
-    const resp = newResp.trim() || `${title}相关职责`;
+    const isCapabilityCreate = newKind === 'capability';
+    const resp =
+      newResp.trim() ||
+      (isCapabilityCreate ? `${title}核心擅长方向` : `${title}相关职责`);
 
     if (!ROLE_ID_REGEX.test(id)) {
-      setCreateError('角色标识需为小写字母/数字开头（1–24位，支持 - 和 _）');
+      setCreateError(
+        `${isCapabilityCreate ? '能力卡' : '角色'}标识需为小写字母/数字开头（1–24位，支持 - 和 _）`,
+      );
       return;
     }
     if (!title) {
-      setCreateError('请填写角色名称');
+      setCreateError(
+        isCapabilityCreate ? '请填写能力卡名称' : '请填写角色名称',
+      );
       return;
     }
     if (roles.some((r) => r.roleId === id)) {
@@ -355,6 +417,7 @@ export function SettingsView({
 
       const res = await onCreateRole({
         roleId: id,
+        kind: newKind,
         title,
         responsibilities: resp,
         client: newClient,
@@ -365,6 +428,7 @@ export function SettingsView({
         enabled: true,
       });
       if (res) {
+        roleIdManualRef.current = false;
         setNewRoleId('');
         setNewTitle('');
         setNewResp('');
@@ -404,6 +468,463 @@ export function SettingsView({
   );
   const newRoleForbidsReadOnly =
     newClient === 'antigravity' || newClient === 'deepseek';
+  const roleProfiles = filterRolesByKind(roles, 'role');
+  const capabilityProfiles = filterRolesByKind(roles, 'capability');
+
+  const renderRoleRow = (role: RoleProfile) => {
+    const provider = providers.find((p) => p.client === role.client);
+    const reasoningCap = resolveModelReasoningCapability(
+      role.client,
+      role.model,
+      providers,
+    );
+    const forbidsReadOnly =
+      role.client === 'antigravity' || role.client === 'deepseek';
+    const isBusy = busyRoleId === role.roleId;
+    const isEditing = editingRoleId === role.roleId;
+    const isCustom = role.builtin === false;
+    const isCapabilityCard = resolveRoleKind(role) === 'capability';
+    const selectedModelInfo = role.model
+      ? provider?.models.find((m) => m.id === role.model)
+      : undefined;
+    const selectedModelTitle = role.model
+      ? `${selectedModelInfo?.label ?? role.model}${selectedModelInfo?.quota ? ` (${Math.round(selectedModelInfo.quota.left)}%)` : ''}`
+      : `默认 · ${provider?.defaultModel ?? 'default'}`;
+
+    return (
+      <div
+        key={role.roleId}
+        data-testid={`role-row-${role.roleId}`}
+        className="px-5 py-4 space-y-3"
+        style={{
+          borderColor: 'var(--md-sys-color-outline-variant)',
+          opacity: role.enabled ? 1 : 0.62,
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex min-w-[220px] flex-1 items-center gap-3.5">
+            {/* Avatar frame (38×38 overflow-hidden, inset 22px bot or uploaded img) */}
+            <label
+              className="group relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-full"
+              style={{
+                backgroundColor: 'var(--md-sys-color-surface-container-high)',
+              }}
+              title="点击上传头像"
+            >
+              {role.avatarUrl ? (
+                <img
+                  src={role.avatarUrl}
+                  alt={role.title}
+                  className="h-full w-full rounded-full object-cover"
+                />
+              ) : (
+                <AgentBotAvatar
+                  client={role.client}
+                  size={22}
+                  activity="idle"
+                  light={isLight}
+                  reducedMotion
+                />
+              )}
+              <span className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
+                <Upload size={13} className="text-white" />
+              </span>
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  void handleRoleAvatarUpload(
+                    role.roleId,
+                    e.target.files?.[0],
+                  );
+                  e.target.value = '';
+                }}
+              />
+            </label>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="text-[14px] font-medium"
+                  style={{
+                    color: 'var(--md-sys-color-on-surface)',
+                  }}
+                >
+                  {role.title || getRoleDisplayName(role.roleId, roles)}
+                </span>
+                <span
+                  className="wb-mono text-[11.5px]"
+                  style={{
+                    color: 'var(--md-sys-color-on-surface-variant)',
+                  }}
+                >
+                  @{role.roleId}
+                </span>
+                {isCustom && (
+                  <span
+                    className="px-2 py-0.5 text-[10px]"
+                    style={{
+                      borderRadius: '8px',
+                      backgroundColor: 'var(--md-sys-color-secondary-container)',
+                      color: 'var(--md-sys-color-on-secondary-container)',
+                    }}
+                  >
+                    自定义
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    isEditing ? setEditingRoleId(null) : beginEditRole(role)
+                  }
+                  className="m3-interactive inline-flex h-6 w-6 items-center justify-center rounded-full"
+                  style={{
+                    color: 'var(--md-sys-color-on-surface-variant)',
+                  }}
+                  title={isCapabilityCard ? '编辑名称与擅长' : '编辑名称与职责'}
+                  aria-label={`编辑 ${role.roleId}`}
+                >
+                  <Pencil size={12} />
+                </button>
+                {role.avatarUrl && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() =>
+                      void handlePatchRole(role.roleId, {
+                        avatarUrl: null,
+                      })
+                    }
+                    className="text-[11px]"
+                    style={{
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                  >
+                    恢复默认头像
+                  </button>
+                )}
+              </div>
+              <div
+                className="mt-0.5 truncate text-[12px]"
+                style={{
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                }}
+                title={role.responsibilities}
+              >
+                {isCapabilityCard ? `擅长：${role.responsibilities}` : role.responsibilities}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex w-full flex-wrap items-center gap-2">
+            <select
+              aria-label={`${role.roleId} 客户端`}
+              disabled={isBusy}
+              value={role.client}
+              onChange={(e) => {
+                const nextClient = e.target.value as ClientKind;
+                const nextProv = providers.find((p) => p.client === nextClient);
+                const nextModel = nextProv?.requiresHoldConfirmForCustomModel
+                  ? null
+                  : (nextProv?.defaultModel ?? null);
+                const nextCap = resolveModelReasoningCapability(
+                  nextClient,
+                  nextModel,
+                  providers,
+                );
+                const nextForbidsReadOnly =
+                  nextClient === 'antigravity' || nextClient === 'deepseek';
+                const keepEffort =
+                  role.reasoningEffort &&
+                  nextCap.options.some((o) => o.id === role.reasoningEffort);
+
+                void handlePatchRole(role.roleId, {
+                  client: nextClient,
+                  model: nextModel,
+                  ...(role.reasoningEffort && !keepEffort
+                    ? { reasoningEffort: null }
+                    : {}),
+                  ...(nextForbidsReadOnly && role.sandboxMode === 'read-only'
+                    ? { sandboxMode: 'workspace-write' }
+                    : {}),
+                });
+              }}
+              className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12.5px]"
+              style={{
+                borderRadius: '10px',
+                backgroundColor: 'var(--md-sys-color-surface-container)',
+                borderColor: 'var(--md-sys-color-outline-variant)',
+                color: 'var(--md-sys-color-on-surface)',
+              }}
+            >
+              {providers.map((p) => (
+                <option key={p.client} value={p.client}>
+                  {p.displayName}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label={`${role.roleId} 模型`}
+              disabled={isBusy}
+              value={role.model ?? '__default__'}
+              onChange={(e) => {
+                const val = e.target.value;
+                const nextModel = val === '__default__' ? null : val;
+                const nextCap = resolveModelReasoningCapability(
+                  role.client,
+                  nextModel,
+                  providers,
+                );
+                const keepEffort =
+                  role.reasoningEffort &&
+                  nextCap.options.some((o) => o.id === role.reasoningEffort);
+                void handlePatchRole(role.roleId, {
+                  model: nextModel,
+                  ...(role.reasoningEffort && !keepEffort
+                    ? { reasoningEffort: null }
+                    : {}),
+                });
+              }}
+              className="wb-mono h-9 w-[208px] max-w-full truncate border px-2.5 text-[12px]"
+              style={{
+                borderRadius: '10px',
+                backgroundColor: 'var(--md-sys-color-surface-container)',
+                borderColor: 'var(--md-sys-color-outline-variant)',
+                color: 'var(--md-sys-color-on-surface)',
+              }}
+              title={selectedModelTitle}
+            >
+              <option value="__default__">
+                默认 · {provider?.defaultModel ?? 'default'}
+              </option>
+              {(provider?.models ?? []).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                  {m.quota ? ` (${Math.round(m.quota.left)}%)` : ''}
+                </option>
+              ))}
+            </select>
+
+            {reasoningCap.supported ? (
+              <select
+                aria-label={`${role.roleId} 思考等级`}
+                data-testid={`role-effort-${role.roleId}`}
+                disabled={isBusy}
+                value={role.reasoningEffort ?? '__default__'}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  void handlePatchRole(role.roleId, {
+                    reasoningEffort: val === '__default__' ? null : val,
+                  });
+                }}
+                className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12px]"
+                style={{
+                  borderRadius: '10px',
+                  backgroundColor: 'var(--md-sys-color-surface-container)',
+                  borderColor: 'var(--md-sys-color-outline-variant)',
+                  color: 'var(--md-sys-color-on-surface)',
+                }}
+                title={
+                  reasoningCap.notice ||
+                  (isCapabilityCard
+                    ? '设置该能力卡的推理/思考等级'
+                    : '设置该岗位的推理/思考等级')
+                }
+              >
+                <option value="__default__">
+                  默认思考
+                  {reasoningCap.defaultEffort
+                    ? ` · ${formatReasoningEffortShort(reasoningCap.defaultEffort)}`
+                    : ''}
+                </option>
+                {role.reasoningEffort &&
+                  !reasoningCap.options.some(
+                    (o) => o.id === role.reasoningEffort,
+                  ) && (
+                    <option value={role.reasoningEffort}>
+                      {formatReasoningEffortLabel(role.reasoningEffort)}
+                    </option>
+                  )}
+                {reasoningCap.options.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <select
+                aria-label={`${role.roleId} 思考等级`}
+                data-testid={`role-effort-${role.roleId}`}
+                disabled
+                value=""
+                className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12px] disabled:opacity-60"
+                style={{
+                  borderRadius: '10px',
+                  backgroundColor: 'var(--md-sys-color-surface-container)',
+                  borderColor: 'var(--md-sys-color-outline-variant)',
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                }}
+                title={
+                  reasoningCap.notice ||
+                  '当前模型未暴露自定义思考等级，由模型自动托管'
+                }
+              >
+                <option value="">自动（模型托管）</option>
+              </select>
+            )}
+
+            <select
+              aria-label={`${role.roleId} 沙箱权限`}
+              disabled={isBusy}
+              value={
+                forbidsReadOnly
+                  ? 'workspace-write'
+                  : (role.sandboxMode ??
+                    (role.roleId === 'reviewer' ||
+                    role.roleId === 'fact-checker' ||
+                    role.roleId === 'investigator' ||
+                    role.roleId === 'sol' ||
+                    role.roleId === 'terra'
+                      ? 'read-only'
+                      : 'workspace-write'))
+              }
+              onChange={(e) => {
+                const val = e.target.value as 'workspace-write' | 'read-only';
+                void handlePatchRole(role.roleId, {
+                  sandboxMode: val,
+                });
+              }}
+              className="h-9 w-[114px] max-w-full truncate border px-2 text-[12px]"
+              style={{
+                borderRadius: '10px',
+                backgroundColor: 'var(--md-sys-color-surface-container)',
+                borderColor: 'var(--md-sys-color-outline-variant)',
+                color: 'var(--md-sys-color-on-surface)',
+              }}
+              title={
+                forbidsReadOnly
+                  ? 'Antigravity / DeepSeek ACP 通道当前仅支持工作区读写权限；如需强只读隔离请选 Codex 或 Claude Code'
+                  : '沙箱权限：只读适合调研与审查，工作区读写适合开发实现'
+              }
+            >
+              <option value="workspace-write">工作区读写</option>
+              <option value="read-only" disabled={forbidsReadOnly}>
+                {forbidsReadOnly ? '只读沙箱（当前客户端不支持）' : '只读沙箱'}
+              </option>
+            </select>
+
+            <M3Switch
+              checked={role.enabled}
+              disabled={isBusy}
+              label={`启用 ${role.roleId}`}
+              onToggle={() =>
+                void handlePatchRole(role.roleId, {
+                  enabled: !role.enabled,
+                })
+              }
+            />
+
+            {isCustom && (
+              <button
+                type="button"
+                data-testid={`delete-role-${role.roleId}`}
+                disabled={isBusy}
+                onClick={() => void handleDeleteCustomRole(role.roleId)}
+                title={isCapabilityCard ? '删除自定义能力卡' : '删除自定义角色'}
+                className="m3-interactive flex h-8 w-8 items-center justify-center rounded-full disabled:opacity-50"
+                style={{ color: 'var(--md-sys-color-error)' }}
+                aria-label={`删除 ${role.roleId}`}
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Inline Name & Responsibilities / Strengths Editor (kind is immutable after creation) */}
+        {isEditing && (
+          <div
+            className="space-y-2 pt-2"
+            style={{
+              borderTop: '1px solid var(--md-sys-color-outline-variant)',
+            }}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                placeholder={isCapabilityCard ? '能力卡名称' : '角色名称'}
+                aria-label={isCapabilityCard ? '能力卡名称' : '角色名称'}
+                className="h-9 w-40 border px-3 text-[12.5px]"
+                style={{
+                  borderRadius: '10px',
+                  backgroundColor: 'var(--md-sys-color-surface-container)',
+                  borderColor: 'var(--md-sys-color-outline-variant)',
+                  color: 'var(--md-sys-color-on-surface)',
+                }}
+              />
+              <label className="flex min-w-[200px] flex-1 items-center gap-2">
+                <span
+                  className="shrink-0 text-[12px] font-medium"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  {isCapabilityCard ? '擅长' : '职责'}
+                </span>
+                <input
+                  type="text"
+                  value={editResp}
+                  onChange={(e) => setEditResp(e.target.value)}
+                  placeholder={isCapabilityCard ? '擅长方向' : '职责说明'}
+                  className="h-9 min-w-0 flex-1 border px-3 text-[12.5px]"
+                  style={{
+                    borderRadius: '10px',
+                    backgroundColor: 'var(--md-sys-color-surface-container)',
+                    borderColor: 'var(--md-sys-color-outline-variant)',
+                    color: 'var(--md-sys-color-on-surface)',
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void saveEditRole(role.roleId)}
+                className="m3-interactive h-9 px-3.5 text-[12px] font-medium"
+                style={{
+                  borderRadius: '18px',
+                  backgroundColor: 'var(--md-sys-color-primary)',
+                  color: 'var(--md-sys-color-on-primary)',
+                }}
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingRoleId(null)}
+                className="m3-interactive h-9 px-3 text-[12px]"
+                style={{
+                  borderRadius: '18px',
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                }}
+              >
+                取消
+              </button>
+            </div>
+            {isCapabilityCard && (
+              <div
+                className="text-[11.5px]"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                提示：更换模型后记得同步更新擅长与名称
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -552,13 +1073,13 @@ export function SettingsView({
                 </div>
               </section>
 
-              {/* Roles Header + Probe Models + Add Role Action */}
+              {/* Roles & Capability Cards Header + Probe Models + Add Action */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <span
                   className="text-[13px] font-medium"
                   style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                 >
-                  协作角色 ({roles.length})
+                  岗位与能力卡 ({roles.length})
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -588,8 +1109,12 @@ export function SettingsView({
                     type="button"
                     data-testid="add-role-toggle-btn"
                     onClick={() => {
-                      setShowCreateForm((v) => !v);
-                      setCreateError(null);
+                      if (showCreateForm) {
+                        setShowCreateForm(false);
+                        setCreateError(null);
+                      } else {
+                        openCreateFormForKind(newKind);
+                      }
                     }}
                     className="m3-interactive inline-flex h-9 items-center gap-1.5 px-3.5 text-[12.5px] font-medium"
                     style={{
@@ -599,14 +1124,15 @@ export function SettingsView({
                     }}
                   >
                     {showCreateForm ? <X size={14} /> : <Plus size={14} />}
-                    <span>{showCreateForm ? '收起' : '添加角色'}</span>
+                    <span>{showCreateForm ? '收起' : '添加岗位 / 能力卡'}</span>
                   </button>
                 </div>
               </div>
 
-              {/* Inline Create Custom Role Form */}
+              {/* Inline Create Custom Role / Capability Card Form */}
               {showCreateForm && (
                 <form
+                  ref={createFormRef}
                   onSubmit={(e) => void handleCreateSubmit(e)}
                   data-testid="create-role-form"
                   className="space-y-3.5 border p-5"
@@ -617,6 +1143,50 @@ export function SettingsView({
                     borderColor: 'var(--md-sys-color-primary)',
                   }}
                 >
+                  {/* Kind Selector (only selectable on creation; immutable afterwards) */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="text-[12px] font-medium"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        类型（创建后不可更改）
+                      </span>
+                      {newKind === 'capability' && (
+                        <span
+                          className="text-[11px]"
+                          style={{
+                            color: 'var(--md-sys-color-on-surface-variant)',
+                          }}
+                        >
+                          能力编排（Beta 测试功能）
+                        </span>
+                      )}
+                    </div>
+                    <M3SegmentedControl<RoleProfileKind>
+                      ariaLabel="选择新建类型"
+                      testId="create-role-kind-segmented"
+                      size="sm"
+                      value={newKind}
+                      onChange={handleSelectNewKind}
+                      options={[
+                        {
+                          value: 'role',
+                          label: '岗位（岗位编排）',
+                          testId: 'create-role-kind-role',
+                        },
+                        {
+                          value: 'capability',
+                          label: '能力卡（能力编排）',
+                          badge: <CapabilityBetaBadge size="xs" />,
+                          testId: 'create-role-kind-capability',
+                        },
+                      ]}
+                    />
+                  </div>
+
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3">
                       <div
@@ -691,54 +1261,114 @@ export function SettingsView({
                   </div>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      data-testid="create-role-id-input"
-                      value={newRoleId}
-                      onChange={(e) => setNewRoleId(e.target.value)}
-                      placeholder="角色标识，例如 devops"
-                      className="wb-mono h-10 border px-3 text-[13px]"
-                      style={{
-                        borderRadius: '10px',
-                        backgroundColor: 'var(--md-sys-color-surface-container)',
-                        borderColor: 'var(--md-sys-color-outline-variant)',
-                        color: 'var(--md-sys-color-on-surface)',
-                      }}
-                    />
-                    <input
-                      type="text"
-                      data-testid="create-role-title-input"
-                      value={newTitle}
-                      onChange={(e) => setNewTitle(e.target.value)}
-                      placeholder="显示名称，例如 运维工程师"
-                      className="h-10 border px-3 text-[13px]"
-                      style={{
-                        borderRadius: '10px',
-                        backgroundColor: 'var(--md-sys-color-surface-container)',
-                        borderColor: 'var(--md-sys-color-outline-variant)',
-                        color: 'var(--md-sys-color-on-surface)',
-                      }}
-                    />
+                    <label className="space-y-1">
+                      <span
+                        className="block text-[11.5px] font-medium"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {newKind === 'capability'
+                          ? '能力卡标识（按模型自动生成，可改）'
+                          : '岗位标识'}
+                      </span>
+                      <input
+                        type="text"
+                        data-testid="create-role-id-input"
+                        value={newRoleId}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setNewRoleId(val);
+                          roleIdManualRef.current = val.trim().length > 0;
+                        }}
+                        placeholder={
+                          newKind === 'capability'
+                            ? '例如 neon、astra、opus'
+                            : '角色标识，例如 devops'
+                        }
+                        className="wb-mono h-10 w-full border px-3 text-[13px]"
+                        style={{
+                          borderRadius: '10px',
+                          backgroundColor: 'var(--md-sys-color-surface-container)',
+                          borderColor: 'var(--md-sys-color-outline-variant)',
+                          color: 'var(--md-sys-color-on-surface)',
+                        }}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span
+                        className="block text-[11.5px] font-medium"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {newKind === 'capability' ? '能力卡名称' : '显示名称'}
+                      </span>
+                      <input
+                        type="text"
+                        data-testid="create-role-title-input"
+                        value={newTitle}
+                        onChange={(e) => setNewTitle(e.target.value)}
+                        placeholder={
+                          newKind === 'capability'
+                            ? '例如 Claude Opus 5.5'
+                            : '显示名称，例如 运维工程师'
+                        }
+                        className="h-10 w-full border px-3 text-[13px]"
+                        style={{
+                          borderRadius: '10px',
+                          backgroundColor: 'var(--md-sys-color-surface-container)',
+                          borderColor: 'var(--md-sys-color-outline-variant)',
+                          color: 'var(--md-sys-color-on-surface)',
+                        }}
+                      />
+                    </label>
                   </div>
 
-                  <input
-                    type="text"
-                    data-testid="create-role-resp-input"
-                    value={newResp}
-                    onChange={(e) => setNewResp(e.target.value)}
-                    placeholder="职责描述，例如 部署流水线、环境监控与发布验证"
-                    className="h-10 w-full border px-3 text-[13px]"
-                    style={{
-                      borderRadius: '10px',
-                      backgroundColor: 'var(--md-sys-color-surface-container)',
-                      borderColor: 'var(--md-sys-color-outline-variant)',
-                      color: 'var(--md-sys-color-on-surface)',
-                    }}
-                  />
+                  <label className="block space-y-1">
+                    <span
+                      className="block text-[11.5px] font-medium"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {newKind === 'capability' ? '擅长' : '职责'}
+                    </span>
+                    <input
+                      type="text"
+                      data-testid="create-role-resp-input"
+                      value={newResp}
+                      onChange={(e) => setNewResp(e.target.value)}
+                      placeholder={
+                        newKind === 'capability'
+                          ? '擅长方向，例如 复杂架构拆解、并发事务实现与代码审查'
+                          : '职责描述，例如 部署流水线、环境监控与发布验证'
+                      }
+                      className="h-10 w-full border px-3 text-[13px]"
+                      style={{
+                        borderRadius: '10px',
+                        backgroundColor: 'var(--md-sys-color-surface-container)',
+                        borderColor: 'var(--md-sys-color-outline-variant)',
+                        color: 'var(--md-sys-color-on-surface)',
+                      }}
+                    />
+                  </label>
+
+                  {newKind === 'capability' && (
+                    <div
+                      className="text-[11.5px]"
+                      style={{
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      提示：更换模型后记得同步更新擅长与名称
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <select
+                        aria-label="新建客户端"
                         value={newClient}
                         onChange={(e) => {
                           const next = e.target.value as ClientKind;
@@ -746,6 +1376,14 @@ export function SettingsView({
                           setNewModel('__default__');
                           if (next === 'antigravity' || next === 'deepseek') {
                             setNewSandboxMode('workspace-write');
+                          }
+                          if (
+                            newKind === 'capability' &&
+                            !roleIdManualRef.current
+                          ) {
+                            setNewRoleId(
+                              getSuggestedCapabilityId(next, '__default__'),
+                            );
                           }
                           const nextCap = resolveModelReasoningCapability(
                             next,
@@ -778,10 +1416,19 @@ export function SettingsView({
                       </select>
 
                       <select
+                        aria-label="新建模型"
                         value={newModel}
                         onChange={(e) => {
                           const val = e.target.value;
                           setNewModel(val);
+                          if (
+                            newKind === 'capability' &&
+                            !roleIdManualRef.current
+                          ) {
+                            setNewRoleId(
+                              getSuggestedCapabilityId(newClient, val),
+                            );
+                          }
                           const nextCap = resolveModelReasoningCapability(
                             newClient,
                             val === '__default__' ? null : val,
@@ -841,7 +1488,9 @@ export function SettingsView({
                           }}
                           title={
                             newRoleReasoningCap.notice ||
-                            '设置该岗位推理/思考等级'
+                            (newKind === 'capability'
+                              ? '设置该能力卡推理/思考等级'
+                              : '设置该岗位推理/思考等级')
                           }
                         >
                           <option value="__default__">
@@ -963,503 +1612,153 @@ export function SettingsView({
                 </form>
               )}
 
-              {/* Role Profile List */}
-              <section
-                className="overflow-hidden border"
-                style={{
-                  borderRadius: '20px',
-                  backgroundColor: 'var(--md-sys-color-surface-container-low)',
-                  borderColor: 'var(--md-sys-color-outline-variant)',
-                }}
-              >
-                <div
-                  className="divide-y"
-                  style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
-                >
-                  {roles.map((role) => {
-                    const provider = providers.find(
-                      (p) => p.client === role.client,
-                    );
-                    const reasoningCap = resolveModelReasoningCapability(
-                      role.client,
-                      role.model,
-                      providers,
-                    );
-                    const forbidsReadOnly =
-                      role.client === 'antigravity' ||
-                      role.client === 'deepseek';
-                    const isBusy = busyRoleId === role.roleId;
-                    const isEditing = editingRoleId === role.roleId;
-                    const isCustom = role.builtin === false;
-                    const selectedModelInfo = role.model
-                      ? provider?.models.find((m) => m.id === role.model)
-                      : undefined;
-                    const selectedModelTitle = role.model
-                      ? `${selectedModelInfo?.label ?? role.model}${selectedModelInfo?.quota ? ` (${Math.round(selectedModelInfo.quota.left)}%)` : ''}`
-                      : `默认 · ${provider?.defaultModel ?? 'default'}`;
-
-                    return (
-                      <div
-                        key={role.roleId}
-                        data-testid={`role-row-${role.roleId}`}
-                        className="px-5 py-4 space-y-3"
+              {/* Group 1: 岗位（岗位编排） */}
+              <div className="space-y-2.5" data-testid="role-group-role">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="text-[13.5px] font-semibold"
+                        style={{ color: 'var(--md-sys-color-on-surface)' }}
+                      >
+                        岗位（岗位编排）
+                      </span>
+                      <span
+                        className="wb-tnum text-[12px]"
                         style={{
-                          borderColor: 'var(--md-sys-color-outline-variant)',
-                          opacity: role.enabled ? 1 : 0.62,
+                          color: 'var(--md-sys-color-on-surface-variant)',
                         }}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-4">
-                          <div className="flex min-w-[220px] flex-1 items-center gap-3.5">
-                            {/* Avatar frame (38×38 overflow-hidden, inset 22px bot or uploaded img) */}
-                            <label
-                              className="group relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-full"
-                              style={{
-                                backgroundColor:
-                                  'var(--md-sys-color-surface-container-high)',
-                              }}
-                              title="点击上传角色头像"
-                            >
-                              {role.avatarUrl ? (
-                                <img
-                                  src={role.avatarUrl}
-                                  alt={role.title}
-                                  className="h-full w-full rounded-full object-cover"
-                                />
-                              ) : (
-                                <AgentBotAvatar
-                                  client={role.client}
-                                  size={22}
-                                  activity="idle"
-                                  light={isLight}
-                                  reducedMotion
-                                />
-                              )}
-                              <span className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
-                                <Upload size={13} className="text-white" />
-                              </span>
-                              <input
-                                type="file"
-                                accept="image/*"
-                                className="hidden"
-                                onChange={(e) => {
-                                  void handleRoleAvatarUpload(
-                                    role.roleId,
-                                    e.target.files?.[0],
-                                  );
-                                  e.target.value = '';
-                                }}
-                              />
-                            </label>
-
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span
-                                  className="text-[14px] font-medium"
-                                  style={{
-                                    color: 'var(--md-sys-color-on-surface)',
-                                  }}
-                                >
-                                  {role.title ||
-                                    getRoleDisplayName(role.roleId, roles)}
-                                </span>
-                                <span
-                                  className="wb-mono text-[11.5px]"
-                                  style={{
-                                    color:
-                                      'var(--md-sys-color-on-surface-variant)',
-                                  }}
-                                >
-                                  @{role.roleId}
-                                </span>
-                                {isCustom && (
-                                  <span
-                                    className="px-2 py-0.5 text-[10px]"
-                                    style={{
-                                      borderRadius: '8px',
-                                      backgroundColor:
-                                        'var(--md-sys-color-secondary-container)',
-                                      color:
-                                        'var(--md-sys-color-on-secondary-container)',
-                                    }}
-                                  >
-                                    自定义
-                                  </span>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    isEditing
-                                      ? setEditingRoleId(null)
-                                      : beginEditRole(role)
-                                  }
-                                  className="m3-interactive inline-flex h-6 w-6 items-center justify-center rounded-full"
-                                  style={{
-                                    color:
-                                      'var(--md-sys-color-on-surface-variant)',
-                                  }}
-                                  title="编辑名称与职责"
-                                  aria-label={`编辑 ${role.roleId}`}
-                                >
-                                  <Pencil size={12} />
-                                </button>
-                                {role.avatarUrl && (
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() =>
-                                      void handlePatchRole(role.roleId, {
-                                        avatarUrl: null,
-                                      })
-                                    }
-                                    className="text-[11px]"
-                                    style={{
-                                      color:
-                                        'var(--md-sys-color-on-surface-variant)',
-                                    }}
-                                  >
-                                    恢复默认头像
-                                  </button>
-                                )}
-                              </div>
-                              <div
-                                className="mt-0.5 truncate text-[12px]"
-                                style={{
-                                  color:
-                                    'var(--md-sys-color-on-surface-variant)',
-                                }}
-                              >
-                                {role.responsibilities}
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex w-full flex-wrap items-center gap-2">
-                            <select
-                              aria-label={`${role.roleId} 客户端`}
-                              disabled={isBusy}
-                              value={role.client}
-                              onChange={(e) => {
-                                const nextClient = e.target.value as ClientKind;
-                                const nextProv = providers.find(
-                                  (p) => p.client === nextClient,
-                                );
-                                const nextModel =
-                                  nextProv?.requiresHoldConfirmForCustomModel
-                                    ? null
-                                    : (nextProv?.defaultModel ?? null);
-                                const nextCap = resolveModelReasoningCapability(
-                                  nextClient,
-                                  nextModel,
-                                  providers,
-                                );
-                                const nextForbidsReadOnly =
-                                  nextClient === 'antigravity' ||
-                                  nextClient === 'deepseek';
-                                const keepEffort =
-                                  role.reasoningEffort &&
-                                  nextCap.options.some(
-                                    (o) => o.id === role.reasoningEffort,
-                                  );
-
-                                void handlePatchRole(role.roleId, {
-                                  client: nextClient,
-                                  model: nextModel,
-                                  ...(role.reasoningEffort && !keepEffort
-                                    ? { reasoningEffort: null }
-                                    : {}),
-                                  ...(nextForbidsReadOnly &&
-                                  role.sandboxMode === 'read-only'
-                                    ? { sandboxMode: 'workspace-write' }
-                                    : {}),
-                                });
-                              }}
-                              className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12.5px]"
-                              style={{
-                                borderRadius: '10px',
-                                backgroundColor:
-                                  'var(--md-sys-color-surface-container)',
-                                borderColor:
-                                  'var(--md-sys-color-outline-variant)',
-                                color: 'var(--md-sys-color-on-surface)',
-                              }}
-                            >
-                              {providers.map((p) => (
-                                <option key={p.client} value={p.client}>
-                                  {p.displayName}
-                                </option>
-                              ))}
-                            </select>
-
-                            <select
-                              aria-label={`${role.roleId} 模型`}
-                              disabled={isBusy}
-                              value={role.model ?? '__default__'}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                const nextModel =
-                                  val === '__default__' ? null : val;
-                                const nextCap = resolveModelReasoningCapability(
-                                  role.client,
-                                  nextModel,
-                                  providers,
-                                );
-                                const keepEffort =
-                                  role.reasoningEffort &&
-                                  nextCap.options.some(
-                                    (o) => o.id === role.reasoningEffort,
-                                  );
-                                void handlePatchRole(role.roleId, {
-                                  model: nextModel,
-                                  ...(role.reasoningEffort && !keepEffort
-                                    ? { reasoningEffort: null }
-                                    : {}),
-                                });
-                              }}
-                              className="wb-mono h-9 w-[208px] max-w-full truncate border px-2.5 text-[12px]"
-                              style={{
-                                borderRadius: '10px',
-                                backgroundColor:
-                                  'var(--md-sys-color-surface-container)',
-                                borderColor:
-                                  'var(--md-sys-color-outline-variant)',
-                                color: 'var(--md-sys-color-on-surface)',
-                              }}
-                              title={selectedModelTitle}
-                            >
-                              <option value="__default__">
-                                默认 · {provider?.defaultModel ?? 'default'}
-                              </option>
-                              {(provider?.models ?? []).map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.label}
-                                  {m.quota
-                                    ? ` (${Math.round(m.quota.left)}%)`
-                                    : ''}
-                                </option>
-                              ))}
-                            </select>
-
-                            {reasoningCap.supported ? (
-                              <select
-                                aria-label={`${role.roleId} 思考等级`}
-                                data-testid={`role-effort-${role.roleId}`}
-                                disabled={isBusy}
-                                value={role.reasoningEffort ?? '__default__'}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  void handlePatchRole(role.roleId, {
-                                    reasoningEffort:
-                                      val === '__default__' ? null : val,
-                                  });
-                                }}
-                                className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12px]"
-                                style={{
-                                  borderRadius: '10px',
-                                  backgroundColor:
-                                    'var(--md-sys-color-surface-container)',
-                                  borderColor:
-                                    'var(--md-sys-color-outline-variant)',
-                                  color: 'var(--md-sys-color-on-surface)',
-                                }}
-                                title={
-                                  reasoningCap.notice ||
-                                  '设置该岗位的推理/思考等级'
-                                }
-                              >
-                                <option value="__default__">
-                                  默认思考
-                                  {reasoningCap.defaultEffort
-                                    ? ` · ${formatReasoningEffortShort(reasoningCap.defaultEffort)}`
-                                    : ''}
-                                </option>
-                                {role.reasoningEffort &&
-                                  !reasoningCap.options.some(
-                                    (o) => o.id === role.reasoningEffort,
-                                  ) && (
-                                    <option value={role.reasoningEffort}>
-                                      {formatReasoningEffortLabel(
-                                        role.reasoningEffort,
-                                      )}
-                                    </option>
-                                  )}
-                                {reasoningCap.options.map((opt) => (
-                                  <option key={opt.id} value={opt.id}>
-                                    {opt.label}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : (
-                              <select
-                                aria-label={`${role.roleId} 思考等级`}
-                                data-testid={`role-effort-${role.roleId}`}
-                                disabled
-                                value=""
-                                className="h-9 w-[126px] max-w-full truncate border px-2.5 text-[12px] disabled:opacity-60"
-                                style={{
-                                  borderRadius: '10px',
-                                  backgroundColor:
-                                    'var(--md-sys-color-surface-container)',
-                                  borderColor:
-                                    'var(--md-sys-color-outline-variant)',
-                                  color:
-                                    'var(--md-sys-color-on-surface-variant)',
-                                }}
-                                title={
-                                  reasoningCap.notice ||
-                                  '当前模型未暴露自定义思考等级，由模型自动托管'
-                                }
-                              >
-                                <option value="">自动（模型托管）</option>
-                              </select>
-                            )}
-
-                            <select
-                              aria-label={`${role.roleId} 沙箱权限`}
-                              disabled={isBusy}
-                              value={
-                                forbidsReadOnly
-                                  ? 'workspace-write'
-                                  : (role.sandboxMode ??
-                                    (role.roleId === 'reviewer' ||
-                                    role.roleId === 'fact-checker'
-                                      ? 'read-only'
-                                      : 'workspace-write'))
-                              }
-                              onChange={(e) => {
-                                const val = e.target.value as
-                                  | 'workspace-write'
-                                  | 'read-only';
-                                void handlePatchRole(role.roleId, {
-                                  sandboxMode: val,
-                                });
-                              }}
-                              className="h-9 w-[114px] max-w-full truncate border px-2 text-[12px]"
-                              style={{
-                                borderRadius: '10px',
-                                backgroundColor:
-                                  'var(--md-sys-color-surface-container)',
-                                borderColor:
-                                  'var(--md-sys-color-outline-variant)',
-                                color: 'var(--md-sys-color-on-surface)',
-                              }}
-                              title={
-                                forbidsReadOnly
-                                  ? 'Antigravity / DeepSeek ACP 通道当前仅支持工作区读写权限；如需强只读隔离请选 Codex 或 Claude Code'
-                                  : '沙箱权限：只读适合审查岗位，工作区读写适合研发岗位'
-                              }
-                            >
-                              <option value="workspace-write">工作区读写</option>
-                              <option
-                                value="read-only"
-                                disabled={forbidsReadOnly}
-                              >
-                                {forbidsReadOnly
-                                  ? '只读沙箱（当前客户端不支持）'
-                                  : '只读沙箱'}
-                              </option>
-                            </select>
-
-                            <M3Switch
-                              checked={role.enabled}
-                              disabled={isBusy}
-                              label={`启用 ${role.roleId}`}
-                              onToggle={() =>
-                                void handlePatchRole(role.roleId, {
-                                  enabled: !role.enabled,
-                                })
-                              }
-                            />
-
-                            {isCustom && (
-                              <button
-                                type="button"
-                                data-testid={`delete-role-${role.roleId}`}
-                                disabled={isBusy}
-                                onClick={() =>
-                                  void handleDeleteCustomRole(role.roleId)
-                                }
-                                title="删除自定义角色"
-                                className="m3-interactive flex h-8 w-8 items-center justify-center rounded-full disabled:opacity-50"
-                                style={{ color: 'var(--md-sys-color-error)' }}
-                                aria-label={`删除 ${role.roleId}`}
-                              >
-                                <Trash2 size={14} />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Inline Name & Responsibilities Editor */}
-                        {isEditing && (
-                          <div
-                            className="flex flex-wrap items-center gap-2 pt-1"
-                            style={{
-                              borderTop:
-                                '1px solid var(--md-sys-color-outline-variant)',
-                            }}
-                          >
-                            <input
-                              type="text"
-                              value={editTitle}
-                              onChange={(e) => setEditTitle(e.target.value)}
-                              placeholder="角色名称"
-                              className="h-9 w-40 border px-3 text-[12.5px]"
-                              style={{
-                                borderRadius: '10px',
-                                backgroundColor:
-                                  'var(--md-sys-color-surface-container)',
-                                borderColor:
-                                  'var(--md-sys-color-outline-variant)',
-                                color: 'var(--md-sys-color-on-surface)',
-                              }}
-                            />
-                            <input
-                              type="text"
-                              value={editResp}
-                              onChange={(e) => setEditResp(e.target.value)}
-                              placeholder="职责说明"
-                              className="h-9 min-w-[200px] flex-1 border px-3 text-[12.5px]"
-                              style={{
-                                borderRadius: '10px',
-                                backgroundColor:
-                                  'var(--md-sys-color-surface-container)',
-                                borderColor:
-                                  'var(--md-sys-color-outline-variant)',
-                                color: 'var(--md-sys-color-on-surface)',
-                              }}
-                            />
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void saveEditRole(role.roleId)}
-                              className="m3-interactive h-9 px-3.5 text-[12px] font-medium"
-                              style={{
-                                borderRadius: '18px',
-                                backgroundColor: 'var(--md-sys-color-primary)',
-                                color: 'var(--md-sys-color-on-primary)',
-                              }}
-                            >
-                              保存
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingRoleId(null)}
-                              className="m3-interactive h-9 px-3 text-[12px]"
-                              style={{
-                                borderRadius: '18px',
-                                color:
-                                  'var(--md-sys-color-on-surface-variant)',
-                              }}
-                            >
-                              取消
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                        {roleProfiles.length}
+                      </span>
+                    </div>
+                    <div
+                      className="mt-0.5 text-[11.5px]"
+                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    >
+                      按岗位职责协作：用于「岗位编排」与自定义流水线
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="add-role-kind-role-btn"
+                    onClick={() => openCreateFormForKind('role')}
+                    className="m3-interactive inline-flex h-8 items-center gap-1 px-3 text-[12px] font-medium"
+                    style={{
+                      borderRadius: '16px',
+                      backgroundColor:
+                        'var(--md-sys-color-surface-container-high)',
+                      color: 'var(--md-sys-color-on-surface)',
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>新增岗位</span>
+                  </button>
                 </div>
-              </section>
+
+                <section
+                  className="overflow-hidden border"
+                  style={{
+                    borderRadius: '20px',
+                    backgroundColor: 'var(--md-sys-color-surface-container-low)',
+                    borderColor: 'var(--md-sys-color-outline-variant)',
+                  }}
+                >
+                  <div
+                    className="divide-y"
+                    style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+                  >
+                    {roleProfiles.length > 0 ? (
+                      roleProfiles.map((role) => renderRoleRow(role))
+                    ) : (
+                      <div
+                        className="px-5 py-6 text-center text-[12.5px]"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        暂无岗位，点击上方「新增岗位」创建
+                      </div>
+                    )}
+                  </div>
+                </section>
+              </div>
+
+              {/* Group 2: 能力卡（能力编排 · Beta 测试功能） */}
+              <div className="space-y-2.5" data-testid="role-group-capability">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className="text-[13.5px] font-semibold"
+                        style={{ color: 'var(--md-sys-color-on-surface)' }}
+                      >
+                        能力卡（能力编排）
+                      </span>
+                      <CapabilityBetaBadge
+                        size="xs"
+                        testId="settings-capability-beta-badge"
+                      />
+                      <span
+                        className="wb-tnum text-[12px]"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        {capabilityProfiles.length}
+                      </span>
+                    </div>
+                    <div
+                      className="mt-0.5 text-[11.5px]"
+                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    >
+                      Beta 测试功能：以模型能力卡动态派工，可自由调整任意能力卡模型与思考等级；更换模型后记得同步更新擅长与名称
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="add-role-kind-capability-btn"
+                    onClick={() => openCreateFormForKind('capability')}
+                    className="m3-interactive inline-flex h-8 items-center gap-1 px-3 text-[12px] font-medium"
+                    style={{
+                      borderRadius: '16px',
+                      backgroundColor:
+                        'var(--md-sys-color-surface-container-high)',
+                      color: 'var(--md-sys-color-on-surface)',
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>新增能力卡</span>
+                  </button>
+                </div>
+
+                <section
+                  className="overflow-hidden border"
+                  style={{
+                    borderRadius: '20px',
+                    backgroundColor: 'var(--md-sys-color-surface-container-low)',
+                    borderColor: 'var(--md-sys-color-outline-variant)',
+                  }}
+                >
+                  <div
+                    className="divide-y"
+                    style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
+                  >
+                    {capabilityProfiles.length > 0 ? (
+                      capabilityProfiles.map((role) => renderRoleRow(role))
+                    ) : (
+                      <div
+                        className="px-5 py-6 text-center text-[12.5px]"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        暂无能力卡，点击上方「新增能力卡」创建
+                      </div>
+                    )}
+                  </div>
+                </section>
+              </div>
             </>
           )}
 

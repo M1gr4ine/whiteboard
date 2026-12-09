@@ -8,6 +8,7 @@ import { HostAgentTransport } from '../src/drivers/host-transport.js';
 import { parseAgentTurnOutput } from '../src/drivers/receipt.js';
 import type { AgentDriver, DriverTurnRequest } from '../src/drivers/types.js';
 import { createHttpServer } from '../src/http.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 test('parseAgentTurnOutput parses optional sessionTitle for post and ask_user receipts', () => {
   const postOut = parseAgentTurnOutput(
@@ -69,6 +70,7 @@ test('HostAgentTransport requests sessionTitle for auto-titled sessions and upda
       hasActiveTurn: (runId) => transport.hasActiveTurn(runId),
     },
   });
+  installLegacyPresets(engine);
   transport = new HostAgentTransport(engine, { drivers: [driver] });
 
   try {

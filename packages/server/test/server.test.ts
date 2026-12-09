@@ -33,6 +33,7 @@ import {
   resolveDbPath,
   startWhiteboardServer,
 } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(THIS_DIR, '..');
@@ -226,7 +227,8 @@ test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async 
     assert.equal(typeof boot.data.revision, 'number');
     assert.ok((boot.data.revision ?? -1) >= 0);
     assert.ok(boot.data.serverInfo.globalRevision > 0);
-    assert.ok(boot.data.workflows.length >= 3);
+    assert.equal(boot.data.workflows.length, 2);
+    assert.deepEqual(boot.data.workflows.map(w => w.presetId).sort(), ['swarm-auto', 'swarm-capability']);
     assert.deepEqual(boot.data.roles.map(role => role.roleId).sort(), DEFAULT_ROLE_PROFILES.map(role => role.roleId).sort());
     assert.ok(boot.data.providers.length >= 4);
     assert.ok(boot.data.runs.length >= 3);
@@ -243,7 +245,7 @@ test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async 
           title: 'HTTP E2E Verification Run',
           requirement: 'Verify REST lifecycle and timeliness over HTTP',
           project: 'whiteboard',
-          presetId: 'parallel-feature',
+          presetId: 'swarm-auto',
           callId,
         }),
       },
@@ -260,7 +262,7 @@ test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async 
           title: 'HTTP E2E Verification Run',
           requirement: 'Verify REST lifecycle and timeliness over HTTP',
           project: 'whiteboard',
-          presetId: 'parallel-feature',
+          presetId: 'swarm-auto',
           callId,
         }),
       },
@@ -547,6 +549,7 @@ test('MCP validates file references and preserves idempotent replays', async () 
   fs.writeFileSync(path.join(dir, 'local.txt'), 'local');
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: false,
     offeredProjects: [{ projectId: 'project', name: 'project', workspaceCwd: dir }] });
+  installLegacyPresets(engine);
   const mcp = createMcpServer(engine, { defaultCaller: { participantKey: 'codex:mcp-files', client: 'codex' } });
   const call = (name: string, args: object) => {
     const response = mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
@@ -597,6 +600,7 @@ test('2-process Windows SQLite WAL sync: cli-mcp writes & two SSE clients reconc
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-sse-ledger-'));
   const dbPath = path.join(tmpDir, 'board.sqlite');
   const engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
+  installLegacyPresets(engine);
   const server = createHttpServer(engine, {
     host: '127.0.0.1', port: 0, dbPath, walPollIntervalMs: 20, ssePageSize: 53,
   });
@@ -764,6 +768,7 @@ test('two separate processes race to resolve the same decision card once', async
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-cas-race-'));
   const dbPath = path.join(tmpDir, 'board.sqlite');
   const engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
+  installLegacyPresets(engine);
   const children: Array<ReturnType<typeof spawn>> = [];
   try {
     const run = engine.startRun({ title: 'CAS race', requirement: 'One winner', presetId: 'parallel-feature' });

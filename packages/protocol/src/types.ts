@@ -86,6 +86,10 @@ export type StageHandoff = 'auto_on_done' | 'user_gate';
 
 export type WorkflowMode = 'pipeline' | 'swarm';
 
+export type SwarmStyle = 'roles' | 'capability';
+
+export type RoleProfileKind = 'role' | 'capability';
+
 export type SwarmGroupStatus = 'pending' | 'in_progress' | 'done' | 'blocked';
 
 export interface SwarmWorkGroup {
@@ -155,6 +159,8 @@ export interface WorkflowPreset {
   builtin: boolean;
   /** 'pipeline' (fixed stages) | 'swarm' (coordinator-led dynamic dispatch) */
   mode?: WorkflowMode;
+  /** Swarm orchestration style when mode === 'swarm': 'roles' (default) | 'capability' */
+  swarmStyle?: SwarmStyle;
   /** Coordinator roleId when mode === 'swarm' */
   coordinatorRoleId?: string;
   /** When mode === 'swarm', automatically enroll every currently enabled role profile */
@@ -180,6 +186,8 @@ export interface RoleProfile {
   accentColor?: string;
   avatarUrl?: string | null;
   builtin?: boolean;
+  /** Profile pool kind: 'role' (default, 岗位编排) | 'capability' (能力编排) */
+  kind?: RoleProfileKind;
 }
 
 export interface ModelQuotaInfo {
@@ -472,6 +480,7 @@ export interface RunSummaryCard {
   presetId: string;
   presetName: string;
   workflowMode?: WorkflowMode;
+  swarmStyle?: SwarmStyle | null;
   coordinatorRoleId?: string | null;
   status: RunStatus;
   currentStageId: string | null;

@@ -8,6 +8,8 @@ import type {
   OfferedProject,
   ProviderCapability,
   RoleProfile,
+  RoleProfileKind,
+  SwarmStyle,
   WorkflowPreset,
 } from './types.js';
 
@@ -18,6 +20,7 @@ export const DEFAULT_UNDO_WINDOW_MS = 5_000;
 export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
   {
     roleId: 'tech-lead',
+    kind: 'role',
     title: '技术负责人 / 架构师',
     responsibilities: '需求定界、架构设计与任务拆解、按专长派工（调研交 @investigator、审查验收交 @reviewer）并裁决收敛交付',
     client: 'antigravity',
@@ -33,6 +36,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
   },
   {
     roleId: 'backend',
+    kind: 'role',
     title: '后端 / 系统工程师',
     responsibilities: '核心状态机、SQLite WAL 存储、IPC / MCP 服务端与并发事务实现',
     client: 'codex',
@@ -47,6 +51,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
   },
   {
     roleId: 'frontend',
+    kind: 'role',
     title: '前端 / 客户端工程师',
     responsibilities: '多区工作台布局、状态同步、GPU 合成器级动效与交互体验实现',
     client: 'antigravity',
@@ -61,6 +66,7 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
   },
   {
     roleId: 'reviewer',
+    kind: 'role',
     title: '审查与测试验收',
     responsibilities: '方案与源码事实核查、代码架构与并发边界审查、自动化测试与端到端交付验收',
     client: 'codex',
@@ -75,158 +81,145 @@ export const DEFAULT_ROLE_PROFILES: RoleProfile[] = [
   },
   {
     roleId: 'investigator',
+    kind: 'role',
     title: '信息调查师',
-    responsibilities: '以调研取证为主，检索源码和文档并将证据交给同事。当前通道有工作区读写权限；需要强制只读可切换至 Codex 或 Claude 的只读沙箱。',
-    client: 'antigravity',
-    model: 'gemini-4-hydrogen',
+    responsibilities: '以调研取证为主（只读），检索源码和文档并把证据发到看板交给同事，不改文件',
+    client: 'codex',
+    model: 'gpt-6.1-terra',
     reasoningEffort: null,
     codexLaunchMode: 'auto',
     workspaceMode: 'shared',
-    sandboxMode: 'workspace-write',
+    sandboxMode: 'read-only',
     enabled: true,
     sortOrder: 5,
     accentColor: '#8B5CF6',
     builtin: true,
   },
+  {
+    roleId: 'neon',
+    kind: 'capability',
+    title: 'Gemini 4 Neon',
+    responsibilities: '全局规划、需求拆解与多方案权衡，长上下文综合',
+    client: 'antigravity',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'xhigh',
+    codexLaunchMode: 'auto',
+    workspaceMode: 'shared',
+    sandboxMode: 'workspace-write',
+    enabled: true,
+    sortOrder: 11,
+    accentColor: '#3B82F6',
+    builtin: true,
+  },
+  {
+    roleId: 'astra',
+    kind: 'capability',
+    title: 'GPT-6.2 Astra',
+    responsibilities: '严谨实现与重构，并发、事务、状态机等强推理任务，测试编写',
+    client: 'codex',
+    model: 'gpt-6.2-astra',
+    codexLaunchMode: 'auto',
+    workspaceMode: 'shared',
+    sandboxMode: 'workspace-write',
+    enabled: true,
+    sortOrder: 12,
+    accentColor: '#10B981',
+    builtin: true,
+  },
+  {
+    roleId: 'carbon',
+    kind: 'capability',
+    title: 'Gemini 4 Carbon',
+    responsibilities: '多模态 UI 还原与视觉细节，交互与动效实现，快速迭代',
+    client: 'antigravity',
+    model: 'gemini-4-carbon',
+    codexLaunchMode: 'auto',
+    workspaceMode: 'shared',
+    sandboxMode: 'workspace-write',
+    enabled: true,
+    sortOrder: 13,
+    accentColor: '#0EA5E9',
+    builtin: true,
+  },
+  {
+    roleId: 'sol',
+    kind: 'capability',
+    title: 'GPT-6.2 Sol',
+    responsibilities: '细致审查与事实核查，识别边界与回归风险（只读）',
+    client: 'codex',
+    model: 'gpt-6.2-sol',
+    codexLaunchMode: 'auto',
+    workspaceMode: 'shared',
+    sandboxMode: 'read-only',
+    enabled: true,
+    sortOrder: 14,
+    accentColor: '#F59E0B',
+    builtin: true,
+  },
+  {
+    roleId: 'terra',
+    kind: 'capability',
+    title: 'GPT-6.1 Terra',
+    responsibilities: '大范围检索源码与文档并整理证据，低成本、高吞吐（只读）',
+    client: 'codex',
+    model: 'gpt-6.1-terra',
+    reasoningEffort: null,
+    codexLaunchMode: 'auto',
+    workspaceMode: 'shared',
+    sandboxMode: 'read-only',
+    enabled: true,
+    sortOrder: 15,
+    accentColor: '#8B5CF6',
+    builtin: true,
+  },
 ];
-
-const swarmPreset: WorkflowPreset = {
-  presetId: 'swarm-auto',
-  name: '主导人智能编排 (Swarm)',
-  description: '你只需维护角色与擅长内容：主导人自动拆解目标、按需并行调度对应专家（含审查与测试验收）、实时更新任务组看板并汇总交付',
-  builtin: true,
-  mode: 'swarm',
-  coordinatorRoleId: 'tech-lead',
-  includeAllEnabledRoles: true,
-  maxAutonomousTurns: 0,
-  stages: [
-    {
-      id: 'swarm-collab',
-      title: 'Swarm 智能编排',
-      description: '主导人根据各角色擅长方向动态拆解工作组、并行派发并收敛验收',
-      roleIds: [
-        'tech-lead',
-        'backend',
-        'frontend',
-        'reviewer',
-        'investigator',
-      ],
-      handoff: 'user_gate',
-    },
-  ],
-};
 
 export const DEFAULT_WORKFLOW_PRESETS: WorkflowPreset[] = [
   {
-    presetId: 'full-delivery',
-    name: '完整工程交付',
-    description: '定界与架构 → 前后端并行研发（汇合门禁）→ 审查与测试验收',
+    presetId: 'swarm-auto',
+    name: '岗位编排',
+    description: '按岗位职责分工：主导人拆解目标并派给对应岗位，审查意见统一由主导人裁决',
     builtin: true,
-    mode: 'pipeline',
-    maxAutonomousTurns: 0,
-    stages: [
-      {
-        id: 'scope',
-        title: '1. 需求定界与架构',
-        description: '明确范围、验收标准、模块边界与接口契约',
-        roleIds: ['tech-lead'],
-        handoff: 'auto_on_done',
-      },
-      {
-        id: 'parallel-impl',
-        title: '2. 并行研发',
-        description: '后端与前端按契约并行实现，双双 [done] 后自动触发汇合门禁',
-        roleIds: ['backend', 'frontend'],
-        handoff: 'auto_on_done',
-      },
-      {
-        id: 'review',
-        title: '3. 审查与测试验收',
-        description: '核查方案事实、源码边界与自动化回归测试验收',
-        roleIds: ['reviewer'],
-        handoff: 'user_gate',
-      },
-    ],
-  },
-  {
-    presetId: 'parallel-feature',
-    name: '前后端并行冲刺',
-    description: '方案与架构设计 → 前后端并行开发（汇合门禁）→ 审查与测试验收',
-    builtin: true,
-    mode: 'pipeline',
-    maxAutonomousTurns: 0,
-    stages: [
-      {
-        id: 'design',
-        title: '1. 方案与架构设计',
-        description: '快速定义数据结构与前后端联调接口',
-        roleIds: ['tech-lead'],
-        handoff: 'auto_on_done',
-      },
-      {
-        id: 'parallel-build',
-        title: '2. 并行开发',
-        description: '后端与前端并行交付，汇合后推进验收',
-        roleIds: ['backend', 'frontend'],
-        handoff: 'auto_on_done',
-      },
-      {
-        id: 'verify',
-        title: '3. 审查与验收',
-        description: '事实核查、代码审查、编译构建与核心场景验收',
-        roleIds: ['reviewer'],
-        handoff: 'user_gate',
-      },
-    ],
-  },
-  {
-    presetId: 'quick-fix',
-    name: '快速修复与审查',
-    description: '适合边界清晰的小型修复：后端 (gpt-6.2-astra) 定位实现 → 只读审查 (gpt-6.2-sol) 核验合入',
-    builtin: true,
-    mode: 'pipeline',
-    maxAutonomousTurns: 0,
-    stages: [
-      {
-        id: 'implement',
-        title: '1. 定位与修复',
-        description: '复现根因并完成最小化修复与单测',
-        roleIds: ['backend'],
-        handoff: 'auto_on_done',
-      },
-      {
-        id: 'review',
-        title: '2. 审查合入',
-        description: '只读沙箱审查代码事实、回归覆盖与零副作用',
-        roleIds: ['reviewer'],
-        handoff: 'auto_on_done',
-      },
-    ],
-  },
-  {
-    presetId: 'codex-parallel-review',
-    name: '双 Codex 边写边审',
-    description: '单工作区并发拉起 @backend (gpt-6.2-astra) 与 @reviewer (gpt-6.2-sol 只读沙箱) 同跑并汇合',
-    builtin: true,
-    mode: 'pipeline',
-    maxAutonomousTurns: 0,
-    stages: [
-      {
-        id: 'dual-codex',
-        title: '1. 并发实现与只读审查',
-        description: '后端与只读审查并行执行，双方 [done] 后自动汇合交付',
-        roleIds: ['backend', 'reviewer'],
-        handoff: 'auto_on_done',
-      },
-    ],
-  },
-  swarmPreset,
-  {
-    ...swarmPreset,
-    presetId: 'swarm-budget-12',
-    name: 'Swarm 编排（12 轮预算）',
-    description: '每 12 次自主唤醒由用户决定是否继续。日常协调建议使用 medium，常规审查使用 high，复杂难题可手动提高思考档位。',
+    mode: 'swarm',
+    swarmStyle: 'roles',
+    coordinatorRoleId: 'tech-lead',
+    includeAllEnabledRoles: true,
     maxAutonomousTurns: 12,
+    stages: [
+      {
+        id: 'swarm-collab',
+        title: 'Swarm 智能编排',
+        description: '主导人根据各角色擅长方向动态拆解工作组、并行派发并收敛验收',
+        roleIds: [
+          'tech-lead',
+          'backend',
+          'frontend',
+          'reviewer',
+          'investigator',
+        ],
+        handoff: 'user_gate',
+      },
+    ],
+  },
+  {
+    presetId: 'swarm-capability',
+    name: '能力编排',
+    description: '按模型能力派工：主导人根据各模型的擅长匹配任务，成员间可直接交接与返工，关键结论自动抄送主导人',
+    builtin: true,
+    mode: 'swarm',
+    swarmStyle: 'capability',
+    coordinatorRoleId: 'neon',
+    includeAllEnabledRoles: true,
+    maxAutonomousTurns: 12,
+    stages: [
+      {
+        id: 'swarm-collab',
+        title: '能力编排',
+        description: '主导人按模型能力动态拆解、并行派发并收敛验收',
+        roleIds: ['neon', 'astra', 'carbon', 'sol', 'terra'],
+        handoff: 'user_gate',
+      },
+    ],
   },
 ];
 
@@ -305,6 +298,13 @@ export const DEFAULT_PROVIDER_CAPABILITIES: ProviderCapability[] = [
         client: 'codex',
         contextWindow: 400_000,
         note: '适合搭配只读沙箱并发做代码审查与缺陷深挖',
+      },
+      {
+        id: 'gpt-6.1-terra',
+        label: 'GPT-6.1 Terra (只读调研)',
+        client: 'codex',
+        contextWindow: 400_000,
+        note: '适合搭配只读沙箱做大范围源码与文档检索取证，低成本、高吞吐',
       },
       {
         id: 'gpt-5.4-codex',
@@ -424,6 +424,19 @@ export const DEFAULT_OFFERED_PROJECTS: OfferedProject[] = [
     workspaceCwd: 'E:\\agent-hud-open',
   },
 ];
+
+export function resolveSwarmStyle(
+  preset: Pick<WorkflowPreset, 'mode' | 'swarmStyle'> | null | undefined,
+): SwarmStyle | null {
+  if (!preset || preset.mode !== 'swarm') {
+    return null;
+  }
+  return preset.swarmStyle === 'capability' ? 'capability' : 'roles';
+}
+
+export function profileKindForStyle(style: SwarmStyle): RoleProfileKind {
+  return style === 'capability' ? 'capability' : 'role';
+}
 
 export function formatDecisionId(runId: string, seq: number): string {
   return `${BOARD_DECISION_PREFIX}${runId}:${seq}`;

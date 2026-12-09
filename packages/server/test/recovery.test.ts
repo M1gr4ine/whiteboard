@@ -8,6 +8,7 @@ import { BoardEngine } from '@whiteboard/engine';
 import type { ProviderCapability, RunDetail } from '@whiteboard/protocol';
 import type { AgentDriver, DriverTurnCompletion, DriverTurnRequest } from '../src/drivers/types.js';
 import { startWhiteboardServer } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 class RecoveryDriver implements AgentDriver {
   readonly client = 'codex';
@@ -63,6 +64,7 @@ for (const failurePoint of ['spawn', 'send'] as const) {
     const dbPath = path.join(cwd, 'test.sqlite');
     const driver = new FailingRecoveryDriver(failurePoint);
     const before = new BoardEngine({ dbPath, transport: null, providerCapabilities: [await driver.detectCapabilities()] });
+    installLegacyPresets(before);
     const { run } = before.startRun({ title: 'failed recovery', requirement: 'test', project: cwd, presetId: 'quick-fix',
       rolesOverride: { backend: { client: 'codex', model: 'mock' } } });
     before.updateRun(run.runId, { status: 'paused' });
@@ -121,6 +123,7 @@ test('restart restores owned sessions and recovery wakes only the stage owner', 
   const driver = new RecoveryDriver();
   const options = { dbPath, platform: 'linux' as const, providerCapabilities: [await driver.detectCapabilities()] };
   const before = new BoardEngine({ ...options, transport: null });
+  installLegacyPresets(before);
   const { run } = before.startRun({ title: 'recovery', requirement: 'resume work', project: cwd, presetId: 'quick-fix',
     rolesOverride: { backend: { client: 'codex', model: 'mock' }, reviewer: { client: 'codex', model: 'mock' } } });
   before.store.updateRun(run.runId, { status: 'paused', autonomousWakesSinceUser: 3 });
@@ -202,6 +205,7 @@ test('stopping a hosted turn does not allow recovery until its cancellation sett
   const dbPath = path.join(cwd, 'test.sqlite');
   const driver = new RecoveryDriver();
   const before = new BoardEngine({ dbPath, transport: null, providerCapabilities: [await driver.detectCapabilities()] });
+  installLegacyPresets(before);
   const { run } = before.startRun({ title: 'stop recovery', requirement: 'test', project: cwd, presetId: 'quick-fix',
     rolesOverride: { backend: { client: 'codex', model: 'mock' } } });
   before.store.db.prepare('DELETE FROM board_doorbell_outbox WHERE run_id = ?').run(run.runId);
@@ -253,6 +257,7 @@ test('expired lease refreshes paused recovery through HTTP SSE without another m
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-lease-sse-'));
   const dbPath = path.join(cwd, 'test.sqlite');
   const before = new BoardEngine({ dbPath, transport: null });
+  installLegacyPresets(before);
   const { run } = before.startRun({ title: 'lease SSE', requirement: 'test', project: cwd, presetId: 'quick-fix',
     bindCallerAs: 'backend' }, { participantKey: 'codex:lease' });
   before.updateRun(run.runId, { status: 'paused' });

@@ -6,6 +6,7 @@ import type {
   RoleProfile,
   StageProgress,
   StatusTag,
+  SwarmStyle,
   WorkflowPreset,
   WorkflowStage,
 } from '@whiteboard/protocol';
@@ -103,17 +104,28 @@ export function isSwarmReviewRole(
   return Boolean(numbered && SWARM_REVIEW_ROLE_IDS.has(numbered[1]));
 }
 
+export const SWARM_COORDINATOR_CC_TAGS: ReadonlySet<StatusTag> = new Set<StatusTag>([
+  'changes-requested',
+  'approved',
+  'blocked',
+]);
+
 /**
- * In Swarm mode, review/verification posts and any non-coordinator `[changes-requested]`
+ * In Swarm `roles` mode, review/verification posts and any non-coordinator `[changes-requested]`
  * must route exclusively to the coordinator first for triage/veto before waking implementers.
+ * In `capability` mode, posts are not rewritten (CC is appended at post time instead).
  */
 export function isSwarmCoordinatorGatedPost(params: {
   authorRole: string;
   statusTag?: StatusTag | null;
   coordinatorRoleId?: string | null;
   authorMember?: Pick<BoardRunMember, 'templateRoleId'> | null;
+  swarmStyle?: SwarmStyle | null;
 }): boolean {
-  const { authorRole, statusTag, coordinatorRoleId, authorMember } = params;
+  const { authorRole, statusTag, coordinatorRoleId, authorMember, swarmStyle } = params;
+  if (swarmStyle === 'capability') {
+    return false;
+  }
   if (
     !coordinatorRoleId ||
     authorRole === coordinatorRoleId ||

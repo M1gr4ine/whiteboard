@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { BoardEngineError, isPostAddressedToRole, type BoardEngine } from '@whiteboard/engine';
-import type { BoardStartRunRequest, CallerContext, McpToolName, MemberModelSource, RecoverRunResponse, SessionRunState } from '@whiteboard/protocol';
+import { resolveSwarmStyle, type BoardStartRunRequest, type CallerContext, type McpToolName, type MemberModelSource, type RecoverRunResponse, type SessionRunState } from '@whiteboard/protocol';
 import { previewBoardAttachment } from './attachments.js';
 import { normalizedPath, parseClientKind } from './config.js';
 import type { LiveActivityHub } from './drivers/live-activity.js';
@@ -122,13 +122,16 @@ export class LocalBridge {
         const current = detail.members.find(m => m.roleId === member.roleId)!;
         const authors = new Map(detail.posts.map(p => [p.seq, p.authorRole]));
         const roles = new Set(detail.members.map(m => m.roleId));
+        const templateByRoleId = new Map(detail.members.map(m => [m.roleId, m.templateRoleId ?? null]));
+        const swarmStyle = resolveSwarmStyle(detail.preset);
         const notices = this.engine.store.db.prepare(`SELECT target_seq FROM board_doorbell_outbox
           WHERE run_id=? AND role_id=? AND status='awaiting_external'`).all(member.runId, member.roleId);
         const targets = new Set(notices.map(row => Number(row.target_seq)));
         const candidates = detail.posts.filter(p => p.seq > current.lastPulledSeq && !current.pointPulledSeqs.includes(p.seq) &&
           !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited') &&
           (targets.has(p.seq) || isPostAddressedToRole(p, member.roleId, detail.preset.coordinatorRoleId,
-            p.replyToSeq == null ? null : authors.get(p.replyToSeq), roles)));
+            p.replyToSeq == null ? null : authors.get(p.replyToSeq), roles,
+            templateByRoleId.get(p.authorRole) ?? null, swarmStyle)));
         const held = new Set(action === 'pending'
           ? this.engine.store.heldCompletionSeqs(member.runId, member.roleId, candidates.map(p => p.seq), this.engine.getNowMs())
           : []);

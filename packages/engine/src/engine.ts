@@ -8,6 +8,8 @@ import {
   ROLE_ID_REGEX,
   extractMentions,
   formatDecisionId,
+  profileKindForStyle,
+  resolveSwarmStyle,
   type ActiveDecision,
   type AlreadyPulledError,
   type AnswerCardRequest,
@@ -58,6 +60,7 @@ import {
   type ProjectRollup,
   type ProviderCapability,
   type RoleProfile,
+  type RoleProfileKind,
   type RunDetail,
   type RunSummaryCard,
   type SessionRunState,
@@ -66,6 +69,7 @@ import {
   type StatusTag,
   type SwarmGroupStatus,
   type SwarmPlan,
+  type SwarmStyle,
   type UnreadBoardUpdatesResult,
   type UpdateRoleProfileRequest,
   type UpdateRoleProfileResponse,
@@ -115,6 +119,7 @@ import {
   mergePointPulledSeqs,
 } from './timeliness.js';
 import {
+  SWARM_COORDINATOR_CC_TAGS,
   collectPresetRoleIds,
   computeJoinBarrierState,
   computeStagesProgress,
@@ -232,7 +237,7 @@ function normalizeReasoningEffort(value: string | null | undefined): string | nu
 function startRunParamsHash(req: BoardStartRunRequest): string {
   return hashCallParams({
     title: (req.title ?? '').trim(), requirement: (req.requirement ?? '').trim(), project: req.project ?? null,
-    presetId: req.presetId ?? 'full-delivery', rolesOverride: req.rolesOverride ?? null,
+    presetId: req.presetId ?? 'swarm-auto', rolesOverride: req.rolesOverride ?? null,
     bindCallerAs: req.bindCallerAs ?? null, originSurface: req.originSurface ?? null,
     ...(req.bindCallerExecutionMode === 'external' ? {
       bindCallerExecutionMode: 'external', bindCallerModelSource: req.bindCallerModelSource ?? null,
@@ -802,7 +807,7 @@ export class BoardEngine {
         }
       }
 
-      const presetId = req.presetId ?? 'full-delivery';
+      const presetId = req.presetId ?? 'swarm-auto';
       const preset = this.store.getWorkflowPreset(presetId);
       if (!preset) {
         throw new BoardEngineError(
@@ -854,9 +859,33 @@ export class BoardEngine {
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       };
-      const candidateRoles = collectPresetRoleIds(preset);
+      const swarmStyle = resolveSwarmStyle(preset);
+      const requiredKind = swarmStyle ? profileKindForStyle(swarmStyle) : null;
+      const allProfilesById = new Map(
+        this.store.listRoleProfiles(true).map((profile) => [profile.roleId, profile]),
+      );
+      if (requiredKind) {
+        const declaredCoordinator = preset.coordinatorRoleId ?? preset.stages[0]?.roleIds[0];
+        if (declaredCoordinator) {
+          const coordProfile = allProfilesById.get(declaredCoordinator);
+          if (coordProfile && (coordProfile.kind ?? 'role') !== requiredKind) {
+            throw new BoardEngineError(
+              'INVALID_ARGUMENT',
+              `Coordinator '@${declaredCoordinator}' (${coordProfile.kind ?? 'role'}) does not match swarmStyle '${swarmStyle}' (requires '${requiredKind}'); fix the workflow preset or role profile in Settings`,
+            );
+          }
+        }
+      }
+      const candidateRoles = collectPresetRoleIds(preset).filter((roleId) => {
+        if (!requiredKind) return true;
+        const profile = allProfilesById.get(roleId);
+        return !profile || (profile.kind ?? 'role') === requiredKind;
+      });
       if (preset.mode === 'swarm' && preset.includeAllEnabledRoles) {
         for (const profile of this.store.listRoleProfiles(false)) {
+          if (requiredKind && (profile.kind ?? 'role') !== requiredKind) {
+            continue;
+          }
           if (!candidateRoles.includes(profile.roleId)) {
             candidateRoles.push(profile.roleId);
           }
@@ -1152,6 +1181,7 @@ export class BoardEngine {
       const roles = relevant ? new Set(members.map(m => m.roleId)) : undefined;
       const templates = relevant ? new Map(members.map(m => [m.roleId, m.templateRoleId])) : undefined;
       const coordinator = relevant ? resolveSwarmCoordinatorRoleId(preset, members) : null;
+      const swarmStyle = relevant ? resolveSwarmStyle(preset) : null;
       const external = relevant && member.executionMode === 'external' ? new Set(this.store.prepare(
         "SELECT target_seq FROM board_doorbell_outbox WHERE run_id=? AND role_id=? AND status='awaiting_external'"
       ).all(runId, member.roleId).map(row => Number(row.target_seq))) : null;
@@ -1162,7 +1192,7 @@ export class BoardEngine {
         if (!include) continue;
         if (!requested && matched.length >= limit) break;
         if (relevant && ((!pending.includes(post.seq) && (post.seq <= prevLastPulledSeq || pointSet.has(post.seq))) ||
-            (!external?.has(post.seq) && !isRelevantPostForRole(post, member.roleId, analysis, coordinator, roles, templates?.get(post.authorRole))))) continue;
+            (!external?.has(post.seq) && !isRelevantPostForRole(post, member.roleId, analysis, coordinator, roles, templates?.get(post.authorRole), swarmStyle)))) continue;
         covered.push(post.seq);
         if (!analysis.isLiveLeaf(post)) {
           tombstones.push(formatTombstone(post, analysis));
@@ -1413,7 +1443,7 @@ export class BoardEngine {
         const pending = this.pendingBatch(member, posts, analysis, members, preset);
         const unconfirmed = req.pullAckToken !== member.pendingPullAckToken ? pending : [];
         const swarmCoordinatorId = resolveSwarmCoordinatorRoleId(preset, members);
-        const unread = collectUnreadRelevantPosts(posts, members, member, analysis, swarmCoordinatorId);
+        const unread = collectUnreadRelevantPosts(posts, members, member, analysis, swarmCoordinatorId, resolveSwarmStyle(preset));
         if (unconfirmed.length || unread.length) {
           const batch = [...new Set([...unconfirmed, ...unread.map(p => p.seq)])].sort((a,b) => a-b);
           const token = unread.length || !member.pendingPullAckToken ? mintPullAckToken() : member.pendingPullAckToken;
@@ -3211,6 +3241,7 @@ export class BoardEngine {
       const name = req.name === undefined ? existing?.name : req.name;
       const description = req.description === undefined ? existing?.description : req.description;
       const mode: WorkflowMode = req.mode === undefined ? (existing?.mode ?? 'pipeline') : req.mode;
+      const rawSwarmStyle = req.swarmStyle === undefined ? existing?.swarmStyle : req.swarmStyle;
       const coordinatorRoleId = req.coordinatorRoleId === undefined ? existing?.coordinatorRoleId : req.coordinatorRoleId;
       const includeAllEnabledRoles = req.includeAllEnabledRoles === undefined ? existing?.includeAllEnabledRoles : req.includeAllEnabledRoles;
       const stages = req.stages === undefined ? existing?.stages : req.stages;
@@ -3218,31 +3249,45 @@ export class BoardEngine {
       if (mode !== 'pipeline' && mode !== 'swarm') {
         throw new BoardEngineError('INVALID_ARGUMENT', 'Workflow mode must be pipeline or swarm');
       }
+      if (rawSwarmStyle !== undefined && rawSwarmStyle !== 'roles' && rawSwarmStyle !== 'capability') {
+        throw new BoardEngineError('INVALID_ARGUMENT', "swarmStyle must be 'roles' or 'capability'");
+      }
+      const swarmStyle: SwarmStyle | undefined = mode === 'swarm' ? (rawSwarmStyle ?? 'roles') : undefined;
       if (typeof name !== 'string' || !name.trim() || (description !== undefined && typeof description !== 'string')) {
         throw new BoardEngineError('INVALID_ARGUMENT', 'Workflow name is required and description must be text');
       }
       if (!Number.isInteger(budget) || budget < 0 || budget > 100) throw new BoardEngineError('INVALID_ARGUMENT', 'maxAutonomousTurns must be 0 (unlimited) or an integer from 1 to 100');
       if (!Array.isArray(stages) || !stages.length) throw new BoardEngineError('INVALID_ARGUMENT', 'Workflow must contain at least one stage');
-      const roles = new Set(this.store.listRoleProfiles().map(role => role.roleId));
+      const roleMap = new Map(this.store.listRoleProfiles(true).map(role => [role.roleId, role]));
+      const requiredKind = swarmStyle ? profileKindForStyle(swarmStyle) : null;
       const ids = new Set<string>();
       for (const stage of stages) {
         if (!stage || typeof stage.id !== 'string' || !stage.id.trim() || ids.has(stage.id) ||
             typeof stage.title !== 'string' || !stage.title.trim() ||
             (stage.description !== undefined && typeof stage.description !== 'string') ||
             !['auto_on_done', 'user_gate'].includes(stage.handoff) || !Array.isArray(stage.roleIds) ||
-            !stage.roleIds.length || new Set(stage.roleIds).size !== stage.roleIds.length || !stage.roleIds.every(id => roles.has(id))) {
+            !stage.roleIds.length || new Set(stage.roleIds).size !== stage.roleIds.length || !stage.roleIds.every(id => roleMap.has(id))) {
           throw new BoardEngineError('INVALID_ARGUMENT', 'Each stage needs a unique id, a title, known roles and a valid handoff');
+        }
+        if (requiredKind && !stage.roleIds.every(id => (roleMap.get(id)!.kind ?? 'role') === requiredKind)) {
+          throw new BoardEngineError('INVALID_ARGUMENT', `Swarm workflow with swarmStyle '${swarmStyle}' requires all stage roles to have kind '${requiredKind}'`);
         }
         ids.add(stage.id);
       }
       const effectiveCoordinator = mode === 'swarm'
         ? (coordinatorRoleId?.trim() || stages[0].roleIds[0])
         : undefined;
-      if (mode === 'swarm' && (!effectiveCoordinator || !roles.has(effectiveCoordinator))) {
-        throw new BoardEngineError('INVALID_ARGUMENT', 'Swarm workflow requires a valid coordinatorRoleId');
+      if (mode === 'swarm') {
+        const coordProfile = effectiveCoordinator ? roleMap.get(effectiveCoordinator) : undefined;
+        if (!effectiveCoordinator || !coordProfile) {
+          throw new BoardEngineError('INVALID_ARGUMENT', 'Swarm workflow requires a valid coordinatorRoleId');
+        }
+        if (requiredKind && (coordProfile.kind ?? 'role') !== requiredKind) {
+          throw new BoardEngineError('INVALID_ARGUMENT', `Swarm workflow coordinator '@${effectiveCoordinator}' must have kind '${requiredKind}'`);
+        }
       }
       const workflow: WorkflowPreset = { presetId, name: name.trim(), description, builtin: existing?.builtin ?? false,
-        mode, ...(effectiveCoordinator ? { coordinatorRoleId: effectiveCoordinator } : {}),
+        mode, ...(swarmStyle ? { swarmStyle } : {}), ...(effectiveCoordinator ? { coordinatorRoleId: effectiveCoordinator } : {}),
         ...(mode === 'swarm' && includeAllEnabledRoles ? { includeAllEnabledRoles: true } : {}),
         stages, maxAutonomousTurns: budget };
       this.store.saveWorkflowPreset(workflow);
@@ -3292,6 +3337,10 @@ export class BoardEngine {
     if (!VALID_ROLE_CLIENTS.has(req.client)) {
       throw new BoardEngineError('INVALID_ARGUMENT', `Invalid client: ${String(req.client)}`);
     }
+    if (req.kind !== undefined && req.kind !== 'role' && req.kind !== 'capability') {
+      throw new BoardEngineError('INVALID_ARGUMENT', `Invalid role kind: ${String(req.kind)}`);
+    }
+    const kind: RoleProfileKind = req.kind ?? 'role';
     const avatarUrl = normalizeAvatarUrl(req.avatarUrl);
 
     let change: BoardDeltaEvent | undefined;
@@ -3308,6 +3357,7 @@ export class BoardEngine {
       const globalRevision = this.store.nextGlobalRevision();
       const role = this.store.upsertRoleProfile({
         roleId,
+        kind,
         title: req.title.trim(),
         responsibilities: req.responsibilities.trim(),
         client: req.client,
@@ -3363,6 +3413,13 @@ export class BoardEngine {
         throw new BoardEngineError(
           'INVALID_ARGUMENT',
           `Unknown role profile: ${req.roleId}`,
+        );
+      }
+      const requestedKind = (req as { kind?: unknown }).kind;
+      if (requestedKind !== undefined && requestedKind !== (existing.kind ?? 'role')) {
+        throw new BoardEngineError(
+          'INVALID_ARGUMENT',
+          'Role profile kind cannot be changed after creation',
         );
       }
 
@@ -3488,11 +3545,12 @@ export class BoardEngine {
     }
     const exact = new Set(member.pendingPullAckSeqs);
     const coordinator = resolveSwarmCoordinatorRoleId(preset, members);
+    const swarmStyle = resolveSwarmStyle(preset);
     const enrolled = new Set(members.map(m => m.roleId));
     const templateByRoleId = new Map(members.map(m => [m.roleId, m.templateRoleId ?? null]));
     return posts
       .filter(
-        (p) => exact.has(p.seq) && isRelevantPostForRole(p, member.roleId, analysis, coordinator, enrolled, templateByRoleId.get(p.authorRole) ?? null),
+        (p) => exact.has(p.seq) && isRelevantPostForRole(p, member.roleId, analysis, coordinator, enrolled, templateByRoleId.get(p.authorRole) ?? null, swarmStyle),
       )
       .map((p) => p.seq);
   }
@@ -3590,6 +3648,7 @@ export class BoardEngine {
     if (preset.mode !== 'swarm') return rawMentions;
     const coordinator = resolveSwarmCoordinatorRoleId(preset, members);
     if (!coordinator || !members.some((m) => m.roleId === coordinator)) return rawMentions;
+    const swarmStyle = resolveSwarmStyle(preset);
     const authorMember = members.find((m) => m.roleId === authorRole);
     if (
       isSwarmCoordinatorGatedPost({
@@ -3597,9 +3656,23 @@ export class BoardEngine {
         statusTag,
         coordinatorRoleId: coordinator,
         authorMember,
+        swarmStyle,
       })
     ) {
       return [`@${coordinator}`];
+    }
+    if (
+      swarmStyle === 'capability' &&
+      authorRole !== coordinator &&
+      authorRole !== 'user' &&
+      authorRole !== 'system' &&
+      statusTag != null &&
+      SWARM_COORDINATOR_CC_TAGS.has(statusTag)
+    ) {
+      const coordinatorToken = `@${coordinator}`;
+      if (!rawMentions.includes(coordinatorToken)) {
+        return [...rawMentions, coordinatorToken];
+      }
     }
     return rawMentions;
   }
@@ -3626,6 +3699,7 @@ export class BoardEngine {
     // Review/verification posts and non-coordinator [changes-requested] always route exclusively to the coordinator first.
     if (preset.mode === 'swarm') {
       const coordinator = resolveSwarmCoordinatorRoleId(preset, members);
+      const swarmStyle = resolveSwarmStyle(preset);
       const authorMember = members.find((m) => m.roleId === authorRole);
       if (
         coordinator &&
@@ -3635,6 +3709,7 @@ export class BoardEngine {
           statusTag,
           coordinatorRoleId: coordinator,
           authorMember,
+          swarmStyle,
         })
       ) {
         return [coordinator];
@@ -4071,6 +4146,7 @@ export class BoardEngine {
         presetId: run.presetId,
         presetName: preset?.name ?? run.presetId,
         workflowMode: preset?.mode ?? 'pipeline',
+        swarmStyle: resolveSwarmStyle(preset),
         coordinatorRoleId: preset ? resolveSwarmCoordinatorRoleId(preset, members) : null,
         status: run.status,
         currentStageId: run.currentStageId,

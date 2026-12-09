@@ -24,6 +24,8 @@ import {
   resolveMemberReasoningDisplay,
   resolveRoleProfile,
 } from '../../api/format';
+import { isCapabilityWorkflow } from '../../api/swarmUi';
+import { CapabilityBetaBadge } from '../CapabilityBetaBadge';
 import {
   cleanHumanBriefText,
   getAwaitingExternalSeq,
@@ -71,13 +73,16 @@ export function SwarmOverviewTab({
   const isLight = theme === 'light';
   const { run, preset, members, posts } = runDetail;
   const isSwarm = preset?.mode === 'swarm';
+  const isCapabilityRun = isCapabilityWorkflow(preset);
 
   const [goalExpanded, setGoalExpanded] = useState(false);
   const [tasksExpanded, setTasksExpanded] = useState(false);
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
 
   const coordinatorRoleId =
-    preset?.coordinatorRoleId ?? members[0]?.roleId ?? 'tech-lead';
+    preset?.coordinatorRoleId ??
+    members[0]?.roleId ??
+    (isCapabilityRun ? 'neon' : 'tech-lead');
 
   const memberMap = useMemo(
     () => new Map(members.map((m) => [m.roleId, m])),
@@ -604,10 +609,16 @@ export function SwarmOverviewTab({
       {/* 4. The Team Section */}
       <div className="pt-2 space-y-2.5">
         <div
-          className="text-[12px] font-medium"
+          className="flex items-center gap-1.5 text-[12px] font-medium"
           style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
         >
-          团队
+          <span>{isCapabilityRun ? '能力卡团队' : '团队'}</span>
+          {isCapabilityRun && (
+            <CapabilityBetaBadge
+              size="xs"
+              testId="swarm-overview-capability-beta"
+            />
+          )}
         </div>
 
         {/* Coordinator Hero Card */}
@@ -659,6 +670,15 @@ export function SwarmOverviewTab({
                   >
                     {isSwarm ? '主导人' : `@${coordinatorMember.roleId}`}
                   </span>
+                  {isCapabilityRun && (
+                    <span
+                      className="wb-mono truncate text-[10.5px]"
+                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                      title={getMemberModelLabel(coordinatorMember, providers)}
+                    >
+                      {getMemberModelLabel(coordinatorMember, providers)}
+                    </span>
+                  )}
                   {(() => {
                     const coordDisplay = resolveMemberReasoningDisplay(
                       coordinatorMember,
@@ -701,6 +721,17 @@ export function SwarmOverviewTab({
                 </span>
               </div>
 
+              {isCapabilityRun &&
+                roleMap.get(coordinatorMember.roleId)?.responsibilities && (
+                  <div
+                    className="mt-0.5 truncate text-[11.5px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    title={`擅长：${roleMap.get(coordinatorMember.roleId)!.responsibilities}`}
+                  >
+                    擅长：{roleMap.get(coordinatorMember.roleId)!.responsibilities}
+                  </div>
+                )}
+
               <div
                 className="mt-0.5 truncate text-[12px]"
                 style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
@@ -711,8 +742,10 @@ export function SwarmOverviewTab({
                         latestPostByRole.get(coordinatorMember.roleId)!,
                         64,
                       )
-                    : roleMap.get(coordinatorMember.roleId)?.responsibilities ||
-                      '统筹任务拆解与团队协作交付')}
+                    : !isCapabilityRun
+                      ? roleMap.get(coordinatorMember.roleId)
+                          ?.responsibilities || '统筹任务拆解与团队协作交付'
+                      : '统筹任务拆解与模型能力调度')}
               </div>
             </div>
           </button>
@@ -772,6 +805,11 @@ export function SwarmOverviewTab({
             const isStandby =
               m.materialization === 'standby' && !latestPostByRole.has(m.roleId);
 
+            const prof = resolveRoleProfile(m.roleId, roles, m.templateRoleId);
+            const tileModel = isCapabilityRun
+              ? getMemberModelLabel(m, providers)
+              : null;
+
             return (
               <button
                 key={m.roleId}
@@ -783,7 +821,11 @@ export function SwarmOverviewTab({
                   )
                 }
                 className="group flex w-[54px] flex-col items-center gap-1 text-center"
-                title={`${name} (@${m.roleId}) · ${getMemberStatusLabel(m, act)}`}
+                title={
+                  isCapabilityRun
+                    ? `${name} (@${m.roleId}) · ${tileModel} · ${getMemberStatusLabel(m, act)}${prof?.responsibilities ? `\n擅长：${prof.responsibilities}` : ''}`
+                    : `${name} (@${m.roleId}) · ${getMemberStatusLabel(m, act)}`
+                }
               >
                 <SquareBotAvatar
                   client={m.effectiveClient}
@@ -935,6 +977,16 @@ export function SwarmOverviewTab({
                   </div>
                 </div>
 
+                {isCapabilityRun && selectedProfile?.responsibilities && (
+                  <div
+                    data-testid="swarm-inspector-strengths"
+                    className="text-[11.5px] leading-snug"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    擅长：{selectedProfile.responsibilities}
+                  </div>
+                )}
+
                 {selectedMember.statusReason ? (
                   <div
                     className="text-[11.5px]"
@@ -960,7 +1012,7 @@ export function SwarmOverviewTab({
                   >
                     当前工作：{selectedMember.currentActivity}
                   </div>
-                ) : selectedProfile?.responsibilities ? (
+                ) : !isCapabilityRun && selectedProfile?.responsibilities ? (
                   <div
                     className="text-[11.5px] leading-snug"
                     style={{ color: 'var(--md-sys-color-on-surface-variant)' }}

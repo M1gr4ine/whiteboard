@@ -6,11 +6,15 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport });
   try {
-    // Default roles merge architect into tech-lead (gemini-4-neon + xhigh) and fact-checker/qa into reviewer (read-only Codex)
+    // Default roles: 5 kind='role' profiles + 5 kind='capability' cards
     const wf = engine.listWorkflows({ includeDisabledRoles: true });
     assert.deepEqual(
-      wf.roles.map(r => r.roleId),
+      wf.roles.filter(r => (r.kind ?? 'role') === 'role').map(r => r.roleId),
       ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator'],
+    );
+    assert.deepEqual(
+      wf.roles.filter(r => r.kind === 'capability').map(r => r.roleId),
+      ['neon', 'astra', 'carbon', 'sol', 'terra'],
     );
     const lead = wf.roles.find(r => r.roleId === 'tech-lead');
     assert.ok(lead, 'tech-lead should be a built-in default role');
@@ -22,6 +26,12 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
     assert.ok(reviewer, 'reviewer should be a built-in default role');
     assert.equal(reviewer.client, 'codex');
     assert.equal(reviewer.sandboxMode, 'read-only');
+
+    const investigator = wf.roles.find(r => r.roleId === 'investigator');
+    assert.ok(investigator, 'investigator should be a built-in default role');
+    assert.equal(investigator.client, 'codex');
+    assert.equal(investigator.model, 'gpt-6.1-terra');
+    assert.equal(investigator.sandboxMode, 'read-only');
 
     // Adding a custom enabled role is automatically picked up by swarm-auto (includeAllEnabledRoles: true)
     engine.createRoleProfile({
@@ -38,9 +48,11 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
       presetId: 'swarm-auto',
     });
     assert.equal(started.preset.mode, 'swarm');
+    assert.equal(started.preset.swarmStyle, 'roles');
     assert.equal(started.preset.coordinatorRoleId, 'tech-lead');
     assert.ok(started.members.some(m => m.roleId === 'reviewer'));
     assert.ok(started.members.some(m => m.roleId === 'perf-eng'));
+    assert.equal(started.members.some(m => ['neon', 'astra', 'carbon', 'sol', 'terra'].includes(m.roleId)), false);
 
     // Only coordinator (@tech-lead) wakes at start; all others remain standby
     assert.deepEqual(transport.spawns.map(s => s.roleId), ['tech-lead']);

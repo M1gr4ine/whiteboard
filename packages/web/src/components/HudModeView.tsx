@@ -16,7 +16,11 @@ import {
   simpleRingSpec,
   type AgentBotActivity,
 } from '../hud-bots';
-import { formatCurrencyBalance, getClientMeta } from '../api/format';
+import {
+  formatCurrencyBalance,
+  getClientMeta,
+  parseRoleInstance,
+} from '../api/format';
 import {
   getHudWindowMetrics,
   type HudEdge,
@@ -461,7 +465,10 @@ export function HudModeView({
     const activeRoleIds = new Set<string>();
     for (const r of runs) {
       if (r.status === 'running') {
-        for (const rid of r.activeRoleIds) activeRoleIds.add(rid);
+        for (const rid of r.activeRoleIds) {
+          activeRoleIds.add(rid);
+          activeRoleIds.add(parseRoleInstance(rid, roles).baseRoleId);
+        }
       }
     }
     const workingClients = new Set<ClientKind>();

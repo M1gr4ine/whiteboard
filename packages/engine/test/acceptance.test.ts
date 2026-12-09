@@ -14,6 +14,7 @@ import {
   DEMO_RUN_IDS,
   InMemoryDoorbellTransport,
 } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 function createTestEngine(options?: {
   platform?: NodeJS.Platform;
@@ -30,6 +31,7 @@ function createTestEngine(options?: {
     providerCapabilities: options?.providerCapabilities,
     autoSeedIfEmpty: false,
   });
+  installLegacyPresets(engine);
   return { engine, transport };
 }
 

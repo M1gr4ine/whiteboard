@@ -24,6 +24,8 @@ import {
   resolveMemberReasoningDisplay,
   resolveRoleProfile,
 } from '../../api/format';
+import { isCapabilityWorkflow } from '../../api/swarmUi';
+import { CapabilityBetaBadge } from '../CapabilityBetaBadge';
 import {
   getAwaitingExternalSeq,
   getMemberBotActivity,
@@ -63,11 +65,14 @@ export function SwarmMembersTab({
   const isLight = theme === 'light';
   const { preset, members, posts } = runDetail;
   const isSwarm = preset?.mode === 'swarm';
+  const isCapabilityRun = isCapabilityWorkflow(preset);
   const [query, setQuery] = useState('');
   const [standbyOpen, setStandbyOpen] = useState(true);
 
   const coordinatorRoleId =
-    preset?.coordinatorRoleId ?? members[0]?.roleId ?? 'tech-lead';
+    preset?.coordinatorRoleId ??
+    members[0]?.roleId ??
+    (isCapabilityRun ? 'neon' : 'tech-lead');
 
   const roleMap = useMemo(
     () => new Map(roles.map((r) => [r.roleId, r])),
@@ -228,14 +233,40 @@ export function SwarmMembersTab({
                     @{member.roleId}
                   </span>
                 )}
-                <span
-                  className="truncate text-[11.5px]"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {isCoordinatorRow && isSwarm
-                    ? '主导人'
-                    : prof?.responsibilities || `@${member.roleId}`}
-                </span>
+                {isCapabilityRun ? (
+                  <>
+                    {isCoordinatorRow && (
+                      <span
+                        className="shrink-0 rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium"
+                        style={{
+                          backgroundColor: 'var(--md-sys-color-primary-container)',
+                          color: 'var(--md-sys-color-on-primary-container)',
+                        }}
+                      >
+                        主导人
+                      </span>
+                    )}
+                    {!member.templateRoleId && (
+                      <span
+                        className="wb-mono shrink-0 text-[11px]"
+                        style={{
+                          color: 'var(--md-sys-color-on-surface-variant)',
+                        }}
+                      >
+                        @{member.roleId}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span
+                    className="truncate text-[11.5px]"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {isCoordinatorRow && isSwarm
+                      ? '主导人'
+                      : prof?.responsibilities || `@${member.roleId}`}
+                  </span>
+                )}
                 {effectiveSandbox === 'read-only' && (
                   <span
                     className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[10px]"
@@ -304,6 +335,18 @@ export function SwarmMembersTab({
                 )}
               </div>
             </div>
+
+            {/* Capability Run: always display model's 擅长 clearly */}
+            {isCapabilityRun && prof?.responsibilities && (
+              <div
+                data-testid={`swarm-member-strengths-${member.roleId}`}
+                className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                title={`擅长：${prof.responsibilities}`}
+              >
+                擅长：{prof.responsibilities}
+              </div>
+            )}
 
             {/* Second row: status / latest post summary */}
             <div className="mt-1 flex items-start justify-between gap-2">
@@ -449,7 +492,23 @@ export function SwarmMembersTab({
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       {/* Search Members Bar */}
-      <div className="shrink-0 px-4 pb-2 pt-3">
+      <div className="shrink-0 space-y-2 px-4 pb-2 pt-3">
+        {isCapabilityRun && (
+          <div className="flex items-center justify-between gap-2 text-[11.5px]">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <span style={{ color: 'var(--md-sys-color-on-surface)' }}>
+                能力编排
+              </span>
+              <CapabilityBetaBadge
+                size="xs"
+                testId="swarm-members-capability-beta"
+              />
+            </span>
+            <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+              按模型能力卡动态派工
+            </span>
+          </div>
+        )}
         <div
           className="flex h-9 items-center gap-2 rounded-[10px] border px-3"
           style={{
@@ -466,7 +525,11 @@ export function SwarmMembersTab({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索成员、职责或模型…"
+            placeholder={
+              isCapabilityRun
+                ? '搜索能力卡、擅长或模型…'
+                : '搜索成员、职责或模型…'
+            }
             className="wb-plain-input min-w-0 flex-1 bg-transparent text-[12.5px]"
             style={{ color: 'var(--md-sys-color-on-surface)' }}
           />

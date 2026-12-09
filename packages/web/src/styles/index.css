@@ -227,10 +227,11 @@ html.wb-hud-transparent #root {
   font-variant-numeric: tabular-nums;
 }
 
-/* M3 keyboard focus ring strictly on buttons, links, and switches */
+/* M3 keyboard focus ring strictly on buttons, links, switches, and radio segments */
 button:focus-visible,
 a:focus-visible,
-[role='switch']:focus-visible {
+[role='switch']:focus-visible,
+[role='radio']:focus-visible {
   outline: 3px solid var(--md-sys-color-primary);
   outline-offset: 2px;
 }
@@ -672,6 +673,17 @@ select:not(.wb-plain-input):focus {
   transform: translateY(0);
 }
 
+/* M3 Segmented Control GPU-only transitions (transform + opacity ONLY — zero filter/shadow) */
+.m3-segmented-thumb {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.m3-segmented-check {
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 140ms cubic-bezier(0.31, 0.94, 0.34, 1);
+}
+
 /* Reduced-Motion Overrides (OS preference OR live Settings toggle) */
 @media (prefers-reduced-motion: reduce) {
   :root,
@@ -693,7 +705,9 @@ select:not(.wb-plain-input):focus {
   .wb-folder-ear-label-inner,
   .wb-folder-ear-avatar,
   .wb-folder-ear-indicator,
-  .wb-folder-tooltip {
+  .wb-folder-tooltip,
+  .m3-segmented-thumb,
+  .m3-segmented-check {
     transition-duration: 0ms !important;
   }
   .wb-animate-breathe,
@@ -733,7 +747,9 @@ select:not(.wb-plain-input):focus {
 [data-reduced-motion='true'] .wb-folder-ear-label-inner,
 [data-reduced-motion='true'] .wb-folder-ear-avatar,
 [data-reduced-motion='true'] .wb-folder-ear-indicator,
-[data-reduced-motion='true'] .wb-folder-tooltip {
+[data-reduced-motion='true'] .wb-folder-tooltip,
+[data-reduced-motion='true'] .m3-segmented-thumb,
+[data-reduced-motion='true'] .m3-segmented-check {
   transition-duration: 0ms !important;
 }
 

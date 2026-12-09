@@ -4,11 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { BoardEngine, InMemoryDoorbellTransport, type DoorbellDeliveryPayload, type DoorbellTransport } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 test('restart restores hosted idle sessions and delivers pending doorbells and manual retry', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'board-recovery-'));
   const dbPath = path.join(dir, 'board.sqlite');
   const first = new BoardEngine({ dbPath });
+  installLegacyPresets(first);
   const caller = { participantKey: 'codex:host', roleId: 'backend' };
   const { run } = first.startRun({ title: 'restart', requirement: 'test', presetId: 'quick-fix', bindCallerAs: 'backend' }, caller);
   first.observeSession({ ...caller, client: 'codex', state: 'working', openRequestCount: 1, activeSubagentCount: 0, currentActivity: 'working' });
@@ -57,6 +59,7 @@ test('manual recovery rejects active or duplicate requests and only queues the c
 test('recovery waits for active leases and reports paused and terminal states consistently', t => {
   let now = 1000;
   const engine = new BoardEngine({ now: () => now });
+  installLegacyPresets(engine);
   t.after(() => engine.close());
   const { run } = engine.startRun({ title: 'guard', requirement: 'test', presetId: 'quick-fix', bindCallerAs: 'backend' }, { participantKey: 'codex:guard' });
   engine.updateRun(run.runId, { status: 'paused' });
@@ -89,6 +92,7 @@ test('recovery waits for active leases and reports paused and terminal states co
 test('pipeline recovery wakes only the unfinished role of the current parallel stage', t => {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ transport });
+  installLegacyPresets(engine);
   t.after(() => engine.close());
   const { run } = engine.startRun({ title: 'parallel recovery', requirement: 'test', presetId: 'parallel-feature', bindCallerAs: 'tech-lead' }, { participantKey: 'codex:lead' });
   const design = engine.post({ runId: run.runId, asRoleId: 'tech-lead', text: 'design done', statusTag: 'done', expectedStageEpoch: 1, callId: 'recovery-design' });

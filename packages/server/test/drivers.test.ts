@@ -5,12 +5,13 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BoardEngine } from '@whiteboard/engine';
-import type { ProviderCapability } from '@whiteboard/protocol';
+import { DEFAULT_PROVIDER_CAPABILITIES, type ClientKind, type ProviderCapability } from '@whiteboard/protocol';
 import { HostAgentTransport } from '../src/drivers/host-transport.js';
 import { claimInboxAttachments, storeUpload } from '../src/attachments.js';
 import { WorkspaceBoardMirror } from '../src/drivers/mirror.js';
 import { parseAgentTurnOutput } from '../src/drivers/receipt.js';
-import type { AgentDriver, DriverTurnCompletion, DriverTurnRequest } from '../src/drivers/types.js';
+import type { AgentDriver, DriverSessionRequest, DriverTurnCompletion, DriverTurnRequest } from '../src/drivers/types.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 function output(body: string, receipt: object) {
   return [body, '```whiteboard-receipt', JSON.stringify(receipt), '```'].join('\n');
@@ -43,6 +44,7 @@ async function waitUntil(predicate: () => boolean | Promise<boolean>) {
 test('mirror follows edits, expiry, supersede chains and active decisions without advancing custody', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-mirror-'));
   const engine = new BoardEngine({ transport: null });
+  installLegacyPresets(engine);
   const mirror = new WorkspaceBoardMirror(engine);
   try {
     const info = path.join(cwd, '.git', 'info');
@@ -75,15 +77,21 @@ test('mirror follows edits, expiry, supersede chains and active decisions withou
 });
 
 class MockDriver implements AgentDriver {
-  readonly client = 'codex';
+  readonly client: ClientKind;
   private sequence = 0;
   appliedReasoningEffort: string | null | undefined;
+  readonly startedSessions: Array<{ sessionId: string; request: DriverSessionRequest }> = [];
   readonly turns: Array<{ request: DriverTurnRequest; finish: (text: string) => void; fail: (err: Error) => void }> = [];
+  constructor(client: ClientKind = 'codex') { this.client = client; }
   async listModels() { return ['mock']; }
   async detectCapabilities(): Promise<ProviderCapability> {
     return { client: this.client, displayName: 'test', available: true, defaultModel: 'mock', models: [], atStart: true, perMessage: true };
   }
-  async startSession() { return 'thread-' + ++this.sequence; }
+  async startSession(request: DriverSessionRequest) {
+    const sessionId = 'thread-' + ++this.sequence;
+    this.startedSessions.push({ sessionId, request });
+    return sessionId;
+  }
   async sendTurn(request: DriverTurnRequest) {
     const turnId = 'turn-' + this.turns.length;
     const completion = new Promise<DriverTurnCompletion>((resolve, reject) => {
@@ -102,6 +110,7 @@ async function fixture(t: TestContext) {
   let time = Date.now();
   const engine = new BoardEngine({ platform: 'linux', now: () => time, providerCapabilities: [await driver.detectCapabilities()],
     transport: { spawnSession: p => host.spawnSession(p), enqueueDoorbell: p => host.enqueueDoorbell(p) } });
+  installLegacyPresets(engine);
   host = new HostAgentTransport(engine, { drivers: [driver], onError: e => errors.push(e) });
   t.after(async () => {
     engine.doorbell.close();
@@ -335,6 +344,7 @@ test('rehydrateIdleSessions lets a completed run wake its previously bound idle 
     dbPath, platform: 'linux', providerCapabilities: [await driver1.detectCapabilities()],
     transport: { spawnSession: p => host1.spawnSession(p), enqueueDoorbell: p => host1.enqueueDoorbell(p) },
   });
+  installLegacyPresets(engine1);
   host1 = new HostAgentTransport(engine1, { drivers: [driver1] });
   const runId = engine1.startRun({
     title: 'Restart follow-up', requirement: 'Initial task', project: cwd, presetId: 'quick-fix',
@@ -417,6 +427,9 @@ test('Swarm initial prompts instruct coordinator to triage/veto review feedback 
   }).run.runId;
   await waitUntil(() => driver.turns.length === 1);
   const leadPrompt = driver.turns[0].request.prompt;
+  assert.match(leadPrompt, /岗位 @tech-lead/);
+  assert.match(leadPrompt, /@investigator/);
+  assert.match(leadPrompt, /@reviewer/);
   assert.match(leadPrompt, /独立审核/);
   assert.match(leadPrompt, /驳回假想边界/);
   assert.match(leadPrompt, /契约已定且写集互斥才并行/);
@@ -535,5 +548,153 @@ test('one coordinator turn receives both wave results, including an early result
   await waitUntil(() => member('tech-lead').pointPulledSeqs.includes(5));
   assert.equal(member('tech-lead').lastPulledSeq, 1);
   assert.deepEqual(member('tech-lead').pointPulledSeqs, [3, 5]);
+  assert.deepEqual(errors, []);
+});
+
+test('Capability Swarm initial prompts show model and strengths without role wording, and deliver peer changes-requested + coordinator CC', async t => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-cap-prompts-'));
+  const codex = new MockDriver('codex');
+  const agy = new MockDriver('antigravity');
+  const errors: Error[] = [];
+  let host!: HostAgentTransport;
+  const engine = new BoardEngine({
+    platform: 'linux',
+    providerCapabilities: DEFAULT_PROVIDER_CAPABILITIES,
+    transport: { spawnSession: p => host.spawnSession(p), enqueueDoorbell: p => host.enqueueDoorbell(p) },
+  });
+  host = new HostAgentTransport(engine, { drivers: [codex, agy], onError: e => errors.push(e) });
+  t.after(async () => {
+    engine.doorbell.close();
+    await host.close();
+    engine.close();
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  // Add a custom capability card with model: null to verify '<client>默认' fallback
+  engine.createRoleProfile({
+    roleId: 'spark',
+    kind: 'capability',
+    title: 'Spark',
+    responsibilities: '快速草拟与验证',
+    client: 'antigravity',
+    model: null,
+  });
+
+  // Start chat-first (empty requirement) so we can attach swarmPlan before neon's initial spawn
+  const { run: { runId } } = engine.startRun({
+    title: 'Capability prompt test',
+    project: cwd,
+    presetId: 'swarm-capability',
+  });
+  engine.store.updateRun(runId, {
+    swarmPlan: {
+      goal: '验证能力编排提示词',
+      updatedAtMs: Date.now(),
+      groups: [
+        { id: 'g1', title: '后端核心实现', ownerRoleIds: ['astra'], status: 'in_progress' },
+        { id: 'g2', title: '已完成调研', ownerRoleIds: ['terra'], status: 'done' },
+      ],
+    },
+  });
+  engine.post({ runId, kind: 'note', text: '请开始能力编排协作' });
+
+  await waitUntil(() => agy.turns.length === 1);
+  const neonPrompt = agy.turns[0].request.prompt;
+  assert.match(neonPrompt, /成员 @neon（gemini-4-neon）：擅长 全局规划、需求拆解/);
+  assert.match(neonPrompt, /主导人 @neon/);
+  assert.match(neonPrompt, /团队成员按模型区分/);
+  assert.match(neonPrompt, /点对点交接链/);
+  assert.match(neonPrompt, /两轮返工/);
+  assert.match(neonPrompt, /@astra gpt-6\.2-astra · 擅长：严谨实现与重构[^]*（可写\/待命）· 在做：后端核心实现/);
+  assert.match(neonPrompt, /@spark antigravity默认 · 擅长：快速草拟与验证/);
+  assert.match(neonPrompt, /@sol gpt-6\.2-sol · 擅长：细致审查与事实核查/);
+  assert.match(neonPrompt, /@terra gpt-6\.1-terra · 擅长：大范围检索源码与文档/);
+  assert.doesNotMatch(neonPrompt, /· 在做：已完成调研/);
+  assert.doesNotMatch(neonPrompt, /岗位|@investigator|@reviewer/);
+
+  // Coordinator dispatches to writable astra and read-only sol
+  agy.turns[0].finish(output('@astra 实现，@sol 审查并可直接 @astra 返工', { action: 'post', kind: 'note', mentions: ['@astra', '@sol'] }));
+  await waitUntil(() => codex.turns.length === 2);
+  const astraTurn = codex.turns.find(turn => turn.request.prompt.includes('成员 @astra'))!;
+  const solTurn = codex.turns.find(turn => turn.request.prompt.includes('成员 @sol'))!;
+  assert.ok(astraTurn && solTurn);
+  assert.match(astraTurn.request.prompt, /成员 @astra（gpt-6\.2-astra）：擅长 严谨实现与重构/);
+  assert.match(astraTurn.request.prompt, /主导人 @neon/);
+  assert.match(astraTurn.request.prompt, /把 @ 当作唤醒门铃/);
+  assert.match(astraTurn.request.prompt, /最多两轮/);
+  assert.match(astraTurn.request.prompt, /团队：[^\n]*@neon（gemini-4-neon）[^\n]*@astra（gpt-6\.2-astra）[^\n]*@spark（antigravity默认）/);
+  assert.doesNotMatch(astraTurn.request.prompt, /你是只读成员/);
+  assert.doesNotMatch(astraTurn.request.prompt, /岗位|@investigator|@reviewer/);
+
+  assert.match(solTurn.request.prompt, /成员 @sol（gpt-6\.2-sol）：擅长 细致审查与事实核查/);
+  assert.match(solTurn.request.prompt, /主导人 @neon/);
+  assert.match(solTurn.request.prompt, /你是只读成员：只做调研与审查，不改文件。/);
+  assert.doesNotMatch(solTurn.request.prompt, /岗位|@investigator|@reviewer/);
+
+  // Stage B3: sol sends changes-requested to @astra -> both @astra and CC'd @neon receive the post
+  astraTurn.finish(output('初版实现完成', { action: 'post', kind: 'note', mentions: [] }));
+  await waitUntil(() => engine.store.getMember(runId, 'astra')?.sessionState === 'idle');
+  solTurn.finish(output('边界条件缺失，请 @astra 修复', { action: 'post', statusTag: 'changes-requested', mentions: ['@astra'] }));
+
+  await waitUntil(() => codex.turns.length === 3 && agy.turns.length === 2);
+  assert.equal(codex.turns[2].request.sessionId, astraTurn.request.sessionId);
+  assert.match(codex.turns[2].request.prompt, /边界条件缺失/);
+  assert.match(agy.turns[1].request.prompt, /边界条件缺失/);
+  assert.deepEqual(errors, []);
+});
+
+test('terra in capability swarm and investigator in roles swarm launch via Codex read-only sandbox', async t => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-codex-readonly-'));
+  const codex = new MockDriver('codex');
+  const agy = new MockDriver('antigravity');
+  const errors: Error[] = [];
+  let host!: HostAgentTransport;
+  const engine = new BoardEngine({
+    platform: 'linux',
+    providerCapabilities: DEFAULT_PROVIDER_CAPABILITIES,
+    transport: { spawnSession: p => host.spawnSession(p), enqueueDoorbell: p => host.enqueueDoorbell(p) },
+  });
+  host = new HostAgentTransport(engine, { drivers: [codex, agy], onError: e => errors.push(e) });
+  t.after(async () => {
+    engine.doorbell.close();
+    await host.close();
+    engine.close();
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  // 1) Capability swarm: @neon spawns @terra -> Codex read-only with gpt-6.1-terra
+  const capRun = engine.startRun({
+    title: 'Terra sandbox check',
+    requirement: 'Dispatch research to terra',
+    project: cwd,
+    presetId: 'swarm-capability',
+  }).run.runId;
+  await waitUntil(() => agy.turns.length === 1);
+  agy.turns[0].finish(output('@terra 请调研仓库结构', { action: 'post', kind: 'note', mentions: ['@terra'] }));
+  await waitUntil(() => codex.turns.length === 1);
+  const terraSession = codex.startedSessions[0];
+  assert.equal(terraSession.request.sandboxMode, 'read-only');
+  assert.equal(terraSession.request.model, 'gpt-6.1-terra');
+  assert.equal(terraSession.request.reasoningEffort ?? null, null);
+  assert.equal(codex.turns[0].request.sandboxMode, 'read-only');
+  assert.equal(engine.store.getMember(capRun, 'terra')?.participantKey, `codex:${terraSession.sessionId}`);
+
+  // 2) Roles swarm: @tech-lead spawns @investigator -> Codex read-only with gpt-6.1-terra
+  const rolesRun = engine.startRun({
+    title: 'Investigator sandbox check',
+    requirement: 'Dispatch research to investigator',
+    project: cwd,
+    presetId: 'swarm-auto',
+  }).run.runId;
+  await waitUntil(() => agy.turns.length === 2);
+  agy.turns[1].finish(output('@investigator 请摸底依赖关系', { action: 'post', kind: 'note', mentions: ['@investigator'] }));
+  await waitUntil(() => codex.turns.length === 2);
+  const investigatorSession = codex.startedSessions[1];
+  assert.equal(investigatorSession.request.sandboxMode, 'read-only');
+  assert.equal(investigatorSession.request.model, 'gpt-6.1-terra');
+  assert.equal(investigatorSession.request.reasoningEffort ?? null, null);
+  assert.equal(codex.turns[1].request.sandboxMode, 'read-only');
+  assert.equal(engine.store.getMember(rolesRun, 'investigator')?.participantKey, `codex:${investigatorSession.sessionId}`);
+  assert.equal(agy.startedSessions.length, 2, 'neither terra nor investigator should launch via antigravity');
   assert.deepEqual(errors, []);
 });

@@ -4,6 +4,7 @@ import type {
   BoardReadTombstone,
   BoardRun,
   BoardRunMember,
+  SwarmStyle,
 } from '@whiteboard/protocol';
 import {
   type BoardStore,
@@ -353,6 +354,7 @@ export function isRelevantPostForRole(
   swarmCoordinatorRoleId?: string | null,
   enrolledRoleIds?: ReadonlySet<string>,
   authorTemplateRoleId?: string | null,
+  swarmStyle?: SwarmStyle | null,
 ): boolean {
   const replyAuthor = post.replyToSeq === null ? null : analysis.bySeq.get(post.replyToSeq)?.authorRole;
   return (
@@ -364,6 +366,7 @@ export function isRelevantPostForRole(
       replyAuthor,
       enrolledRoleIds,
       authorTemplateRoleId,
+      swarmStyle,
     )
   );
 }
@@ -375,6 +378,7 @@ export function isPostAddressedToRole(
   replyToAuthorRole?: string | null,
   enrolledRoleIds?: ReadonlySet<string>,
   authorTemplateRoleId?: string | null,
+  swarmStyle?: SwarmStyle | null,
 ): boolean {
   if (post.authorRole === roleId) {
     return false;
@@ -387,6 +391,7 @@ export function isPostAddressedToRole(
       statusTag: post.statusTag,
       coordinatorRoleId: swarmCoordinatorRoleId,
       authorMember: authorTemplateRoleId ? { templateRoleId: authorTemplateRoleId } : null,
+      swarmStyle,
     })
   ) {
     return roleId === swarmCoordinatorRoleId;
@@ -408,6 +413,7 @@ export function collectUnreadRelevantPosts(
   member: Pick<BoardRunMember, 'roleId' | 'lastPulledSeq' | 'pointPulledSeqs'>,
   analysis: SupersedeChainAnalysis,
   swarmCoordinatorRoleId?: string | null,
+  swarmStyle?: SwarmStyle | null,
 ): BoardPost[] {
   const threshold = member.lastPulledSeq;
   const pointSet = new Set(member.pointPulledSeqs);
@@ -423,7 +429,7 @@ export function collectUnreadRelevantPosts(
     if (pointSet.has(post.seq)) {
       continue;
     }
-    if (!isRelevantPostForRole(post, member.roleId, analysis, swarmCoordinatorRoleId, enrolledRoleIds, templateByRoleId.get(post.authorRole) ?? null)) {
+    if (!isRelevantPostForRole(post, member.roleId, analysis, swarmCoordinatorRoleId, enrolledRoleIds, templateByRoleId.get(post.authorRole) ?? null, swarmStyle)) {
       continue;
     }
     const supersedesPulledSeq = analysis.findPulledAncestorSeq(

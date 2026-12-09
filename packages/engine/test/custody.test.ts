@@ -7,10 +7,12 @@ import { test } from 'node:test';
 import { DEFAULT_ROLE_PROFILES } from '@whiteboard/protocol';
 import { BoardEngine, BoardEngineError } from '../src/index.js';
 import { hashCallParams } from '../src/store.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 const backend = { participantKey: 'codex:reader' };
 function fixture(t: { after(fn: () => void): void }) {
   const engine = new BoardEngine();
+  installLegacyPresets(engine);
   t.after(() => engine.close());
   const runId = engine.startRun({ title: 'cursor', requirement: 'board', presetId: 'quick-fix', bindCallerAs: 'backend' }, backend).run.runId;
   return { engine, runId };
@@ -138,6 +140,7 @@ test('post preflight replays the original receipt, checks identity, and never wr
 test('profile edits, TTL expiry and a noncontiguous point-read have replayable changes', t => {
   let time = 1000;
   const engine = new BoardEngine({now:()=>time});
+  installLegacyPresets(engine);
   t.after(()=>engine.close());
   const {run} = engine.startRun({title:'ledger',requirement:'ttl',presetId:'quick-fix',bindCallerAs:'backend'}, backend);
   engine.post({runId:run.runId,text:'expires',ttlMs:1});
@@ -207,6 +210,7 @@ test('supersedes rejects spec and decision posts; edit/retract enforce authorshi
 test('undoRetract refuses to resurrect an already expired post', t => {
   let now = 10_000;
   const engine = new BoardEngine({ now: () => now });
+  installLegacyPresets(engine);
   t.after(() => engine.close());
   const { run } = engine.startRun({ title: 'ttl undo', requirement: 'check expiry', presetId: 'quick-fix' });
   const posted = engine.post({ runId: run.runId, asRoleId: 'user', text: 'short lived', ttlMs: 1_000 });
@@ -337,7 +341,7 @@ test('user_version=3 migration narrows legacy tech-lead responsibilities while p
     assert.equal(migrated.store.getRoleProfile('tech-lead')?.responsibilities, expected);
     assert.equal(
       Number((migrated.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version),
-      3,
+      4,
     );
 
     // 2) Legacy user_version=2 DB with user-customized tech-lead wording is preserved untouched

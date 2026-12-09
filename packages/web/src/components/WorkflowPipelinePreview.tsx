@@ -8,12 +8,13 @@ import {
   Sparkles,
   Zap,
 } from 'lucide-react';
-import type {
-  BoardRunMember,
-  ProviderCapability,
-  RoleProfile,
-  StageProgress,
-  WorkflowPreset,
+import {
+  resolveSwarmStyle,
+  type BoardRunMember,
+  type ProviderCapability,
+  type RoleProfile,
+  type StageProgress,
+  type WorkflowPreset,
 } from '@whiteboard/protocol';
 import { AgentBotAvatar } from '../hud-bots';
 import {
@@ -22,6 +23,11 @@ import {
   getRoleDisplayName,
   resolveMemberReasoningDisplay,
 } from '../api/format';
+import {
+  getSwarmStyleLabel,
+  getWorkflowPoolRoleIds,
+} from '../api/swarmUi';
+import { CapabilityBetaBadge } from './CapabilityBetaBadge';
 
 export interface WorkflowPipelinePreviewProps {
   workflow: WorkflowPreset;
@@ -50,9 +56,13 @@ export function WorkflowPipelinePreview({
     (members ?? []).map((m) => [m.roleId, m]),
   );
 
-  if (workflow.mode === 'swarm') {
+  const swarmStyle = resolveSwarmStyle(workflow);
+  if (swarmStyle !== null) {
+    const isCapability = swarmStyle === 'capability';
     const coordinatorRoleId =
-      workflow.coordinatorRoleId ?? workflow.stages[0]?.roleIds[0] ?? 'tech-lead';
+      workflow.coordinatorRoleId ??
+      workflow.stages[0]?.roleIds[0] ??
+      (isCapability ? 'neon' : 'tech-lead');
     const coordinatorProfile = roles.find((r) => r.roleId === coordinatorRoleId);
     const coordinatorClient = coordinatorProfile?.client ?? 'antigravity';
     const coordinatorModel = getEffectiveModelLabel(
@@ -61,14 +71,7 @@ export function WorkflowPipelinePreview({
       providers,
     );
     const handoff = workflow.stages[0]?.handoff ?? 'user_gate';
-    const poolRoleIds = workflow.includeAllEnabledRoles
-      ? roles.filter((r) => r.enabled).map((r) => r.roleId)
-      : Array.from(
-          new Set([
-            coordinatorRoleId,
-            ...(workflow.stages[0]?.roleIds ?? []),
-          ]),
-        );
+    const poolRoleIds = getWorkflowPoolRoleIds(workflow, roles);
     const workerRoleIds = poolRoleIds.filter((id) => id !== coordinatorRoleId);
 
     return (
@@ -168,8 +171,9 @@ export function WorkflowPipelinePreview({
                 }}
               >
                 <Sparkles size={10} />
-                <span>主导人智能编排</span>
+                <span>{getSwarmStyleLabel(swarmStyle)}</span>
               </span>
+              {isCapability && <CapabilityBetaBadge size="xs" />}
               <span
                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-medium"
                 style={{
@@ -203,8 +207,18 @@ export function WorkflowPipelinePreview({
             className="mt-1.5 text-[11.5px] leading-snug"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            启动时仅唤醒主导人；由主导人根据下方角色擅长方向自动拆解任务组、按需并行 @ 调度专家并更新看板（未调用角色保持待命不耗额度）
+            {isCapability
+              ? 'Beta 测试功能：启动时仅唤醒主导人；由主导人按各模型能力卡的擅长与只读/读写权限动态派工，成员间可直接交接与返工，关键结论自动抄送主导人（未调用能力卡保持待命不耗额度）'
+              : '启动时仅唤醒主导人；由主导人根据下方岗位职责自动拆解任务组、按需并行 @ 调度专家并由主导人裁决交付（未调用岗位保持待命不耗额度）'}
           </div>
+          {isCapability && coordinatorProfile?.responsibilities && (
+            <div
+              className="mt-1 text-[11px] leading-snug"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+            >
+              主导擅长：{coordinatorProfile.responsibilities}
+            </div>
+          )}
         </div>
 
         <div className="flex justify-center py-0.5" aria-hidden="true">
@@ -214,7 +228,7 @@ export function WorkflowPipelinePreview({
           />
         </div>
 
-        {/* Dynamic Expert Pool */}
+        {/* Dynamic Expert / Capability Card Pool */}
         <div
           className={`border ${compact ? 'px-3 py-2.5' : 'px-3.5 py-3'}`}
           style={{
@@ -228,12 +242,18 @@ export function WorkflowPipelinePreview({
               className="font-medium"
               style={{ color: 'var(--md-sys-color-on-surface)' }}
             >
-              按需并行专家池 ({workerRoleIds.length} 位)
+              {isCapability
+                ? `按需并行能力卡池 (${workerRoleIds.length} 位)`
+                : `按需并行岗位专家池 (${workerRoleIds.length} 位)`}
             </span>
             <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
               {workflow.includeAllEnabledRoles
-                ? '自动同步全部已启用角色'
-                : '自定义角色池'}
+                ? isCapability
+                  ? '自动同步全部已启用能力卡'
+                  : '自动同步全部已启用岗位'
+                : isCapability
+                  ? '自定义能力卡池'
+                  : '自定义岗位池'}
             </span>
           </div>
 
@@ -257,7 +277,7 @@ export function WorkflowPipelinePreview({
                     borderColor: 'var(--md-sys-color-outline-variant)',
                     color: 'var(--md-sys-color-on-surface)',
                   }}
-                  title={`${getRoleDisplayName(roleId, roles)} (@${roleId}) · ${clientMeta.name}/${modelLabel}\n${profile?.responsibilities ?? ''}`}
+                  title={`${getRoleDisplayName(roleId, roles)} (@${roleId}) · ${clientMeta.name}/${modelLabel}\n${isCapability ? '擅长：' : '职责：'}${profile?.responsibilities ?? ''}`}
                 >
                   <span className="flex h-4 w-4 shrink-0 items-center justify-center overflow-hidden rounded-full">
                     {profile?.avatarUrl ? (
@@ -332,7 +352,11 @@ export function WorkflowPipelinePreview({
           className="flex items-center justify-between pt-0.5 text-[11px]"
           style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
         >
-          <span>Swarm 动态编排（含消息流转与工作组看板）</span>
+          <span>
+            {isCapability
+              ? '能力编排 · Beta 测试功能（按模型能力动态派工与消息流转）'
+              : '岗位编排 · Swarm 动态编排（含消息流转与工作组看板）'}
+          </span>
           <span className="wb-tnum">
             {workflow.maxAutonomousTurns > 0
               ? `自驱上限 ${workflow.maxAutonomousTurns} 轮`

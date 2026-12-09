@@ -6,11 +6,13 @@ import { test } from 'node:test';
 import { BoardEngine, InMemoryDoorbellTransport } from '@whiteboard/engine';
 import {
   DEFAULT_PROVIDER_CAPABILITIES, DEFAULT_WORKFLOW_PRESETS, type BoardApiError, type BoardStartRunResponse,
-  type DeleteWorkspaceResponse, type ListModelsResponse, type ProviderUsageSnapshot, type RunDetail,
-  type UpdateRunResponse, type WorkflowPresetMutationResponse, type WorkspaceMutationResponse,
+  type CreateRoleProfileResponse, type DeleteWorkspaceResponse, type ListModelsResponse, type ProviderUsageSnapshot,
+  type RunDetail, type UpdateRoleProfileResponse, type UpdateRunResponse, type WorkflowPresetMutationResponse,
+  type WorkspaceMutationResponse,
 } from '@whiteboard/protocol';
 import { createHttpServer, startWhiteboardServer } from '../src/index.js';
 import { applyProviderUsage } from '../src/usage/index.js';
+import { installLegacyPresets, LEGACY_FULL_DELIVERY_PRESET } from './fixtures/legacy-presets.js';
 
 test('HTTP preset edits preserve enrolled stages; deleting boards removes their mirrors only', async t => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-management-'));
@@ -30,7 +32,7 @@ test('HTTP preset edits preserve enrolled stages; deleting boards removes their 
   const { workspace } = await request<WorkspaceMutationResponse>('POST', '/workspaces', { name: 'Project', workspaceCwd: cwd }, 201);
   const workspaceRoute = '/workspaces/' + encodeURIComponent(workspace.projectId);
   assert.equal((await request<WorkspaceMutationResponse>('PATCH', workspaceRoute, { pinned: true })).workspace.pinned, true);
-  const stages = DEFAULT_WORKFLOW_PRESETS[0].stages.slice(0, 2);
+  const stages = LEGACY_FULL_DELIVERY_PRESET.stages.slice(0, 2);
   const body = { name: 'Pair', stages, callId: 'create-once' };
   const { workflow } = await request<WorkflowPresetMutationResponse>('POST', '/workflows', body, 201);
   assert.equal((await request<WorkflowPresetMutationResponse>('POST', '/workflows', body, 201)).workflow.presetId, workflow.presetId);
@@ -70,6 +72,7 @@ test('HTTP preset edits preserve enrolled stages; deleting boards removes their 
 test('retry requeues an already pulled sequence once and waits for verified idle', async t => {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ transport });
+  installLegacyPresets(engine);
   const server = createHttpServer(engine, { port: 0 });
   t.after(async () => { await server.close(); engine.close(); });
   const { url } = await server.listen();
@@ -130,4 +133,82 @@ test('startup and both HTTP refresh paths share an in-flight usage read; WAL con
   });
   assert.equal(rounded.find(p => p.client === 'antigravity')!.quota?.left, 38);
   assert.equal(rounded.find(p => p.client === 'antigravity')!.models.find(m => m.id.startsWith('gemini'))?.quota?.left, 38);
+});
+
+test('HTTP workflow and role routes forward swarmStyle/kind and reject immutable kind mutation', async t => {
+  const engine = new BoardEngine({ dbPath: ':memory:', offeredProjects: [], transport: null });
+  const server = createHttpServer(engine, { port: 0 });
+  t.after(async () => { await server.close(); engine.close(); });
+  const { url } = await server.listen();
+  async function request<T>(method: string, route: string, body?: object, expected = 200) {
+    const res = await fetch(url + '/api' + route, {
+      method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
+    });
+    const result = await res.json();
+    assert.equal(res.status, expected, JSON.stringify(result));
+    return result as T;
+  }
+
+  const createdCap = await request<WorkflowPresetMutationResponse>('POST', '/workflows', {
+    name: '自定义能力编排',
+    mode: 'swarm',
+    swarmStyle: 'capability',
+    coordinatorRoleId: 'neon',
+    stages: [{ id: 'cap', title: '能力编排', description: 'cap', roleIds: ['neon', 'astra'], handoff: 'user_gate' }],
+  }, 201);
+  assert.equal(createdCap.workflow.swarmStyle, 'capability');
+  assert.equal(createdCap.workflow.coordinatorRoleId, 'neon');
+
+  const updatedCap = await request<WorkflowPresetMutationResponse>('PATCH', '/workflows/' + createdCap.workflow.presetId, {
+    coordinatorRoleId: 'astra',
+    swarmStyle: 'capability',
+  });
+  assert.equal(updatedCap.workflow.coordinatorRoleId, 'astra');
+  assert.equal(updatedCap.workflow.swarmStyle, 'capability');
+
+  await request<BoardApiError>('PATCH', '/workflows/' + createdCap.workflow.presetId, {
+    swarmStyle: 'invalid-style',
+  }, 400);
+
+  const editedBuiltinCap = await request<WorkflowPresetMutationResponse>('PATCH', '/workflows/swarm-capability', {
+    coordinatorRoleId: 'astra',
+  });
+  assert.equal(editedBuiltinCap.workflow.coordinatorRoleId, 'astra');
+  const resetCap = await request<WorkflowPresetMutationResponse>('POST', '/workflows/swarm-capability/reset');
+  assert.equal(resetCap.workflow.coordinatorRoleId, 'neon');
+  assert.equal(resetCap.workflow.swarmStyle, 'capability');
+
+  const customCapRole = await request<CreateRoleProfileResponse>('POST', '/roles', {
+    roleId: 'flash',
+    kind: 'capability',
+    title: 'Flash',
+    responsibilities: '快速检索与原型验证',
+    client: 'codex',
+    model: 'gpt-6.1-terra',
+    sandboxMode: 'read-only',
+  }, 201);
+  assert.equal(customCapRole.role.kind, 'capability');
+
+  const defaultKindRole = await request<CreateRoleProfileResponse>('POST', '/roles', {
+    roleId: 'ops',
+    title: '运维工程师',
+    responsibilities: '部署与监控',
+    client: 'codex',
+  }, 201);
+  assert.equal(defaultKindRole.role.kind, 'role');
+
+  const updatedNeon = await request<UpdateRoleProfileResponse>('PATCH', '/roles/neon', {
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'high',
+  });
+  assert.equal(updatedNeon.role.model, 'gemini-4-carbon');
+  assert.equal(updatedNeon.role.reasoningEffort, 'high');
+  assert.equal(updatedNeon.role.kind, 'capability');
+
+  const mutateKind = await request<BoardApiError>('PATCH', '/roles/flash', {
+    title: 'Changed',
+    kind: 'role',
+  }, 400);
+  assert.equal(mutateKind.code, 'INVALID_ARGUMENT');
+  assert.equal(engine.store.getRoleProfile('flash')?.kind, 'capability');
 });

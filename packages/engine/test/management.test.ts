@@ -5,10 +5,12 @@ import path from 'node:path';
 import { it } from 'node:test';
 import { BoardEngine } from '../src/engine.js';
 import { InMemoryDoorbellTransport } from '../src/doorbell.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 it('user retry replaces a legacy empty-output host session without waking its unverified participant', () => {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ transport });
+  installLegacyPresets(engine);
   try {
     const { run } = engine.startRun({ title: 'Legacy host', requirement: 'Resume', presetId: 'quick-fix' });
     const old = engine.store.getMember(run.runId, 'backend')!;
@@ -25,6 +27,7 @@ it('persists workspaces and deletes runs, receipts and related data without rese
   const dir = mkdtempSync(path.join(tmpdir(), 'whiteboard-management-'));
   const dbPath = path.join(dir, 'board.sqlite');
   let engine = new BoardEngine({dbPath, offeredProjects: []});
+  installLegacyPresets(engine);
   try {
     const created = engine.createWorkspace({name:'Project',workspaceCwd:'E:\\project'});
     const id = created.workspace.projectId;
@@ -48,6 +51,7 @@ it('persists workspaces and deletes runs, receipts and related data without rese
 
 it('archives pending decisions, rejects late actions and restores the previous status', () => {
   const engine = new BoardEngine();
+  installLegacyPresets(engine);
   try {
     const run = engine.startRun({title:'Task',requirement:'Do it',presetId:'quick-fix'}).run;
     const card = engine.askUser({runId:run.runId,asRoleId:'backend',question:'Choose',whyAsking:'Test',options:[{id:'yes',label:'Yes'}]});
@@ -66,6 +70,7 @@ it('archives pending decisions, rejects late actions and restores the previous s
 
 it('keeps the run workflow snapshot after its preset changes or is deleted', () => {
   const engine = new BoardEngine();
+  installLegacyPresets(engine);
   try {
     const run = engine.startRun({title:'Task',requirement:'Do it',presetId:'quick-fix'}).run;
     const original = engine.getRunDetail(run.runId)!.preset;
@@ -77,6 +82,7 @@ it('keeps the run workflow snapshot after its preset changes or is deleted', () 
 
 it('validates management input and emits updates for children detached by deletion', () => {
   const engine = new BoardEngine();
+  installLegacyPresets(engine);
   try {
     const parent = engine.startRun({title:'Parent',requirement:'Do it',presetId:'quick-fix'}).run;
     const child = engine.startRun({title:'Child',requirement:'Do it',presetId:'quick-fix',parentRunId:parent.runId}).run;
@@ -97,6 +103,7 @@ it('ignores a delivery acknowledgement arriving after archive', async () => {
   let resolve!: () => void;
   const transport = {spawnSession: () => {throw new Error('unexpected spawn');}, enqueueDoorbell: () => new Promise<void>(r=>{resolve=r;})};
   const engine = new BoardEngine({transport,now:()=>1000});
+  installLegacyPresets(engine);
   try {
     const run = engine.startRun({title:'Task',requirement:'Do it',presetId:'quick-fix',bindCallerAs:'backend'},
       {participantKey:'codex:test',roleId:'backend',client:'codex'}).run;
@@ -118,6 +125,7 @@ it('ignores a delivery acknowledgement arriving after archive', async () => {
 
 it('populates RunSummaryCard.workingRoleIds strictly from working or spawning members', () => {
   const engine = new BoardEngine({ transport: null });
+  installLegacyPresets(engine);
   try {
     const { run } = engine.startRun({ title: 'Working check', requirement: 'Check summary', presetId: 'quick-fix' });
     // Before anyone is spawning or working, activeRoleIds is populated from current stage while workingRoleIds is empty.

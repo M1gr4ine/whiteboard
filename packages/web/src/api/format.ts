@@ -295,6 +295,7 @@ const REASONING_EFFORT_LABELS: Record<
   high: { full: '高 (High)', short: '高' },
   xhigh: { full: '超高 (XHigh)', short: '超高' },
   max: { full: '最大 (Max)', short: '最大' },
+  ultra: { full: '极致 (Ultra)', short: '极致' },
 };
 
 export function formatReasoningEffortLabel(

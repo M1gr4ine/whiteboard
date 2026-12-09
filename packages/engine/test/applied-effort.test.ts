@@ -4,11 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { BoardEngine } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 test('applied effort distinguishes unknown, omitted, and actual values across reopen', () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'whiteboard-effort-'));
   const dbPath = path.join(dir, 'board.sqlite');
   let engine = new BoardEngine({ dbPath, autoSeedIfEmpty: false });
+  installLegacyPresets(engine);
   try {
     const caller = { participantKey: 'codex:effort-test', client: 'codex' as const };
     const { run } = engine.startRun({ title: 'effort', requirement: 'test', presetId: 'parallel-feature', bindCallerAs: 'tech-lead' }, caller);

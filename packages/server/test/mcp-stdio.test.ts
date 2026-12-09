@@ -5,6 +5,7 @@ import test from 'node:test';
 import { BoardEngine } from '@whiteboard/engine';
 import { MCP_TOOL_NAMES } from '@whiteboard/protocol';
 import { createMcpServer } from '../src/mcp.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 function runStdioRoundtrip(engine: BoardEngine, participantKey: string) {
   const mcp = createMcpServer(engine, {
@@ -232,6 +233,7 @@ function runStdioRoundtrip(engine: BoardEngine, participantKey: string) {
 
 test('3. MCP stdio server protocol roundtrip (all 8 tools, <10ms latency, chunked UTF-8)', t => {
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: false, transport: null });
+  installLegacyPresets(engine);
   t.after(() => engine.close());
   runStdioRoundtrip(engine, 'claude:warmup');
   const cpuStart = process.threadCpuUsage(), wallStart = performance.now();

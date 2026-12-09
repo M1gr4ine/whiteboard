@@ -7,6 +7,8 @@ import type {
   RunDetail,
 } from '@whiteboard/protocol';
 import { safeStorage } from '../../api/safeStorage';
+import { isCapabilityWorkflow } from '../../api/swarmUi';
+import { CapabilityBetaBadge } from '../CapabilityBetaBadge';
 import { getMemberBotActivity } from '../chat/chatUtils';
 import { SwarmBoardTab } from './SwarmBoardTab';
 import { SwarmGraphTab } from './SwarmGraphTab';
@@ -78,7 +80,8 @@ export function SwarmSidePanel({
   onRetryMember,
 }: SwarmSidePanelProps) {
   const isEmbedded = layout === 'embedded';
-  const { run, members, posts } = runDetail;
+  const { run, preset, members, posts } = runDetail;
+  const isCapabilityRun = isCapabilityWorkflow(preset);
   const [activeTab, setActiveTab] = useState<SwarmTabId>('overview');
   const [boardFilter, setBoardFilter] =
     useState<BoardFilterState>(DEFAULT_BOARD_FILTER);
@@ -320,13 +323,30 @@ export function SwarmSidePanel({
       {/* Top Title + Live Indicator + Close (Docked Only — EmbeddedBoardView provides unified header) */}
       {!isEmbedded && (
         <div className="flex shrink-0 items-center justify-between gap-3 px-4 pb-1.5 pt-3.5">
-          <h2
-            className="min-w-0 truncate text-[14.5px] font-semibold tracking-tight"
-            style={{ color: 'var(--md-sys-color-on-surface)' }}
-            title={run.swarmPlan?.goal || run.title}
-          >
-            {run.swarmPlan?.goal || run.title}
-          </h2>
+          <div className="flex min-w-0 items-center gap-2">
+            <h2
+              className="min-w-0 truncate text-[14.5px] font-semibold tracking-tight"
+              style={{ color: 'var(--md-sys-color-on-surface)' }}
+              title={run.swarmPlan?.goal || run.title}
+            >
+              {run.swarmPlan?.goal || run.title}
+            </h2>
+            {isCapabilityRun && (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-[8px] px-1.5 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  backgroundColor: 'var(--md-sys-color-surface-container-high)',
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                }}
+              >
+                <span>能力编排</span>
+                <CapabilityBetaBadge
+                  size="xs"
+                  testId="swarm-sidepanel-capability-beta"
+                />
+              </span>
+            )}
+          </div>
 
           <div className="flex shrink-0 items-center gap-2">
             <span

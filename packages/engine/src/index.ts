@@ -26,5 +26,13 @@ export {
 } from './doorbell.js';
 
 export { DEMO_RUN_IDS } from './seed.js';
-export { isPostAddressedToRole } from './timeliness.js';
-export { isSwarmCoordinatorGatedPost, isSwarmReviewRole } from './workflow.js';
+export {
+  collectUnreadRelevantPosts,
+  isPostAddressedToRole,
+  isRelevantPostForRole,
+} from './timeliness.js';
+export {
+  SWARM_COORDINATOR_CC_TAGS,
+  isSwarmCoordinatorGatedPost,
+  isSwarmReviewRole,
+} from './workflow.js';

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BoardEngine, type DoorbellTransport } from '../src/index.js';
+import { installLegacyPresets } from './fixtures/legacy-presets.js';
 
 test('chat-first blank session waits for user message, derives provisional title, and adopts agent sessionTitle once', () => {
   const wakes: Array<{ runId: string; roleId: string; throughSeq: number }> = [];
@@ -81,6 +82,7 @@ test('chat-first blank session waits for user message, derives provisional title
 
 test('manual rename locks titleAuto and askUser can auto-title an unnamed session', () => {
   const engine = new BoardEngine({ dbPath: ':memory:' });
+  installLegacyPresets(engine);
   try {
     // 1. Manual rename locks titleAuto before agent replies
     const run1 = engine.startRun({ presetId: 'quick-fix' }).run;
