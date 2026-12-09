@@ -232,6 +232,13 @@ CREATE INDEX IF NOT EXISTS idx_posts_barrier ON board_posts(run_id,stage_epoch,s
 CREATE INDEX IF NOT EXISTS idx_posts_run_kind_epoch ON board_posts(run_id, kind, stage_epoch);
 `;
 
+const SCHEMA_USER_VERSION = 3;
+
+const LEGACY_TECH_LEAD_RESPONSIBILITIES = [
+  '需求定界、源码摸底、模块与协议架构设计、统筹各阶段节奏与最终交付把关',
+  '需求定界、边界澄清、统筹各阶段节奏与最终交付把关',
+] as const;
+
 export function initDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:') {
     const dir = path.dirname(dbPath);
@@ -244,7 +251,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
   db.exec(CONNECTION_PRAGMAS);
 
   const version = db.prepare('PRAGMA user_version');
-  if (Number(version.get()!.user_version) >= 2) {
+  if (Number(version.get()!.user_version) >= SCHEMA_USER_VERSION) {
     if (dbPath !== ':memory:') {
       const mode = String((db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined)?.journal_mode ?? '').toLowerCase();
       if (mode !== 'wal') db.exec('PRAGMA journal_mode = WAL');
@@ -259,7 +266,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
   // Initialize monotonic global_revision counter and default catalog entries atomically
   db.exec('BEGIN IMMEDIATE');
   try {
-    if (Number(version.get()!.user_version) >= 2) {
+    if (Number(version.get()!.user_version) >= SCHEMA_USER_VERSION) {
       db.exec('COMMIT');
       return db;
     }
@@ -407,6 +414,17 @@ export function initDatabase(dbPath: string): DatabaseSync {
         db.prepare("INSERT OR REPLACE INTO board_meta (key, value) VALUES ('migrated_unlimited_autonomous_turns', '1')").run();
       }
 
+      const defaultLead = DEFAULT_ROLE_PROFILES.find(r => r.roleId === 'tech-lead');
+      if (defaultLead) {
+        db.prepare(`
+          UPDATE board_role_profiles
+          SET responsibilities = ?
+          WHERE role_id = 'tech-lead'
+            AND builtin = 1
+            AND responsibilities IN (?, ?)
+        `).run(defaultLead.responsibilities, ...LEGACY_TECH_LEAD_RESPONSIBILITIES);
+      }
+
       const missingSnapshots = db.prepare(`SELECT r.run_id, p.* FROM board_runs r
         JOIN board_workflow_presets p ON p.preset_id = r.preset_id WHERE r.workflow_snapshot_json IS NULL`).all();
       const saveSnapshot = db.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?');
@@ -420,7 +438,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
       }
     }
 
-    db.exec('PRAGMA user_version = 2');
+    db.exec(`PRAGMA user_version = ${SCHEMA_USER_VERSION}`);
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');

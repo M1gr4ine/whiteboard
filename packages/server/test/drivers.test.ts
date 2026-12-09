@@ -507,6 +507,8 @@ test('one coordinator turn receives both wave results, including an early result
       frontend: { client: 'codex', model: 'mock' } } });
   const member = (role: string) => engine.store.getMember(runId, role)!;
   await waitUntil(() => member('tech-lead').lastPulledSeq === 1);
+  assert.match(driver.turns[0].request.prompt, /不亲自包办实现或改代码/);
+  assert.match(driver.turns[0].request.prompt, /实现派对应工程师/);
   const leadSession = driver.turns[0].request.sessionId;
   const roles = ['backend', 'frontend'];
   driver.turns[0].finish(output('Collect results', { action: 'post', kind: 'note', mentions: roles, waitFor: roles }));

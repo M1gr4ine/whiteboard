@@ -14,7 +14,7 @@ import type { AgentIntegrationStatus, BoardRun, BoardRunMember, BoardReadRespons
   InstallIntegrationsResponse } from '@whiteboard/protocol';
 
 type AgentReplies = {
-  'agent/attach': { run: BoardRun; member: BoardRunMember; mirrorPath: string; created: boolean };
+  'agent/attach': { run: BoardRun; member: BoardRunMember; team: string[]; mirrorPath: string; created: boolean };
   'agent/state': { updated: boolean };
 };
 type PanelReplies = { bootstrap: { revision: number; activeRunDetail: RunDetail }; postNote: BoardPostSuccessResponse;

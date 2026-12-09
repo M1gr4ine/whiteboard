@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { DEFAULT_ROLE_PROFILES } from '@whiteboard/protocol';
 import { BoardEngine, BoardEngineError } from '../src/index.js';
 import { hashCallParams } from '../src/store.js';
 
@@ -312,6 +313,46 @@ test('custom role CRUD, avatar validation, builtin delete guard, and legacy DB c
     );
   } finally {
     engine?.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('user_version=3 migration narrows legacy tech-lead responsibilities while preserving custom text', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-lead-mig-'));
+  const legacyDb = path.join(tmpDir, 'legacy.sqlite');
+  const customDb = path.join(tmpDir, 'custom.sqlite');
+  const expected = DEFAULT_ROLE_PROFILES.find(r => r.roleId === 'tech-lead')!.responsibilities;
+  const engines: BoardEngine[] = [];
+  try {
+    // 1) Legacy user_version=2 DB with old default tech-lead wording gets migrated once
+    const seedLegacy = new BoardEngine({ dbPath: legacyDb, autoSeedIfEmpty: false });
+    seedLegacy.store.db.prepare(
+      "UPDATE board_role_profiles SET responsibilities = ? WHERE role_id = 'tech-lead'",
+    ).run('需求定界、源码摸底、模块与协议架构设计、统筹各阶段节奏与最终交付把关');
+    seedLegacy.store.db.exec('PRAGMA user_version = 2');
+    seedLegacy.close();
+
+    const migrated = new BoardEngine({ dbPath: legacyDb, autoSeedIfEmpty: false });
+    engines.push(migrated);
+    assert.equal(migrated.store.getRoleProfile('tech-lead')?.responsibilities, expected);
+    assert.equal(
+      Number((migrated.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version),
+      3,
+    );
+
+    // 2) Legacy user_version=2 DB with user-customized tech-lead wording is preserved untouched
+    const seedCustom = new BoardEngine({ dbPath: customDb, autoSeedIfEmpty: false });
+    seedCustom.store.db.prepare(
+      "UPDATE board_role_profiles SET responsibilities = ? WHERE role_id = 'tech-lead'",
+    ).run('自定义团队架构负责人职责');
+    seedCustom.store.db.exec('PRAGMA user_version = 2');
+    seedCustom.close();
+
+    const preserved = new BoardEngine({ dbPath: customDb, autoSeedIfEmpty: false });
+    engines.push(preserved);
+    assert.equal(preserved.store.getRoleProfile('tech-lead')?.responsibilities, '自定义团队架构负责人职责');
+  } finally {
+    for (const e of engines) e.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

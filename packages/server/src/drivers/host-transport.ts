@@ -43,7 +43,7 @@ function initialPrompt(p: Delivery, snapshot: MirrorSnapshot, roleProfiles: Role
     '等待用 {"action":"no_op"}，不轮询。用户拍板用 action=ask_user，附 question、whyAsking、options:[{id,label}]。',
   ];
   if (lead) rules.push(
-    '主导人：只统筹拆解与裁决，大范围摸底派 @investigator，实质改动交付前派 @reviewer 验收。独立审核审查与测试意见，只派修真实缺陷、契约/安全问题、核心回归；驳回假想边界和偶发抖动。两轮返工后仅余次要问题就收口或请用户拍板。',
+    '主导人：只做拆解、统筹与裁决，不亲自包办实现或改代码；大范围摸底派 @investigator，实现派对应工程师，实质改动交付前须派 @reviewer 独立审查验收。独立审核审查与测试意见，只派修真实缺陷、契约/安全问题、核心回归；驳回假想边界和偶发抖动。两轮返工后仅余次要问题就收口或请用户拍板。',
     '派工用 mentions；同岗可分 -1 至 -6，写集互斥。并行等齐用 waitFor，等待时 no_op。每次推进附 swarmPlan:{goal,groups:[{id,title,ownerRoleIds,status,summary}]}；全部核验才交付。'
   );
   else if (swarm) rules.push(isSwarmReviewRole(p.roleId, member)
