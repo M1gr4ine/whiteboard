@@ -45,7 +45,7 @@ import { AttachmentError, claimInboxAttachments, cleanInbox, cleanOrphanScopes, 
 import { parseClientKind, resolveDefaultWebDistDir } from './config.js';
 import { pickNativeFolder, type PickFolderOptions } from './folder-picker.js';
 
-export const SERVER_VERSION = '0.2.1';
+export const SERVER_VERSION = '0.2.2';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const VALID_DEMO_ACTIONS = new Set<DemoAction>([
   'pull',

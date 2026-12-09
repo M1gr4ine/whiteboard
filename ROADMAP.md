@@ -1,6 +1,6 @@
 # 白板（Whiteboard）演进路线图
 
-> 当前版本：v0.2.1 · 最后核对：2026-12-09
+> 当前版本：v0.2.2 · 最后核对：2026-12-09
 
 ---
 
@@ -24,7 +24,7 @@
 
 ## 已完成（Shipped）
 
-### Unreleased
+### v0.2.2
 
 - [x] **[feat] 能力编排模式（Beta）与内置预设精简**（`packages/protocol` · `packages/engine` · `packages/server` · `packages/web`）：新增基于模型能力卡（`neon`/`astra`/`carbon`/`sol`/`terra`）的 `swarm-capability` 能力编排模式（UI 标注 Beta 测试功能，支持自定义主导人与模型/推理档），将 `investigator` 迁至 Codex `gpt-6.1-terra` 只读沙箱，内置工作流精简为 `岗位编排` 与 `能力编排`（默认 12 轮预算），并落地 schema v4 迁移、按 `kind` 隔离成员池及关键结论自动抄送主导人路由。
 

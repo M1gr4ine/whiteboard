@@ -26,7 +26,7 @@ import { resolveMcpCallerFromEnv } from './config.js';
 import { validateMcpFileAttachments } from './attachments.js';
 
 export const MCP_SERVER_NAME = 'whiteboard-mcp';
-export const MCP_SERVER_VERSION = '0.2.1';
+export const MCP_SERVER_VERSION = '0.2.2';
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   '2024-11-05',

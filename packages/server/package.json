@@ -1,6 +1,6 @@
 {
   "name": "@whiteboard/server",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "description": "Whiteboard local HTTP + SSE server and <10ms stdio MCP server",
   "main": "./dist/index.js",
