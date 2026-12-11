@@ -25,6 +25,10 @@
 
 ## 已完成（Shipped）
 
+### Unreleased
+
+- [x] **[feat] 岗位编排新增默认方案顾问岗位 `@advisor`**（`packages/protocol` · `packages/engine` · `packages/server` · `packages/web` · `packages/plugins`）：在岗位编排（`swarm-auto`）新增只读默认岗位 `@advisor`（方案顾问，默认 Codex `gpt-6.2-astra` / `xhigh` 思考档）用于方案事实核查与建议，并完成 SQLite schema v5 平滑迁移、主导人提示词/技能同步与前端展示适配。
+
 ### v0.2.2
 
 - [x] **[feat] 能力编排模式（Beta）与内置预设精简**（`packages/protocol` · `packages/engine` · `packages/server` · `packages/web`）：新增基于模型能力卡（`neon`/`astra`/`carbon`/`sol`/`terra`）的 `swarm-capability` 能力编排模式（UI 标注 Beta 测试功能，支持自定义主导人与模型/推理档），将 `investigator` 迁至 Codex `gpt-6.1-terra` 只读沙箱，内置工作流精简为 `岗位编排` 与 `能力编排`（默认 12 轮预算），并落地 schema v4 迁移、按 `kind` 隔离成员池及关键结论自动抄送主导人路由。

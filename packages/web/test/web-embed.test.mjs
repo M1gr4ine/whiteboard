@@ -2151,8 +2151,14 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
   // 2. Kind splitting & expert counting (must NEVER cross-count role vs capability)
   const roleCards = filterRolesByKind(DEFAULT_ROLE_PROFILES, 'role');
   const capCards = filterRolesByKind(DEFAULT_ROLE_PROFILES, 'capability');
-  assert.equal(roleCards.length, 5);
+  assert.equal(roleCards.length, 6);
   assert.equal(capCards.length, 5);
+  assert.deepEqual(
+    roleCards.map((r) => r.roleId),
+    ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor'],
+  );
+  assert.equal(getRoleDisplayName('advisor', DEFAULT_ROLE_PROFILES), '顾问');
+  assert.equal(getRoleDisplayName('advisor-1', DEFAULT_ROLE_PROFILES), '顾问 #1');
   assert.deepEqual(
     capCards.map((r) => r.roleId),
     ['neon', 'astra', 'carbon', 'sol', 'terra'],
@@ -2177,9 +2183,9 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
   };
   const mixedRoles = [...DEFAULT_ROLE_PROFILES, legacyCustomRole, customCapCard];
 
-  assert.equal(countWorkflowExperts(swarmAuto, mixedRoles), 6); // 5 builtin roles + devops
+  assert.equal(countWorkflowExperts(swarmAuto, mixedRoles), 7); // 6 builtin roles + devops
   assert.equal(countWorkflowExperts(swarmCap, mixedRoles), 6); // 5 builtin caps + opus
-  assert.equal(filterRolesForWorkflow(mixedRoles, swarmAuto).length, 6);
+  assert.equal(filterRolesForWorkflow(mixedRoles, swarmAuto).length, 7);
   assert.equal(filterRolesForWorkflow(mixedRoles, swarmCap).length, 6);
   assert.equal(
     filterRolesForWorkflow(mixedRoles, { mode: 'pipeline' }).length,
@@ -2190,7 +2196,7 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
   const withDisabledCap = mixedRoles.map((r) =>
     r.roleId === 'terra' ? { ...r, enabled: false } : r,
   );
-  assert.equal(countWorkflowExperts(swarmAuto, withDisabledCap), 6);
+  assert.equal(countWorkflowExperts(swarmAuto, withDisabledCap), 7);
   assert.equal(countWorkflowExperts(swarmCap, withDisabledCap), 5);
 
   // Custom non-includeAll pool filters out mismatched kinds

@@ -452,6 +452,7 @@ test('Swarm initial prompts instruct coordinator to triage/veto review feedback 
   const leadPrompt = driver.turns[0].request.prompt;
   assert.match(leadPrompt, /岗位 @tech-lead/);
   assert.match(leadPrompt, /@investigator/);
+  assert.match(leadPrompt, /@advisor/);
   assert.match(leadPrompt, /@reviewer/);
   assert.match(leadPrompt, /独立审核/);
   assert.match(leadPrompt, /驳回假想边界/);
@@ -633,7 +634,7 @@ test('Capability Swarm initial prompts show model and strengths without role wor
   assert.match(neonPrompt, /@sol gpt-6\.2-sol · 擅长：细致审查与事实核查/);
   assert.match(neonPrompt, /@terra gpt-6\.1-terra · 擅长：大范围检索源码与文档/);
   assert.doesNotMatch(neonPrompt, /· 在做：已完成调研/);
-  assert.doesNotMatch(neonPrompt, /岗位|@investigator|@reviewer/);
+  assert.doesNotMatch(neonPrompt, /岗位|@investigator|@advisor|@reviewer/);
 
   // Coordinator dispatches to writable astra and read-only sol
   agy.turns[0].finish(output('@astra 实现，@sol 审查并可直接 @astra 返工', { action: 'post', kind: 'note', mentions: ['@astra', '@sol'] }));
@@ -647,12 +648,12 @@ test('Capability Swarm initial prompts show model and strengths without role wor
   assert.match(astraTurn.request.prompt, /最多两轮/);
   assert.match(astraTurn.request.prompt, /团队：[^\n]*@neon（gemini-4-neon）[^\n]*@astra（gpt-6\.2-astra）[^\n]*@spark（antigravity默认）/);
   assert.doesNotMatch(astraTurn.request.prompt, /你是只读成员/);
-  assert.doesNotMatch(astraTurn.request.prompt, /岗位|@investigator|@reviewer/);
+  assert.doesNotMatch(astraTurn.request.prompt, /岗位|@investigator|@advisor|@reviewer/);
 
   assert.match(solTurn.request.prompt, /成员 @sol（gpt-6\.2-sol）：擅长 细致审查与事实核查/);
   assert.match(solTurn.request.prompt, /主导人 @neon/);
   assert.match(solTurn.request.prompt, /你是只读成员：只做调研与审查，不改文件。/);
-  assert.doesNotMatch(solTurn.request.prompt, /岗位|@investigator|@reviewer/);
+  assert.doesNotMatch(solTurn.request.prompt, /岗位|@investigator|@advisor|@reviewer/);
 
   // Stage B3: sol sends changes-requested to @astra -> both @astra and CC'd @neon receive the post
   astraTurn.finish(output('初版实现完成', { action: 'post', kind: 'note', mentions: [] }));
@@ -702,22 +703,34 @@ test('terra in capability swarm and investigator in roles swarm launch via Codex
   assert.equal(codex.turns[0].request.sandboxMode, 'read-only');
   assert.equal(engine.store.getMember(capRun, 'terra')?.participantKey, `codex:${terraSession.sessionId}`);
 
-  // 2) Roles swarm: @tech-lead spawns @investigator -> Codex read-only with gpt-6.1-terra
+  // 2) Roles swarm: @tech-lead spawns @investigator (gpt-6.1-terra read-only) and @advisor (gpt-6.2-astra xhigh read-only)
   const rolesRun = engine.startRun({
-    title: 'Investigator sandbox check',
-    requirement: 'Dispatch research to investigator',
+    title: 'Investigator & advisor sandbox check',
+    requirement: 'Dispatch research to investigator and plan review to advisor',
     project: cwd,
     presetId: 'swarm-auto',
   }).run.runId;
   await waitUntil(() => agy.turns.length === 2);
-  agy.turns[1].finish(output('@investigator 请摸底依赖关系', { action: 'post', kind: 'note', mentions: ['@investigator'] }));
-  await waitUntil(() => codex.turns.length === 2);
-  const investigatorSession = codex.startedSessions[1];
+  agy.turns[1].finish(output('@investigator 请摸底依赖关系，@advisor 请做方案事实核查并给建议', { action: 'post', kind: 'note', mentions: ['@investigator', '@advisor'] }));
+  await waitUntil(() => codex.turns.length === 3);
+  const rolesCodexTurns = codex.turns.slice(1);
+  const investigatorTurn = rolesCodexTurns.find(turn => turn.request.prompt.includes('岗位 @investigator'))!;
+  const advisorTurn = rolesCodexTurns.find(turn => turn.request.prompt.includes('岗位 @advisor'))!;
+  assert.ok(investigatorTurn && advisorTurn);
+  const investigatorSession = codex.startedSessions.find(s => s.sessionId === investigatorTurn.request.sessionId)!;
   assert.equal(investigatorSession.request.sandboxMode, 'read-only');
   assert.equal(investigatorSession.request.model, 'gpt-6.1-terra');
   assert.equal(investigatorSession.request.reasoningEffort ?? null, null);
-  assert.equal(codex.turns[1].request.sandboxMode, 'read-only');
+  assert.equal(investigatorTurn.request.sandboxMode, 'read-only');
   assert.equal(engine.store.getMember(rolesRun, 'investigator')?.participantKey, `codex:${investigatorSession.sessionId}`);
-  assert.equal(agy.startedSessions.length, 2, 'neither terra nor investigator should launch via antigravity');
+
+  const advisorSession = codex.startedSessions.find(s => s.sessionId === advisorTurn.request.sessionId)!;
+  assert.equal(advisorSession.request.sandboxMode, 'read-only');
+  assert.equal(advisorSession.request.model, 'gpt-6.2-astra');
+  assert.equal(advisorSession.request.reasoningEffort, 'xhigh');
+  assert.equal(advisorTurn.request.sandboxMode, 'read-only');
+  assert.equal(advisorTurn.request.reasoningEffort, 'xhigh');
+  assert.equal(engine.store.getMember(rolesRun, 'advisor')?.participantKey, `codex:${advisorSession.sessionId}`);
+  assert.equal(agy.startedSessions.length, 2, 'neither terra, investigator, nor advisor should launch via antigravity');
   assert.deepEqual(errors, []);
 });

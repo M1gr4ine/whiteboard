@@ -71,6 +71,7 @@ const ROLE_SHORT_NAMES: Record<string, string> = {
   all: '全体成员',
   'tech-lead': '负责人',
   architect: '架构师',
+  advisor: '顾问',
   'fact-checker': '审查员',
   investigator: '调查师',
   backend: '后端',

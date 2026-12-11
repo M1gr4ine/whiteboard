@@ -234,11 +234,12 @@ CREATE INDEX IF NOT EXISTS idx_posts_barrier ON board_posts(run_id,stage_epoch,s
 CREATE INDEX IF NOT EXISTS idx_posts_run_kind_epoch ON board_posts(run_id, kind, stage_epoch);
 `;
 
-const SCHEMA_USER_VERSION = 4;
+const SCHEMA_USER_VERSION = 5;
 
 const LEGACY_TECH_LEAD_RESPONSIBILITIES = [
   '需求定界、源码摸底、模块与协议架构设计、统筹各阶段节奏与最终交付把关',
   '需求定界、边界澄清、统筹各阶段节奏与最终交付把关',
+  '需求定界、架构设计与任务拆解、按专长派工（调研交 @investigator、审查验收交 @reviewer）并裁决收敛交付',
 ] as const;
 
 export function initDatabase(dbPath: string): DatabaseSync {
@@ -268,7 +269,8 @@ export function initDatabase(dbPath: string): DatabaseSync {
   // Initialize monotonic global_revision counter and default catalog entries atomically
   db.exec('BEGIN IMMEDIATE');
   try {
-    if (Number(version.get()!.user_version) >= SCHEMA_USER_VERSION) {
+    const currentVersion = Number(version.get()!.user_version);
+    if (currentVersion >= SCHEMA_USER_VERSION) {
       db.exec('COMMIT');
       return db;
     }
@@ -357,7 +359,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
         role.reasoningEffort ?? null,
         role.codexLaunchMode,
         role.workspaceMode,
-        role.sandboxMode ?? (role.roleId === 'reviewer' || role.roleId === 'fact-checker' ? 'read-only' : 'workspace-write'),
+        role.sandboxMode ?? (role.roleId === 'reviewer' || role.roleId === 'fact-checker' || role.roleId === 'advisor' ? 'read-only' : 'workspace-write'),
         role.enabled ? 1 : 0,
         role.sortOrder,
         role.accentColor ?? null,
@@ -392,118 +394,131 @@ export function initDatabase(dbPath: string): DatabaseSync {
       const swarm = db.prepare("SELECT stages_json FROM board_workflow_presets WHERE preset_id='swarm-auto' AND builtin=1 AND include_all_enabled_roles=1").get();
       if (swarm) {
         const stages = JSON.parse(String(swarm.stages_json)) as {roleIds: string[]}[];
-        if (stages[0] && !stages[0].roleIds.includes('investigator')) {
-          stages[0].roleIds.push('investigator');
-          db.prepare("UPDATE board_workflow_presets SET stages_json=? WHERE preset_id='swarm-auto'").run(JSON.stringify(stages));
+        if (stages[0]) {
+          let changed = false;
+          for (const addedRoleId of ['investigator', 'advisor'] as const) {
+            if (stages[0].roleIds.includes(addedRoleId)) continue;
+            const row = db.prepare('SELECT kind FROM board_role_profiles WHERE role_id = ?').get(addedRoleId) as { kind?: string } | undefined;
+            if (row && (row.kind ?? 'role') === 'role') {
+              stages[0].roleIds.push(addedRoleId);
+              changed = true;
+            }
+          }
+          if (changed) {
+            db.prepare("UPDATE board_workflow_presets SET stages_json=? WHERE preset_id='swarm-auto'").run(JSON.stringify(stages));
+          }
         }
-      }
-
-      const migratedUnlimited = db.prepare("SELECT value FROM board_meta WHERE key = 'migrated_unlimited_autonomous_turns'").get();
-      if (!migratedUnlimited) {
-        db.prepare(`
-          UPDATE board_workflow_presets
-          SET max_autonomous_turns = 0
-          WHERE builtin = 1
-            AND (
-              (preset_id = 'full-delivery' AND max_autonomous_turns = 20) OR
-              (preset_id = 'parallel-feature' AND max_autonomous_turns = 16) OR
-              (preset_id = 'quick-fix' AND max_autonomous_turns = 10) OR
-              (preset_id = 'codex-parallel-review' AND max_autonomous_turns = 12) OR
-              (preset_id = 'swarm-auto' AND max_autonomous_turns = 24)
-            )
-        `).run();
-        db.prepare(`
-          UPDATE board_runs
-          SET max_autonomous_turns = 0
-          WHERE origin_surface <> 'demo_seed'
-            AND status IN ('running', 'paused', 'waiting_decision')
-            AND max_autonomous_turns IN (10, 12, 16, 20, 24)
-        `).run();
-        db.prepare("INSERT OR REPLACE INTO board_meta (key, value) VALUES ('migrated_unlimited_autonomous_turns', '1')").run();
       }
 
       const defaultLead = DEFAULT_ROLE_PROFILES.find(r => r.roleId === 'tech-lead');
       if (defaultLead) {
+        const placeholders = LEGACY_TECH_LEAD_RESPONSIBILITIES.map(() => '?').join(', ');
         db.prepare(`
           UPDATE board_role_profiles
           SET responsibilities = ?
           WHERE role_id = 'tech-lead'
             AND builtin = 1
-            AND responsibilities IN (?, ?)
+            AND responsibilities IN (${placeholders})
         `).run(defaultLead.responsibilities, ...LEGACY_TECH_LEAD_RESPONSIBILITIES);
       }
 
-      const missingSnapshots = db.prepare(`SELECT r.run_id, p.* FROM board_runs r
-        JOIN board_workflow_presets p ON p.preset_id = r.preset_id WHERE r.workflow_snapshot_json IS NULL`).all();
-      const saveSnapshot = db.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?');
-      for (const row of missingSnapshots) {
-        const mode = row.mode === 'swarm' ? 'swarm' : 'pipeline';
-        const swarmStyle = mode === 'swarm'
-          ? (row.swarm_style === 'capability' ? 'capability' : 'roles')
-          : undefined;
-        saveSnapshot.run(JSON.stringify({presetId: row.preset_id, name: row.name,
-          ...(row.description === null ? {} : {description: row.description}), builtin: row.builtin !== 0,
-          mode,
-          ...(swarmStyle ? {swarmStyle} : {}),
-          ...(row.coordinator_role_id ? {coordinatorRoleId: String(row.coordinator_role_id)} : {}),
-          ...(row.include_all_enabled_roles ? {includeAllEnabledRoles: true} : {}),
-          maxAutonomousTurns: row.max_autonomous_turns, stages: JSON.parse(String(row.stages_json))}), String(row.run_id));
-      }
+      if (currentVersion < 4) {
+        const migratedUnlimited = db.prepare("SELECT value FROM board_meta WHERE key = 'migrated_unlimited_autonomous_turns'").get();
+        if (!migratedUnlimited) {
+          db.prepare(`
+            UPDATE board_workflow_presets
+            SET max_autonomous_turns = 0
+            WHERE builtin = 1
+              AND (
+                (preset_id = 'full-delivery' AND max_autonomous_turns = 20) OR
+                (preset_id = 'parallel-feature' AND max_autonomous_turns = 16) OR
+                (preset_id = 'quick-fix' AND max_autonomous_turns = 10) OR
+                (preset_id = 'codex-parallel-review' AND max_autonomous_turns = 12) OR
+                (preset_id = 'swarm-auto' AND max_autonomous_turns = 24)
+              )
+          `).run();
+          db.prepare(`
+            UPDATE board_runs
+            SET max_autonomous_turns = 0
+            WHERE origin_surface <> 'demo_seed'
+              AND status IN ('running', 'paused', 'waiting_decision')
+              AND max_autonomous_turns IN (10, 12, 16, 20, 24)
+          `).run();
+          db.prepare("INSERT OR REPLACE INTO board_meta (key, value) VALUES ('migrated_unlimited_autonomous_turns', '1')").run();
+        }
 
-      // v3 -> v4 migration: MUST run strictly AFTER missingSnapshots backfill above.
-      db.prepare(`
-        DELETE FROM board_workflow_presets
-        WHERE builtin = 1
-          AND preset_id IN (
-            'full-delivery',
-            'parallel-feature',
-            'quick-fix',
-            'codex-parallel-review',
-            'swarm-budget-12'
-          )
-      `).run();
+        const missingSnapshots = db.prepare(`SELECT r.run_id, p.* FROM board_runs r
+          JOIN board_workflow_presets p ON p.preset_id = r.preset_id WHERE r.workflow_snapshot_json IS NULL`).all();
+        const saveSnapshot = db.prepare('UPDATE board_runs SET workflow_snapshot_json = ? WHERE run_id = ?');
+        for (const row of missingSnapshots) {
+          const mode = row.mode === 'swarm' ? 'swarm' : 'pipeline';
+          const swarmStyle = mode === 'swarm'
+            ? (row.swarm_style === 'capability' ? 'capability' : 'roles')
+            : undefined;
+          saveSnapshot.run(JSON.stringify({presetId: row.preset_id, name: row.name,
+            ...(row.description === null ? {} : {description: row.description}), builtin: row.builtin !== 0,
+            mode,
+            ...(swarmStyle ? {swarmStyle} : {}),
+            ...(row.coordinator_role_id ? {coordinatorRoleId: String(row.coordinator_role_id)} : {}),
+            ...(row.include_all_enabled_roles ? {includeAllEnabledRoles: true} : {}),
+            maxAutonomousTurns: row.max_autonomous_turns, stages: JSON.parse(String(row.stages_json))}), String(row.run_id));
+        }
 
-      const defaultSwarmAuto = DEFAULT_WORKFLOW_PRESETS.find((p) => p.presetId === 'swarm-auto');
-      if (defaultSwarmAuto) {
+        // v3 -> v4 migration: MUST run strictly AFTER missingSnapshots backfill above.
+        db.prepare(`
+          DELETE FROM board_workflow_presets
+          WHERE builtin = 1
+            AND preset_id IN (
+              'full-delivery',
+              'parallel-feature',
+              'quick-fix',
+              'codex-parallel-review',
+              'swarm-budget-12'
+            )
+        `).run();
+
+        const defaultSwarmAuto = DEFAULT_WORKFLOW_PRESETS.find((p) => p.presetId === 'swarm-auto');
+        if (defaultSwarmAuto) {
+          db.prepare(`
+            UPDATE board_workflow_presets
+            SET name = ?, description = ?, swarm_style = 'roles'
+            WHERE preset_id = 'swarm-auto'
+              AND builtin = 1
+              AND name = '主导人智能编排 (Swarm)'
+          `).run(defaultSwarmAuto.name, defaultSwarmAuto.description ?? null);
+        }
+
         db.prepare(`
           UPDATE board_workflow_presets
-          SET name = ?, description = ?, swarm_style = 'roles'
+          SET swarm_style = 'roles'
+          WHERE mode = 'swarm'
+            AND swarm_style IS NULL
+        `).run();
+
+        db.prepare(`
+          UPDATE board_workflow_presets
+          SET max_autonomous_turns = 12
           WHERE preset_id = 'swarm-auto'
             AND builtin = 1
-            AND name = '主导人智能编排 (Swarm)'
-        `).run(defaultSwarmAuto.name, defaultSwarmAuto.description ?? null);
-      }
+            AND max_autonomous_turns = 0
+        `).run();
 
-      db.prepare(`
-        UPDATE board_workflow_presets
-        SET swarm_style = 'roles'
-        WHERE mode = 'swarm'
-          AND swarm_style IS NULL
-      `).run();
-
-      db.prepare(`
-        UPDATE board_workflow_presets
-        SET max_autonomous_turns = 12
-        WHERE preset_id = 'swarm-auto'
-          AND builtin = 1
-          AND max_autonomous_turns = 0
-      `).run();
-
-      const defaultInvestigator = DEFAULT_ROLE_PROFILES.find((r) => r.roleId === 'investigator');
-      if (defaultInvestigator) {
-        db.prepare(`
-          UPDATE board_role_profiles
-          SET client = ?, model = ?, sandbox_mode = ?, responsibilities = ?
-          WHERE role_id = 'investigator'
-            AND builtin = 1
-            AND client = 'antigravity'
-            AND model = 'gemini-4-hydrogen'
-        `).run(
-          defaultInvestigator.client,
-          defaultInvestigator.model,
-          defaultInvestigator.sandboxMode ?? 'read-only',
-          defaultInvestigator.responsibilities,
-        );
+        const defaultInvestigator = DEFAULT_ROLE_PROFILES.find((r) => r.roleId === 'investigator');
+        if (defaultInvestigator) {
+          db.prepare(`
+            UPDATE board_role_profiles
+            SET client = ?, model = ?, sandbox_mode = ?, responsibilities = ?
+            WHERE role_id = 'investigator'
+              AND builtin = 1
+              AND client = 'antigravity'
+              AND model = 'gemini-4-hydrogen'
+          `).run(
+            defaultInvestigator.client,
+            defaultInvestigator.model,
+            defaultInvestigator.sandboxMode ?? 'read-only',
+            defaultInvestigator.responsibilities,
+          );
+        }
       }
     }
 

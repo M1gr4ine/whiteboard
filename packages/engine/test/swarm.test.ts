@@ -6,11 +6,11 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport });
   try {
-    // Default roles: 5 kind='role' profiles + 5 kind='capability' cards
+    // Default roles: 6 kind='role' profiles + 5 kind='capability' cards
     const wf = engine.listWorkflows({ includeDisabledRoles: true });
     assert.deepEqual(
       wf.roles.filter(r => (r.kind ?? 'role') === 'role').map(r => r.roleId),
-      ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator'],
+      ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor'],
     );
     assert.deepEqual(
       wf.roles.filter(r => r.kind === 'capability').map(r => r.roleId),
@@ -32,6 +32,13 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
     assert.equal(investigator.client, 'codex');
     assert.equal(investigator.model, 'gpt-6.1-terra');
     assert.equal(investigator.sandboxMode, 'read-only');
+
+    const advisor = wf.roles.find(r => r.roleId === 'advisor');
+    assert.ok(advisor, 'advisor should be a built-in default role');
+    assert.equal(advisor.client, 'codex');
+    assert.equal(advisor.model, 'gpt-6.2-astra');
+    assert.equal(advisor.reasoningEffort, 'xhigh');
+    assert.equal(advisor.sandboxMode, 'read-only');
 
     // Adding a custom enabled role is automatically picked up by swarm-auto (includeAllEnabledRoles: true)
     engine.createRoleProfile({

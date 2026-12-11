@@ -366,7 +366,7 @@ function mapRoleRow(row: RoleRow): RoleProfile {
   const sandboxMode: SandboxMode =
     row.sandbox_mode === 'read-only' || row.sandbox_mode === 'workspace-write'
       ? row.sandbox_mode
-      : row.role_id === 'reviewer' || row.role_id === 'fact-checker'
+      : row.role_id === 'reviewer' || row.role_id === 'fact-checker' || row.role_id === 'advisor'
         ? 'read-only'
         : 'workspace-write';
   return {

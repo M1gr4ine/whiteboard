@@ -37,8 +37,8 @@
 
 ![主流智能体插件一键集成](./docs/screenshots/settings-integrations.png)
 
-### 4. 精简 5 大默认岗位 · 跨客户端模型、思考档位与沙箱隔离
-内置岗位精简合并为 5 个高频角色（支持自由增删自定义角色），可按岗位独立指定客户端、模型、推理/思考等级与读写/只读沙箱权限，动态读取本机模型与配额，未点名的待命岗位零额度消耗。
+### 4. 精简 6 大默认岗位 · 跨客户端模型、思考档位与沙箱隔离
+内置岗位精简为 6 个高频角色（支持自由增删自定义角色），可按岗位独立指定客户端、模型、推理/思考等级与读写/只读沙箱权限，动态读取本机模型与配额，未点名的待命岗位零额度消耗。
 
 ![精简 5 大角色与跨客户端模型配置](./docs/screenshots/settings-roles.png)
 
@@ -59,7 +59,7 @@ Whiteboard `v0.2.0` 共享同一本地 SQLite WAL 内核与只读工作区镜像
 
 ## 核心机制与 Token 省流引擎
 
-### 1. 精简 5 大内置岗位与 Swarm 智能编排
+### 1. 精简 6 大内置岗位与 Swarm 智能编排
 
 | 岗位 | 职责定位 | 默认沙箱 | 典型分工 |
 | --- | --- | --- | --- |
@@ -67,7 +67,8 @@ Whiteboard `v0.2.0` 共享同一本地 SQLite WAL 内核与只读工作区镜像
 | **`@backend`** | 后端 / 系统工程师 | 读写 | 核心状态机、SQLite WAL、服务与并发事务 |
 | **`@frontend`** | 前端 / 客户端工程师 | 读写 | 界面布局、状态同步、GPU 合成器级动效 |
 | **`@reviewer`** | 审查与测试验收 | **只读** | 源码事实核查、并发边界审查与自动化验收 |
-| **`@investigator`** | 信息调查师 | 读写 | 代码/文档深度调研取证并向同事移交证据 |
+| **`@investigator`** | 信息调查师 | **只读** | 代码/文档深度调研取证并向同事移交证据 |
+| **`@advisor`** | 方案顾问 | **只读** | 架构与实现方案源码事实核查、风险权衡与可行性建议（默认 Codex `gpt-6.2-astra` `xhigh`） |
 
 - **懒拉起 & 多实例并发**：未点名岗位保持 `standby` 零消耗；主导人可按需动态派生同岗位编号实例（如 `@backend-1` ~ `@backend-6`）并行开发互不重叠的文件。
 - **去星型直连 & 审查强制回流裁决**：专家间可直接 `@同事` 或 `replyTo` 点对点交接；Swarm 模式下审查岗位与所有非主导人的 `changes-requested` 强制仅回流主导人裁决，避免过度防御与无限返工拉锯。
@@ -180,7 +181,7 @@ whiteboard/
 ├── docs/
 │   └── screenshots/            # v0.2.0 实机界面截图
 ├── packages/
-│   ├── protocol/               # @whiteboard/protocol — 领域类型、RPC 契约、5 大内置角色与 Swarm 预设
+│   ├── protocol/               # @whiteboard/protocol — 领域类型、RPC 契约、内置角色与 Swarm 预设
 │   ├── engine/                 # @whiteboard/engine   — node:sqlite WAL 状态机、门铃合批、waitFor 与时效引擎
 │   ├── server/                 # @whiteboard/server   — REST + SSE 服务 (:4318)、插件桥接、配额遥测与原生驱动
 │   ├── web/                    # @whiteboard/web      — React 19 + Tailwind v4 M3 工作台、单文件嵌入看板与 HUD

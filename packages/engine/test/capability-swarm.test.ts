@@ -21,7 +21,7 @@ import { LEGACY_PIPELINE_PRESETS } from './fixtures/legacy-presets.js';
 /* -------------------------------------------------------------------------- */
 /* Test 1: Fresh DB defaults & protocol helpers                               */
 /* -------------------------------------------------------------------------- */
-test('fresh database ships exactly 2 Swarm presets (budget 12), 5 roles, 5 capability cards, and Codex read-only investigator/terra', t => {
+test('fresh database ships exactly 2 Swarm presets (budget 12), 6 roles (incl. advisor), 5 capability cards, and Codex read-only investigator/advisor/terra', t => {
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: false });
   t.after(() => engine.close());
 
@@ -62,7 +62,7 @@ test('fresh database ships exactly 2 Swarm presets (budget 12), 5 roles, 5 capab
   const capCards = wf.roles.filter(r => r.kind === 'capability');
   assert.deepEqual(
     roleCards.map(r => r.roleId),
-    ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator'],
+    ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor'],
   );
   assert.deepEqual(
     capCards.map(r => ({
@@ -88,6 +88,17 @@ test('fresh database ships exactly 2 Swarm presets (budget 12), 5 roles, 5 capab
   assert.equal(investigator.sandboxMode, 'read-only');
   assert.equal(investigator.reasoningEffort, null);
   assert.equal(investigator.responsibilities, '以调研取证为主（只读），检索源码和文档并把证据发到看板交给同事，不改文件');
+
+  const advisor = roleCards.find(r => r.roleId === 'advisor')!;
+  assert.equal(advisor.title, '方案顾问');
+  assert.equal(advisor.client, 'codex');
+  assert.equal(advisor.model, 'gpt-6.2-astra');
+  assert.equal(advisor.reasoningEffort, 'xhigh');
+  assert.equal(advisor.sandboxMode, 'read-only');
+  assert.equal(advisor.sortOrder, 6);
+  assert.equal(advisor.builtin, true);
+  assert.match(advisor.responsibilities, /事实核查/);
+  assert.match(advisor.responsibilities, /建议/);
 
   const codexProvider = DEFAULT_PROVIDER_CAPABILITIES.find(p => p.client === 'codex')!;
   assert.ok(codexProvider.models.some(m => m.id === 'gpt-6.1-terra'));
@@ -163,7 +174,7 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
     const migrated = new BoardEngine({ dbPath: defaultDb, autoSeedIfEmpty: false });
     openEngines.push(migrated);
 
-    assert.equal(Number((migrated.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), 4);
+    assert.equal(Number((migrated.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), 5);
     for (const deletedId of ['full-delivery', 'parallel-feature', 'quick-fix', 'codex-parallel-review', 'swarm-budget-12']) {
       assert.equal(migrated.store.getWorkflowPreset(deletedId), null, `${deletedId} must be deleted`);
     }
@@ -190,7 +201,7 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
     assert.equal(swarmCap.maxAutonomousTurns, 12);
 
     const roles = migrated.store.listRoleProfiles(true);
-    for (const id of ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator']) {
+    for (const id of ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor']) {
       assert.equal(roles.find(r => r.roleId === id)?.kind, 'role');
     }
     for (const id of ['neon', 'astra', 'carbon', 'sol', 'terra']) {
@@ -257,6 +268,72 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
       (err: unknown) => err instanceof BoardEngineError && err.code === 'INVALID_ARGUMENT',
     );
   }
+  // --- Subcase D: v4 -> v5 migration adds advisor without clobbering v4 runs or user customizations ---
+  {
+    const v4Db = path.join(tmpDir, 'v4-to-v5.sqlite');
+    const v4CustomDb = path.join(tmpDir, 'v4-custom-advisor.sqlite');
+
+    const seedV4 = new BoardEngine({ dbPath: v4Db, autoSeedIfEmpty: false });
+    const db = seedV4.store.db;
+    db.exec("DELETE FROM board_role_profiles WHERE role_id = 'advisor'");
+    db.prepare(`
+      UPDATE board_role_profiles
+      SET responsibilities = '需求定界、架构设计与任务拆解、按专长派工（调研交 @investigator、审查验收交 @reviewer）并裁决收敛交付'
+      WHERE role_id = 'tech-lead'
+    `).run();
+    const swarmAuto = seedV4.store.getWorkflowPreset('swarm-auto')!;
+    swarmAuto.stages[0].roleIds = swarmAuto.stages[0].roleIds.filter(r => r !== 'advisor');
+    db.prepare("UPDATE board_workflow_presets SET stages_json = ?, max_autonomous_turns = 0 WHERE preset_id = 'swarm-auto'")
+      .run(JSON.stringify(swarmAuto.stages));
+    // Simulate a fresh v4 active run with max_autonomous_turns = 12 (no legacy migrated_unlimited_autonomous_turns flag)
+    db.prepare(`
+      INSERT INTO board_runs (
+        run_id, project_id, workspace_cwd, title, preset_id, current_stage_id,
+        stage_epoch, stage_started_seq, status, origin_surface, next_seq,
+        autonomous_wakes_since_user, max_autonomous_turns, created_at_ms, updated_at_ms, workflow_snapshot_json
+      ) VALUES ('run_v4_active', 'whiteboard', 'E:\\whiteboard', 'V4 Active', 'swarm-auto', 'swarm-collab',
+        1, 1, 'running', 'hub_sheet', 1, 0, 12, 1000, 1000, '{}')
+    `).run();
+    db.exec('PRAGMA user_version = 4');
+    seedV4.close();
+
+    const upgraded = new BoardEngine({ dbPath: v4Db, autoSeedIfEmpty: false });
+    openEngines.push(upgraded);
+    assert.equal(Number((upgraded.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), 5);
+
+    const advisor = upgraded.store.getRoleProfile('advisor')!;
+    assert.ok(advisor);
+    assert.equal(advisor.kind, 'role');
+    assert.equal(advisor.client, 'codex');
+    assert.equal(advisor.model, 'gpt-6.2-astra');
+    assert.equal(advisor.reasoningEffort, 'xhigh');
+    assert.equal(advisor.sandboxMode, 'read-only');
+    assert.equal(advisor.builtin, true);
+
+    const upgradedPreset = upgraded.store.getWorkflowPreset('swarm-auto')!;
+    assert.ok(upgradedPreset.stages[0].roleIds.includes('advisor'));
+    assert.equal(upgradedPreset.maxAutonomousTurns, 0, 'v4 user customization of maxAutonomousTurns=0 must be preserved');
+    assert.equal(upgraded.store.getRun('run_v4_active')?.maxAutonomousTurns, 12, 'active v4 run budget=12 must not be reset');
+    assert.match(upgraded.store.getRoleProfile('tech-lead')!.responsibilities, /@advisor/);
+
+    // Subcase D2: existing custom 'advisor' role is preserved untouched
+    const seedCustom = new BoardEngine({ dbPath: v4CustomDb, autoSeedIfEmpty: false });
+    const cdb = seedCustom.store.db;
+    cdb.exec("DELETE FROM board_role_profiles WHERE role_id = 'advisor'");
+    cdb.prepare(`
+      INSERT INTO board_role_profiles (role_id, kind, title, responsibilities, client, model, reasoning_effort, codex_launch_mode, workspace_mode, sandbox_mode, enabled, sort_order, builtin)
+      VALUES ('advisor', 'role', '我的自定义顾问', '自定义职责', 'antigravity', 'gemini-4-neon', 'high', 'auto', 'shared', 'workspace-write', 1, 20, 0)
+    `).run();
+    cdb.exec('PRAGMA user_version = 4');
+    seedCustom.close();
+
+    const keptCustom = new BoardEngine({ dbPath: v4CustomDb, autoSeedIfEmpty: false });
+    openEngines.push(keptCustom);
+    const customAdvisor = keptCustom.store.getRoleProfile('advisor')!;
+    assert.equal(customAdvisor.title, '我的自定义顾问');
+    assert.equal(customAdvisor.client, 'antigravity');
+    assert.equal(customAdvisor.builtin, false);
+  }
   } finally {
     for (const e of openEngines) e.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -307,6 +384,7 @@ test('kind-filtered enrollment, coordinator validation, saveWorkflow validation/
   const roleRun = engine.startRun({ title: 'roles run', requirement: 'test', presetId: 'swarm-auto' });
   const roleIds = roleRun.members.map(m => m.roleId);
   assert.ok(roleIds.includes('tech-lead'));
+  assert.ok(roleIds.includes('advisor'));
   assert.ok(roleIds.includes('sec-eng'));
   assert.equal(roleIds.some(id => ['neon', 'astra', 'carbon', 'sol', 'terra', 'opus'].includes(id)), false);
 
@@ -315,7 +393,7 @@ test('kind-filtered enrollment, coordinator validation, saveWorkflow validation/
   const capIds = capRun.members.map(m => m.roleId);
   assert.ok(capIds.includes('neon'));
   assert.ok(capIds.includes('opus'));
-  assert.equal(capIds.some(id => ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'sec-eng'].includes(id)), false);
+  assert.equal(capIds.some(id => ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor', 'sec-eng'].includes(id)), false);
 
   // bindCallerAs is NOT filtered by kind
   const boundRun = engine.startRun(
@@ -698,6 +776,15 @@ test('startRun defaults to swarm-auto and spawns terra and investigator on Codex
   assert.equal(invSpawn.model, 'gpt-6.1-terra');
   assert.equal(invSpawn.sandboxMode, 'read-only');
   assert.equal(invSpawn.reasoningEffort, null);
+
+  // Test 13a2: advisor in swarm-auto spawns via Codex / gpt-6.2-astra / xhigh / read-only
+  engine.post({ runId: defaultRun.run.runId, asRoleId: 'tech-lead', text: '@advisor 请对架构方案做事实核查并给建议', kind: 'note' });
+  const advSpawn = transport.spawns.find(s => s.runId === defaultRun.run.runId && s.roleId === 'advisor');
+  assert.ok(advSpawn);
+  assert.equal(advSpawn.client, 'codex');
+  assert.equal(advSpawn.model, 'gpt-6.2-astra');
+  assert.equal(advSpawn.sandboxMode, 'read-only');
+  assert.equal(advSpawn.reasoningEffort, 'xhigh');
 
   // Test 13b: terra in swarm-capability spawns via Codex / gpt-6.1-terra / read-only
   const capRun = engine.startRun({ title: 'Cap Terra', requirement: 'Check terra', presetId: 'swarm-capability' });

@@ -785,6 +785,7 @@ export function SettingsView({
                     (role.roleId === 'reviewer' ||
                     role.roleId === 'fact-checker' ||
                     role.roleId === 'investigator' ||
+                    role.roleId === 'advisor' ||
                     role.roleId === 'sol' ||
                     role.roleId === 'terra'
                       ? 'read-only'
