@@ -156,9 +156,9 @@ export function LiveWorkingFolderStack({
       <div
         role="tablist"
         aria-label="当前执行成员切换"
-        className="wb-folder-ear-strip pointer-events-none ml-0 -mt-9 flex max-w-full flex-nowrap items-end gap-1 overflow-x-auto pl-0 pt-9"
+        className="wb-folder-ear-strip ml-0 -mt-1 flex max-w-full flex-nowrap items-end gap-1 overflow-x-auto pl-0 pt-1"
       >
-        {entries.map((entry, idx) => {
+        {entries.map((entry) => {
           const itemMember = entry.member;
           const itemActivity = entry.activity;
           const isActive = itemMember.roleId === activeEntry.member.roleId;
@@ -184,40 +184,11 @@ export function LiveWorkingFolderStack({
 
           return (
             <div key={itemMember.roleId} className="group relative shrink-0">
-              {/* Above-ear Role Tooltip Pill (hover/focus for inactive or collapsed ears) */}
-              {(!isActive || collapsed) && (
-                <div
-                  role="tooltip"
-                  className={`wb-folder-tooltip pointer-events-none absolute bottom-full z-40 mb-1.5 flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium ${
-                    idx === 0 ? 'left-0' : 'left-1/2 -translate-x-1/2'
-                  }`}
-                  style={{
-                    backgroundColor: 'var(--md-sys-color-surface-container-high)',
-                    borderColor: 'var(--md-sys-color-outline-variant)',
-                    color: 'var(--md-sys-color-on-surface)',
-                    boxShadow: 'var(--md-sys-elevation-level1)',
-                  }}
-                >
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ backgroundColor: accentTone }}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    {roleName} · {meta.shortLabel} · {phaseText}
-                    {collapsed ? ' · 点击展开' : ''}
-                  </span>
-                </div>
-              )}
-
               <button
                 type="button"
                 role="tab"
                 aria-selected={showOpenEar}
                 data-testid={`live-folder-tab-${itemMember.roleId}`}
-                title={`${roleName} · ${meta.shortLabel} · ${phaseText}${
-                  collapsed ? '（点击展开）' : ''
-                }`}
                 aria-label={`${roleName} · ${meta.shortLabel} · ${phaseText}${
                   collapsed ? '（点击展开）' : ''
                 }`}
@@ -235,7 +206,7 @@ export function LiveWorkingFolderStack({
                     setFocusedRoleId(itemMember.roleId);
                   }
                 }}
-                className={`wb-folder-ear pointer-events-auto relative flex items-center rounded-t-[11px] rounded-b-none border border-b-0 px-2.5 pb-1.5 pt-2 text-left ${
+                className={`wb-folder-ear relative flex items-center rounded-t-[11px] rounded-b-none border border-b-0 px-2.5 pb-1.5 pt-2 text-left ${
                   showOpenEar
                     ? 'z-30 -mb-px'
                     : 'z-10 mb-0 group-hover:z-[15] focus-visible:z-[15]'

@@ -659,20 +659,6 @@ select:not(.wb-plain-input):focus {
   transform: scaleX(1) !important;
 }
 
-.wb-folder-tooltip {
-  opacity: 0;
-  transform: translateY(4px);
-  transition:
-    opacity 130ms cubic-bezier(0.31, 0.94, 0.34, 1),
-    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.group:hover .wb-folder-tooltip,
-.group:focus-within .wb-folder-tooltip {
-  opacity: 1;
-  transform: translateY(0);
-}
-
 /* M3 Segmented Control GPU-only transitions (transform + opacity ONLY — zero filter/shadow) */
 .m3-segmented-thumb {
   transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -705,7 +691,6 @@ select:not(.wb-plain-input):focus {
   .wb-folder-ear-label-inner,
   .wb-folder-ear-avatar,
   .wb-folder-ear-indicator,
-  .wb-folder-tooltip,
   .m3-segmented-thumb,
   .m3-segmented-check {
     transition-duration: 0ms !important;
@@ -747,7 +732,6 @@ select:not(.wb-plain-input):focus {
 [data-reduced-motion='true'] .wb-folder-ear-label-inner,
 [data-reduced-motion='true'] .wb-folder-ear-avatar,
 [data-reduced-motion='true'] .wb-folder-ear-indicator,
-[data-reduced-motion='true'] .wb-folder-tooltip,
 [data-reduced-motion='true'] .m3-segmented-thumb,
 [data-reduced-motion='true'] .m3-segmented-check {
   transition-duration: 0ms !important;
