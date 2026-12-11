@@ -1,12 +1,13 @@
 # 白板（Whiteboard）演进路线图
 
-> 当前版本：v0.2.2 · 最后核对：2026-12-09
+> 当前版本：v0.2.2 · 最后核对：2026-12-11
 
 ---
 
 ## 当前待办（Next）
 
 - [ ] **[P0] 托管驱动暂停/取消强中止保障**（`packages/server/src/drivers`）：为 `AcpDriver`（`agy acp --process-per-session`）增加 `session/cancel` 后的超时强杀与会话隔离恢复，并补齐 `ClaudeStreamDriver.cancelTurn()`，确保暂停运行后后台子进程立即停止执行。
+- [ ] **[P0] 长方案 Markdown 落地 `.md` 文件与编辑器直开 / 富文本渲染**（`packages/web` · `packages/server` · `apps/desktop`）：修复待确认卡片（`InlineDecisionCard`）将大段方案原文（含表格、标题、链接）直接以未渲染纯文本堆叠导致无法阅读的问题；对方案类长 Markdown 输出自动落盘为 `.md` 文件并提供一键在编辑器/IDE 中打开或独立渲染预览，同时支持拍板卡片展示精简摘要与结构化 Markdown。
 
 ---
 
