@@ -100,6 +100,8 @@ class MockDriver implements AgentDriver {
     return { completion, appliedReasoningEffort: this.appliedReasoningEffort };
   }
   async close() { this.turns.forEach(t => t.fail(new Error('closed'))); }
+  readonly cancelled: string[] = [];
+  async cancelTurn(sessionId: string) { this.cancelled.push(sessionId); }
 }
 
 async function fixture(t: TestContext) {
@@ -122,6 +124,27 @@ async function fixture(t: TestContext) {
     rolesOverride: { backend: { client: 'codex', model: 'mock' }, reviewer: { client: 'codex', model: 'mock' } } }).run.runId;
   return { cwd, start, host, engine, driver, errors, advance: () => { time += 10_001; } };
 }
+
+test('stopping during dispatch cancels the late worker and discards its result even after resume', async t => {
+  const { start, engine, driver, host } = await fixture(t);
+  let accept!: () => void;
+  const accepted = new Promise<void>(resolve => { accept = resolve; });
+  const send = driver.sendTurn.bind(driver);
+  t.mock.method(driver, 'sendTurn', async (request: DriverTurnRequest) => {
+    const handle = await send(request);
+    await accepted;
+    return handle;
+  });
+  const runId = start('stop while dispatching');
+  await waitUntil(() => driver.turns.length === 1);
+  engine.updateRun(runId, { status: 'paused' });
+  engine.updateRun(runId, { status: 'running' });
+  accept();
+  driver.turns[0].finish('stale worker result');
+  await waitUntil(() => !host.hasActiveTurn(runId));
+  assert.deepEqual(driver.cancelled, [driver.turns[0].request.sessionId]);
+  assert.ok(!engine.store.listPosts(runId).some(post => post.body === 'stale worker result'));
+});
 
 test('host releases the lease before inference, binds before point-read, reviews a new post once, then wakes read-only reviewer', async t => {
   const { start, engine, driver, errors, advance } = await fixture(t);

@@ -1,6 +1,6 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import type { LiveStepKind, ProviderCapability } from '@whiteboard/protocol';
 import { StdioRpc } from './rpc.js';
 import { attachmentPrompt, selectReasoningEffort } from './types.js';
@@ -91,58 +91,53 @@ function recordCompletedItem(state: TurnState, item: { type: string; phase?: str
   else if (item.phase == null) state.lastUnphasedText = item.text;
 }
 
-let cachedWindowsAppxCodex: string | null | undefined;
+const storePackagePath = /[\\/]WindowsApps[\\/]OpenAI\.Codex_/i;
+// Shared with the fresh driver created by the periodic Codex usage probe.
+let registeredStoreCodex: string | undefined;
+let storeProbe: Promise<string | undefined> | undefined;
 
-export function findCodex(env: NodeJS.ProcessEnv = process.env): string {
+export async function findCodex(env: NodeJS.ProcessEnv = process.env): Promise<string> {
   const explicit = env.WHITEBOARD_CODEX_BIN?.trim();
   if (explicit && existsSync(explicit)) return explicit;
 
   const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex'];
+  let storePathEntry: string | undefined;
   for (const directory of (env.PATH ?? env.Path ?? '').split(delimiter)) {
     if (!directory) continue;
     for (const name of names) {
       const candidate = join(directory, name);
-      if (existsSync(candidate)) return candidate;
+      if (!existsSync(candidate)) continue;
+      if (process.platform === 'win32' && storePackagePath.test(candidate)) {
+        storePathEntry = candidate;
+        break;
+      }
+      return candidate;
     }
+    if (storePathEntry) break;
   }
 
   if (process.platform === 'win32') {
     const localAppData = env.LOCALAPPDATA?.trim();
-    if (localAppData) {
+    if (!storePathEntry && localAppData) {
       const standalone = join(localAppData, 'Programs', 'Codex', 'resources', 'codex.exe');
       if (existsSync(standalone)) return standalone;
     }
 
-    if (cachedWindowsAppxCodex === undefined) {
-      cachedWindowsAppxCodex = null;
-      const probe = spawnSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
-        ],
-        { encoding: 'utf8', windowsHide: true, timeout: 5000 },
-      );
-      const installDir = probe.stdout?.trim();
-      if (installDir) {
-        for (const rel of [
-          join('app', 'resources', 'codex.exe'),
-          join('resources', 'codex.exe'),
-          'codex.exe',
-        ]) {
-          const candidate = join(installDir, rel);
-          if (existsSync(candidate)) {
-            cachedWindowsAppxCodex = candidate;
-            break;
-          }
+    storeProbe ??= new Promise<string | undefined>(resolvePath => {
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"],
+      { encoding: 'utf8', windowsHide: true, timeout: 5000 }, (error, stdout) => {
+        const installDir = stdout?.trim();
+        if (!error && installDir) {
+          registeredStoreCodex = ['app/resources/codex.exe', 'resources/codex.exe', 'codex.exe']
+            .map(relative => join(installDir, relative)).find(existsSync);
         }
-      }
-    }
-    if (cachedWindowsAppxCodex && existsSync(cachedWindowsAppxCodex)) {
-      return cachedWindowsAppxCodex;
-    }
+        resolvePath(registeredStoreCodex && existsSync(registeredStoreCodex) ? registeredStoreCodex : undefined);
+      });
+    }).finally(() => { storeProbe = undefined; });
+    const currentPackage = await storeProbe;
+    if (currentPackage) return currentPackage;
+    if (storePathEntry) return storePathEntry;
   }
 
   throw new Error('Codex CLI not found on PATH or Windows OpenAI.Codex app package');
@@ -152,6 +147,11 @@ export class CodexAppServerDriver implements AgentDriver {
   readonly client = 'codex' as const;
   private connection?: Promise<StdioRpc>;
   private rpc?: StdioRpc;
+  private windowsExecutable?: string;
+  private followsStore = false;
+  private closed = false;
+  private replacing?: Promise<void>;
+  private readonly inFlight = new Set<Promise<unknown>>();
   private readonly modelLists = new WeakMap<StdioRpc, Promise<Model[]>>();
   private readonly readiness = new WeakMap<StdioRpc, Promise<void>>();
   private readonly loaded = new Map<string, { cwd: string; model: string }>();
@@ -160,11 +160,33 @@ export class CodexAppServerDriver implements AgentDriver {
 
   constructor(private readonly options: { command?: string; args?: string[]; env?: NodeJS.ProcessEnv } = {}) {}
 
+  private async withConnection<T>(work: (rpc: StdioRpc) => Promise<T>, until?: (value: T) => Promise<unknown>): Promise<T> {
+    // A Store update can remove the CLI and its sibling tools while the old app-server is still answering RPC.
+    if (this.windowsExecutable && (!existsSync(this.windowsExecutable) ||
+        (this.followsStore && registeredStoreCodex && this.windowsExecutable !== registeredStoreCodex))) {
+      this.replacing ??= Promise.allSettled(this.inFlight).then(() => this.rpc?.close()).finally(() => {
+        this.replacing = undefined;
+      });
+    }
+    if (this.replacing) await this.replacing;
+    if (this.closed) throw new Error('Codex driver is closed');
+    const result = this.connect().then(work);
+    const settled = until ? result.then(until) : result;
+    this.inFlight.add(settled);
+    const release = () => this.inFlight.delete(settled);
+    void settled.then(release, release);
+    return result;
+  }
+
   private connect(): Promise<StdioRpc> {
     if (this.connection) return this.connection;
     const opening = (async () => {
       const effectiveEnv = this.options.env ?? process.env;
-      const executable = this.options.command ?? findCodex(effectiveEnv);
+      const executable = this.options.command ?? await findCodex(effectiveEnv);
+      if (this.closed) throw new Error('Codex driver is closed');
+      this.windowsExecutable = process.platform === 'win32' && isAbsolute(executable) ? executable : undefined;
+      this.followsStore = !this.options.command && executable !== effectiveEnv.WHITEBOARD_CODEX_BIN?.trim() &&
+        (executable === registeredStoreCodex || storePackagePath.test(executable));
       const baseArgs = [...(this.options.args ?? []), 'app-server', '-c', 'features.plugins=false', '-c', 'features.apps=false', '-c', 'approvals_reviewer=auto_review'];
       let command = executable;
       let args = baseArgs;
@@ -185,6 +207,7 @@ export class CodexAppServerDriver implements AgentDriver {
         if (this.connection === opening) {
           this.connection = undefined;
           this.rpc = undefined;
+          this.windowsExecutable = undefined;
           this.loaded.clear();
           this.loading.clear();
           for (const turn of this.turns.values()) turn.reject(error);
@@ -308,8 +331,7 @@ export class CodexAppServerDriver implements AgentDriver {
     }
   }
 
-  private async models(): Promise<Model[]> {
-    const rpc = await this.connect();
+  private async models(rpc: StdioRpc): Promise<Model[]> {
     let pending = this.modelLists.get(rpc);
     if (!pending) {
       pending = this.fetchModels(rpc).catch(error => { this.modelLists.delete(rpc); throw error; });
@@ -330,20 +352,20 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   async listModels(): Promise<string[]> {
-    return (await this.models()).map(model => model.model);
+    return (await this.withConnection(rpc => this.models(rpc))).map(model => model.model);
   }
 
   async detectCapabilities(): Promise<ProviderCapability> {
     let models: Model[];
     try {
-      models = await this.models();
+      models = await this.withConnection(rpc => this.models(rpc));
     } catch (error) {
       return { client: this.client, displayName: 'Codex', atStart: true, perMessage: true, defaultModel: '', available: false,
         availabilityReason: error instanceof Error ? error.message : String(error), models: [] };
     }
     let availabilityReason: string | undefined;
     try {
-      await this.checkReadiness(await this.connect());
+      await this.withConnection(rpc => this.checkReadiness(rpc));
     } catch (error) {
       availabilityReason = error instanceof Error ? error.message : String(error);
     }
@@ -372,11 +394,10 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   async readUsage(): Promise<[PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]> {
-    const rpc = await this.connect();
-    return Promise.allSettled([
+    return this.withConnection(rpc => Promise.allSettled([
       rpc.request('account/rateLimits/read', {}),
       rpc.request('account/read', {}),
-    ]);
+    ] as const));
   }
 
   private async threadParams(rpc: StdioRpc, request: DriverSessionRequest): Promise<object> {
@@ -397,12 +418,13 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   async startSession(request: DriverSessionRequest): Promise<string> {
-    const rpc = await this.connect();
-    const params = await this.threadParams(rpc, request);
-    const response = await rpc.request<ThreadResponse>('thread/start', params);
-    this.checkThread(request, response);
-    this.loaded.set(response.thread.id, { cwd: resolve(request.workspaceCwd), model: response.model });
-    return response.thread.id;
+    return this.withConnection(async rpc => {
+      const params = await this.threadParams(rpc, request);
+      const response = await rpc.request<ThreadResponse>('thread/start', params);
+      this.checkThread(request, response);
+      this.loaded.set(response.thread.id, { cwd: resolve(request.workspaceCwd), model: response.model });
+      return response.thread.id;
+    });
   }
 
   private checkThread(request: DriverSessionRequest, response: ThreadResponse): void {
@@ -433,12 +455,16 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   async sendTurn(request: DriverTurnRequest): Promise<DriverTurnHandle> {
-    const rpc = await this.connect();
+    return this.withConnection(rpc => this.startTurn(rpc, request), turn => turn.completion);
+  }
+
+  private async startTurn(rpc: StdioRpc, request: DriverTurnRequest): Promise<DriverTurnHandle> {
     await this.resume(rpc, request);
     if (this.turns.has(request.sessionId)) throw new Error('Codex thread already has an active turn');
-    const models = request.reasoningEffort ? await this.models() : [];
+    const models = request.reasoningEffort ? await this.models(rpc) : [];
     const model = models.find(item => item.model === (request.model ?? this.loaded.get(request.sessionId)?.model));
     const effort = selectReasoningEffort(request.reasoningEffort, model?.supportedReasoningEfforts?.map(item => typeof item === 'string' ? item : item.reasoningEffort) ?? []);
+    request.signal?.throwIfAborted();
     if (this.turns.has(request.sessionId)) throw new Error('Codex thread already has an active turn');
     let state!: TurnState;
     const completion = new Promise<DriverTurnCompletion>((resolve, reject) => {
@@ -481,12 +507,13 @@ export class CodexAppServerDriver implements AgentDriver {
     if (!this.rpc || !state?.turnId) return;
     try {
       await this.rpc.request('turn/interrupt', { threadId: sessionId, turnId: state.turnId });
-    } catch {
-      // Ignore interrupt failure if turn already settled.
+    } catch (error) {
+      if (this.turns.get(sessionId) === state) throw error;
     }
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     if (this.rpc) await this.rpc.close();
   }
 }

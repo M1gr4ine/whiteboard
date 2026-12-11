@@ -125,6 +125,9 @@ export function answerDecision(engine: BoardEngine, req: AnswerCardRequest): Ans
       store.prepare('DELETE FROM board_deferred_decisions WHERE run_id=? AND stage_epoch=?').run(runId,run.stageEpoch);
     }
     const updated=store.updateRun(runId,patch);
+    if (updated.status !== run.status && (updated.status === 'paused' || updated.status === 'completed')) {
+      engine.stopHostedWork(runId, now, globalRevision, events);
+    }
     const replyPost=enrichPostForView(reply,members,analysis);
     const stamp=(event:BoardDeltaEvent)=>events.push(store.appendChange(runId,event,now));
     stamp({type:'RunUpdated',globalRevision,timestampMs:now,runId,run:updated});

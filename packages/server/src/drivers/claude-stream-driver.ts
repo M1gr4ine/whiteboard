@@ -141,6 +141,7 @@ export class ClaudeStreamDriver implements AgentDriver {
       args.push('--permission-mode', this.supportsAutoMode ? 'auto' : 'acceptEdits');
     }
 
+    request.signal?.throwIfAborted();
     const child = spawn(this.command, args, { cwd: request.workspaceCwd, stdio: 'pipe' });
     this.processes.set(request.sessionId, child);
     const turnId = randomUUID();
@@ -243,6 +244,10 @@ export class ClaudeStreamDriver implements AgentDriver {
       throw error;
     }
     return { completion, appliedReasoningEffort: effort ?? null };
+  }
+
+  async cancelTurn(sessionId: string): Promise<void> {
+    this.processes.get(sessionId)?.kill();
   }
 
   async close(): Promise<void> {

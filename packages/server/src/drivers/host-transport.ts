@@ -1,13 +1,13 @@
 import { setImmediate as nextEventLoop } from 'node:timers/promises';
 import { isPostAddressedToRole, isSwarmReviewRole, type BoardEngine, type DoorbellDeliveryPayload as Delivery, type DoorbellTransport, type DeliveryResult } from '@whiteboard/engine';
-import { DEFAULT_ROLE_PROFILES, resolveSwarmStyle, type BoardPost, type ClientKind, type ProviderCapability, type RecoverRunResponse, type RoleProfile } from '@whiteboard/protocol';
+import { DEFAULT_ROLE_PROFILES, resolveSwarmStyle, type BoardDeltaEvent, type BoardPost, type ClientKind, type ProviderCapability, type RecoverRunResponse, type RoleProfile } from '@whiteboard/protocol';
 import { resolveDriverAttachments } from '../attachments.js';
 import { LiveActivityHub } from './live-activity.js';
 import { renderBoardPost, WorkspaceBoardMirror, type MirrorSnapshot } from './mirror.js';
 import { parseAgentTurnOutput } from './receipt.js';
 import type { AgentDriver, DriverProgressEvent, DriverTurnCompletion, DriverTurnRequest } from './types.js';
 
-type Slot = { eventId?: string; runId: string; client: ClientKind; sessionId?: string; accepted: Promise<DeliveryResult> };
+type Slot = { eventId?: string; runId: string; roleId: string; startRevision: number; client: ClientKind; sessionId?: string; stop: AbortController; accepted: Promise<DeliveryResult> };
 
 export interface HostTransportOptions {
   drivers: AgentDriver[];
@@ -116,6 +116,9 @@ export class HostAgentTransport implements DoorbellTransport {
   private readonly slots = new Map<string, Slot>();
   private readonly running = new Set<Promise<void>>();
   private readonly onError: (error: Error) => void;
+  private readonly unsubscribe: () => void;
+  private stopWatch?: NodeJS.Timeout;
+  private stopRevision = 0;
   private closed = false;
 
   constructor(private readonly engine: BoardEngine, options: HostTransportOptions) {
@@ -123,6 +126,14 @@ export class HostAgentTransport implements DoorbellTransport {
     this.drivers = new Map(options.drivers.map(driver => [driver.client, driver]));
     this.mirror = new WorkspaceBoardMirror(engine, this.onError);
     this.liveActivity = options.liveActivity ?? new LiveActivityHub();
+    this.unsubscribe = engine.subscribe(event => this.onRunChange(event));
+  }
+
+  private onRunChange(event: BoardDeltaEvent): void {
+    if (event.type === 'RunDeleted' || (event.type === 'StageAdvanced' && event.runStatus === 'completed') ||
+        (event.type === 'RunUpdated' && ['paused', 'archived', 'completed'].includes(event.run.status))) {
+      void this.stopRun(event.runId, event.revision).catch(this.onError);
+    }
   }
 
   private hostedBindings(runId?: string) {
@@ -144,7 +155,12 @@ export class HostAgentTransport implements DoorbellTransport {
   }
 
   private releaseSlot(key: string, runId: string): void {
-    if (this.slots.delete(key) && !this.closed && !this.hasActiveTurn(runId)) {
+    if (!this.slots.delete(key)) return;
+    if (!this.slots.size) {
+      clearInterval(this.stopWatch);
+      this.stopWatch = undefined;
+    }
+    if (!this.closed && !this.hasActiveTurn(runId)) {
       this.engine.notifyStoppedHostTurnSettled(runId);
     }
   }
@@ -188,30 +204,47 @@ export class HostAgentTransport implements DoorbellTransport {
       return Promise.reject(new Error(`@${p.roleId} already has a turn in flight`));
     }
     // Register the slot before launch records the session ID, including on resume.
-    const accepted = Promise.resolve().then(() => this.launch(key, p)).catch(error => {
+    const stop = new AbortController();
+    const accepted = Promise.resolve().then(() => this.launch(key, p)).catch((error): DeliveryResult => {
       this.liveActivity.clear(p.runId, p.roleId);
       this.releaseSlot(key, p.runId);
+      if (stop.signal.aborted && error === stop.signal.reason) return 'skip';
       if (!this.closed) this.onError(new Error(`${p.runId}/@${p.roleId}: ${String(error)}`, { cause: error }));
       throw error;
     });
-    this.slots.set(key, { eventId: p.eventId, runId: p.runId, client: p.client, accepted });
+    const startRevision = this.engine.getLatestChangeRevision();
+    this.slots.set(key, { eventId: p.eventId, runId: p.runId, roleId: p.roleId, startRevision, client: p.client, stop, accepted });
+    // MCP processes commit to the same WAL without firing this engine's in-process listeners.
+    if (!this.stopWatch) {
+      this.stopRevision = startRevision;
+      this.stopWatch = setInterval(() => {
+        for (const { revision, delta } of this.engine.getChangesSince(this.stopRevision)) {
+          this.stopRevision = revision;
+          this.onRunChange(delta);
+        }
+      }, 500).unref();
+    }
     return accepted;
   }
 
-  async stopRun(runId: string): Promise<void> {
-    this.liveActivity.clearRun(runId);
+  async stopRun(runId: string, revision?: number): Promise<void> {
     const cancellations: Promise<void>[] = [];
     for (const slot of this.slots.values()) {
-      if (slot.runId !== runId || !slot.sessionId) continue;
+      if (slot.runId !== runId || slot.stop.signal.aborted || (revision !== undefined && slot.startRevision >= revision)) continue;
+      this.liveActivity.clear(runId, slot.roleId);
+      slot.stop.abort();
+      if (!slot.sessionId) continue;
       const driver = this.drivers.get(slot.client);
       if (driver?.cancelTurn) {
-        cancellations.push(driver.cancelTurn(slot.sessionId).catch(() => {}));
+        cancellations.push(driver.cancelTurn(slot.sessionId));
       }
     }
-    await Promise.allSettled(cancellations);
+    await Promise.all(cancellations);
   }
 
   private async launch(key: string, p: Delivery): Promise<DeliveryResult> {
+    const slot = this.slots.get(key)!;
+    const signal = slot.stop.signal;
     const binding = this.engine.store.getMember(p.runId, p.roleId);
     if (!binding || binding.executionMode === 'external' || (!p.isLazySpawn && !binding.spawnRequestId)) {
       throw new Error('Refusing to launch a session not managed by the Whiteboard host');
@@ -247,11 +280,12 @@ export class HostAgentTransport implements DoorbellTransport {
     const input = await turnInput(p, [...intro, `${p.isLazySpawn ? stage?.title ?? run.status : run.currentStageId ?? run.status} · epoch ${run.stageEpoch}`,
       ...(sentPosts.length ? [] : ['无新帖，接续当前任务。'])], sentPosts);
     const onProgress = (event: DriverProgressEvent) => {
-      this.liveActivity.applyProgress(p.runId, p.roleId, event);
+      if (!signal.aborted) this.liveActivity.applyProgress(p.runId, p.roleId, event);
     };
     const workingActivity = describeWorkingActivity(p, snapshot, sentPosts.at(-1));
     const validate = () => {
       if (this.closed) throw new Error('Host transport is closed');
+      signal.throwIfAborted();
       const state = p.checkBeforeSend?.(sentPosts) ?? 'send';
       if (state !== 'send') this.releaseSlot(key, p.runId);
       return state;
@@ -263,13 +297,19 @@ export class HostAgentTransport implements DoorbellTransport {
       const afterStart = validate();
       if (afterStart !== 'send') return afterStart;
     }
-    const activeSlot = this.slots.get(key);
-    if (activeSlot) activeSlot.sessionId = sessionId;
     const participantKey = prefix + sessionId;
     const caller = { participantKey, client: p.client, roleId: p.roleId };
-    const request: DriverTurnRequest = { ...settings, sessionId, ...input, onProgress };
+    const request: DriverTurnRequest = { ...settings, sessionId, ...input, onProgress, signal };
+    const send = async (turnRequest: DriverTurnRequest) => {
+      signal.throwIfAborted();
+      slot.sessionId = undefined;
+      const handle = await driver.sendTurn(turnRequest);
+      if (signal.aborted) await driver.cancelTurn?.(sessionId);
+      else slot.sessionId = sessionId;
+      return handle;
+    };
     this.liveActivity.beginTurn(p.runId, p.roleId, p.workspaceCwd);
-    const handle = await driver.sendTurn(request);
+    const handle = await send(request);
     const observe = (state: 'idle' | 'working', currentActivity: string | null, tokensTotal?: number, appliedReasoningEffort = handle.appliedReasoningEffort) => {
       const observation = { ...caller, state, currentActivity, tokensTotal, model: p.model ?? undefined,
         ...(state === 'working' ? { appliedReasoningEffort } : {}),
@@ -279,6 +319,7 @@ export class HostAgentTransport implements DoorbellTransport {
     const bindAndRead = async () => {
       // DoorbellManager commits its acknowledgement in the resolve microtask.
       await nextEventLoop();
+      if (signal.aborted) return;
       if (this.closed) throw new Error('Host transport is closed');
       const member = this.engine.store.getMember(p.runId, p.roleId);
       if (member?.participantKey !== participantKey || member.doorbellSeq < p.throughSeq) {
@@ -293,17 +334,19 @@ export class HostAgentTransport implements DoorbellTransport {
       });
     };
     const task = Promise.allSettled([bindAndRead(), handle.completion]).then(async ([binding, turn]) => {
+      if (signal.aborted) { this.releaseSlot(key, p.runId); return; }
       if (binding.status === 'rejected') throw binding.reason;
       const runNow = this.engine.store.getRun(p.runId);
-      if (!runNow || runNow.status === 'paused' || runNow.status === 'archived') {
+      if (!runNow || runNow.status === 'paused' || runNow.status === 'archived' || runNow.status === 'completed') {
         this.liveActivity.clear(p.runId, p.roleId);
         this.releaseSlot(key, p.runId);
         if (!this.closed) observe('idle', null);
         return;
       }
       if (turn.status === 'rejected') throw turn.reason;
-      const tokens = await this.publish(p, request, snapshot.detail.run.stageEpoch, turn.value, driver, caller,
+      const tokens = await this.publish(p, request, snapshot.detail.run.stageEpoch, turn.value, send, caller,
         effort => {
+          if (signal.aborted) return;
           this.liveActivity.setReviewing(p.runId, p.roleId);
           observe('working', '正在复核完成前的未读更新', undefined, effort);
         });
@@ -313,9 +356,9 @@ export class HostAgentTransport implements DoorbellTransport {
     }).catch(error => {
       this.liveActivity.clear(p.runId, p.roleId);
       this.releaseSlot(key, p.runId);
-      if (this.closed) return;
+      if (this.closed || signal.aborted) return;
       const runNow = this.engine.store.getRun(p.runId);
-      if (!runNow || runNow.status === 'paused' || runNow.status === 'archived') {
+      if (!runNow || runNow.status === 'paused' || runNow.status === 'archived' || runNow.status === 'completed') {
         observe('idle', null);
         return;
       }
@@ -336,13 +379,14 @@ export class HostAgentTransport implements DoorbellTransport {
   }
 
   private async publish(p: Delivery, request: DriverTurnRequest, epoch: number,
-    turn: DriverTurnCompletion, driver: AgentDriver,
+    turn: DriverTurnCompletion, send: AgentDriver['sendTurn'],
     caller: { participantKey: string; client: ClientKind; roleId: string },
     onReviewStarted: (appliedEffort?: string | null) => void) {
     let reviewedToken: string | undefined;
     let previousBody: string | undefined;
     for (let attempt = 0; ; attempt++) {
       if (this.closed) throw new Error('Host transport is closed');
+      request.signal?.throwIfAborted();
       if (this.engine.store.getMember(p.runId, p.roleId)?.participantKey !== caller.participantKey) {
         throw new Error('Member binding changed during turn');
       }
@@ -381,7 +425,7 @@ export class HostAgentTransport implements DoorbellTransport {
         '审阅新帖后重发回执，pullAckToken 仅写在回执里。正文不变就留空并附 reuseBody:true（若已覆盖新派工/补充，replyTo 改指最新帖号）；有改动就写新正文并引用新 #帖号。',
         JSON.stringify({ pullAckToken: reviewedToken }),
       ], result.unreadPosts);
-      const review = await driver.sendTurn({ ...request, ...input });
+      const review = await send({ ...request, ...input });
       onReviewStarted(review.appliedReasoningEffort);
       turn = await review.completion;
     }
@@ -389,6 +433,8 @@ export class HostAgentTransport implements DoorbellTransport {
 
   async close(): Promise<void> {
     this.closed = true;
+    clearInterval(this.stopWatch);
+    this.unsubscribe();
     const launches = [...this.slots.values()].map(slot => slot.accepted);
     await Promise.all([...this.drivers.values()].map(driver => driver.close()));
     await Promise.allSettled(launches);

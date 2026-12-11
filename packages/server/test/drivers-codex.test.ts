@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import childProcess from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
+import { copyFile, mkdtemp, mkdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { CodexAppServerDriver } from '../src/drivers/codex-app-server.js';
+import { CodexAppServerDriver, findCodex } from '../src/drivers/codex-app-server.js';
 
 const root = join(os.tmpdir(), 'whiteboard-native-drivers-codex');
 const mock = String.raw`
 const readline = require('node:readline');
+const threads = new Set();
 let seq = 0;
 let pendingEscalate = null;
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
@@ -31,9 +35,16 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     const expectedPolicy = readOnly ? 'never' : 'on-request';
     const reviewerOk = readOnly ? params.config.approvals_reviewer === undefined : params.config.approvals_reviewer === 'auto_review';
     if (params.config.mcp_servers.foreign.enabled !== false || params.approvalPolicy !== expectedPolicy || !reviewerOk) return send({id,error:{message:'unsafe config'}});
-    reply({thread:{id:params.threadId || 'thread-' + ++seq},model:params.model,sandbox:{type:readOnly ? 'readOnly' : 'workspaceWrite'}});
+    const threadId = params.threadId || 'thread-' + process.pid + '-' + ++seq;
+    threads.add(threadId);
+    reply({thread:{id:threadId},model:params.model,sandbox:{type:readOnly ? 'readOnly' : 'workspaceWrite'}});
   } else if (method === 'turn/start') {
     const threadId=params.threadId, turnId='turn-'+threadId, prompt=params.input[0].text;
+    if (!threads.has(threadId)) return send({id,error:{message:'thread not loaded'}});
+    if (prompt === 'read-tool' && !require('node:fs').existsSync(require('node:path').join(require('node:path').dirname(process.argv0), 'codex-code-mode-host.exe'))) {
+      return send({id,error:{message:'code-mode host executable was not found'}});
+    }
+    if (prompt === 'hold') return reply({turn:{id:turnId}});
     const expectedPolicy = params.sandboxPolicy.type === 'readOnly' ? 'never' : 'on-request';
     if (params.approvalPolicy !== expectedPolicy) return send({id,error:{message:'bad approvalPolicy'}});
     if (prompt.startsWith('attachment')) {
@@ -53,14 +64,65 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       return reply({turn:{id:turnId}});
     }
     note('item/agentMessage/delta',{threadId,turnId,itemId:'a',delta:prompt});
-    note('item/completed',{threadId,turnId,item:{id:'a',type:'agentMessage',phase:prompt === 'two' ? null : 'final_answer',text:prompt+'!'}});
+    note('item/completed',{threadId,turnId,item:{id:'a',type:'agentMessage',phase:prompt === 'two' ? null : 'final_answer',text:prompt === 'read-tool' ? process.argv0 : prompt+'!'}});
     note('thread/tokenUsage/updated',{threadId,turnId,tokenUsage:{total:{totalTokens:8},last:{totalTokens:8}}});
     note('thread/tokenUsage/updated',{threadId,turnId,tokenUsage:{total:{totalTokens:9},last:{totalTokens:9}}});
     note('turn/completed',{threadId,turn:{id:turnId,status:'completed',items:[]}});
     reply({turn:{id:turnId}});
+  } else if (method === 'turn/interrupt') {
+    note('turn/completed',{threadId:params.threadId,turn:{id:params.turnId,status:'interrupted'}});
+    reply({});
   }
 });
 `;
+
+test('Windows package replacement resumes the original thread without interrupting another turn', { skip: process.platform !== 'win32' }, async t => {
+  await mkdir(root, { recursive: true });
+  const dir = await mkdtemp(join(root, 'upgrade-'));
+  const bin = join(dir, 'resources');
+  const oldInstall = join(dir, 'WindowsApps', 'OpenAI.Codex_old');
+  const newInstall = join(dir, 'WindowsApps', 'OpenAI.Codex_new');
+  const script = join(dir, 'server.cjs');
+  let registered = oldInstall;
+  const query = t.mock.method(childProcess, 'execFile', (_cmd: string, _args: string[], _options: childProcess.ExecFileOptions,
+    callback: (error: null, stdout: string, stderr: string) => void) => {
+    callback(null, registered, '');
+  });
+  syncBuiltinESMExports();
+  const env = { ...process.env, WHITEBOARD_CODEX_BIN: '', PATH: oldInstall, LOCALAPPDATA: dir };
+  const driver = new CodexAppServerDriver({ args: [script], env });
+  const config = { workspaceCwd: dir, model: 'a', sandboxMode: 'read-only' as const };
+  try {
+    await mkdir(bin);
+    await mkdir(join(dir, 'WindowsApps'));
+    await copyFile(process.execPath, join(bin, 'codex.exe'));
+    await writeFile(join(bin, 'codex-code-mode-host.exe'), '');
+    await writeFile(script, mock);
+    await symlink(bin, oldInstall, 'junction');
+    await symlink(bin, newInstall, 'junction');
+    const investigator = await driver.startSession(config);
+    const readTool = () => driver.sendTurn({ ...config, sessionId: investigator, prompt: 'read-tool' });
+    assert.equal((await (await readTool()).completion).text, join(oldInstall, 'codex.exe'));
+    // The usage refresh resolves the registered package even while the old PATH entry still exists.
+    registered = newInstall;
+    assert.equal(await findCodex(env), join(newInstall, 'codex.exe'));
+    assert.equal((await (await readTool()).completion).text, join(newInstall, 'codex.exe'));
+    const peer = await driver.startSession(config);
+    const held = await driver.sendTurn({ ...config, sessionId: peer, prompt: 'hold' });
+    const interrupted = assert.rejects(held.completion, /Codex turn interrupted/);
+    registered = oldInstall;
+    await unlink(newInstall);
+    const next = readTool();
+    await driver.cancelTurn(peer);
+    await interrupted;
+    assert.equal((await (await next).completion).text, join(oldInstall, 'codex.exe'));
+  } finally {
+    await driver.close();
+    query.mock.restore();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('Codex sessions route early notifications, paginate models and recover after process exit', async () => {
   await mkdir(root, { recursive: true });
@@ -144,18 +206,20 @@ test('opt-in real Codex handshake and model list', { skip: process.env.WHITEBOAR
   }
 });
 
-test('opt-in real Codex prompt uses an isolated workspace', { skip: process.env.WHITEBOARD_CODEX_PROMPT_SMOKE !== '1' }, async () => {
+test('opt-in real Codex reads a file in an isolated read-only workspace', { skip: process.env.WHITEBOARD_CODEX_PROMPT_SMOKE !== '1' }, async () => {
   await mkdir(root, { recursive: true });
   const dir = await mkdtemp(join(root, 'smoke-'));
   const workspace = join(dir, 'workspace');
   await mkdir(workspace);
+  const marker = randomUUID();
+  await writeFile(join(workspace, 'probe.txt'), marker);
   const env = { ...process.env, ...(process.env.WHITEBOARD_CODEX_HOME ? { CODEX_HOME: process.env.WHITEBOARD_CODEX_HOME } : {}) };
   const driver = new CodexAppServerDriver({ env });
   try {
     const config = { workspaceCwd: workspace, model: null, sandboxMode: 'read-only' as const };
     const sessionId = await driver.startSession(config);
-    const turn = await driver.sendTurn({ ...config, sessionId, prompt: 'Reply with exactly OK.' });
-    assert.match((await turn.completion).text, /OK/i);
+    const turn = await driver.sendTurn({ ...config, sessionId, prompt: 'Use the command tool to read probe.txt in the current directory. Reply with only its contents.' });
+    assert.equal((await turn.completion).text.trim(), marker);
   } finally {
     await driver.close();
     await rm(dir, { recursive: true, force: true });

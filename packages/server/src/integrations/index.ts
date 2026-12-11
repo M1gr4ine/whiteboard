@@ -69,7 +69,7 @@ async function probe(client: ClientKind): Promise<Probe | null> {
   let command: string | undefined;
   let args: string[] = [];
   if (client === 'codex') {
-    try { command = findCodex(); } catch { command = fromPath('codex'); }
+    try { command = await findCodex(); } catch { command = fromPath('codex'); }
   } else if (client === 'antigravity') {
     try { command = findAgy(); } catch { command = fromPath('agy'); }
   } else if (client === 'deepseek') {

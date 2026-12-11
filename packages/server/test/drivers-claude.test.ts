@@ -71,8 +71,10 @@ test('Claude streams a new turn, resumes it, and applies read-only permissions',
     await assert.rejects(failed.completion);
     const hanging = await driver.sendTurn({ ...request, sessionId, prompt: 'hang' });
     const rejected = assert.rejects(hanging.completion);
-    await driver.close();
+    await driver.cancelTurn(sessionId);
     await rejected;
+    const other = await driver.sendTurn({ ...writer, sessionId: writerId, prompt: 'still active' });
+    assert.equal(JSON.parse((await other.completion).text).prompt, 'still active');
   } finally {
     await driver.close();
     await rm(cwd, { recursive: true, force: true });

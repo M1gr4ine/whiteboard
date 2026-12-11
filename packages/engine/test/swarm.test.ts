@@ -183,6 +183,20 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
   }
 });
 
+test('a blocked Swarm coordinator pauses the team only when it hands off to no worker', () => {
+  const engine = new BoardEngine({ dbPath: ':memory:', transport: new InMemoryDoorbellTransport() });
+  try {
+    const { run } = engine.startRun({ title: 'blocked team', requirement: 'test', presetId: 'swarm-auto' });
+    const post = (mentions: string[]) => engine.post({ runId: run.runId, asRoleId: 'tech-lead', text: 'blocked',
+      statusTag: 'blocked', expectedStageEpoch: run.stageEpoch, mentions });
+    assert.ok(post(['@backend']).posted);
+    assert.equal(engine.store.getRun(run.runId)!.status, 'running');
+    assert.ok(post(['@user']).posted);
+    assert.equal(engine.store.getRun(run.runId)!.status, 'paused');
+    assert.deepEqual(engine.store.listOutboxRecords({ runId: run.runId }).filter(row => row.status === 'pending' || row.status === 'leased'), []);
+  } finally { engine.close(); }
+});
+
 test('Pausing (stopping) a running session cancels pending outbox doorbells, resets working members, and resuming restores running status', () => {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport });

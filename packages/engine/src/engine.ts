@@ -579,14 +579,11 @@ export class BoardEngine {
       throw new BoardEngineError('INVALID_ARGUMENT', 'Invalid run update');
     }
     const now = this.now();
-    const {run, events, stopped} = this.store.withWriteTransaction(() => {
+    const {run, events} = this.store.withWriteTransaction(() => {
       const current = this.requireRun(runId);
       const stopping = (req.archived === true && current.status !== 'archived') ||
         (req.status === 'paused' && current.status !== 'paused' && current.status !== 'archived' && current.status !== 'completed');
       const extraEvents: BoardDeltaEvent[] = [];
-      if (stopping) {
-        this.store.retireHostedOutbox(runId, now);
-      }
       const restoring = req.archived === false && current.status === 'archived';
       const reopeningCompleted = req.status === 'running' && current.status === 'completed';
       const resuming = req.status === 'running' && (current.status === 'paused' || current.status === 'completed');
@@ -627,30 +624,31 @@ export class BoardEngine {
         }, now));
       }
       if (stopping) {
-        for (const member of this.store.listMembers(runId)) {
-          if (member.executionMode === 'external') continue;
-          if (member.sessionState === 'working' || member.materialization === 'spawning') {
-            const updatedMember = this.store.updateMember(runId, member.roleId, {
-              sessionState: member.participantKey ? 'idle' : 'offline',
-              materialization: member.participantKey ? 'bound' : 'standby',
-              currentActivity: null,
-              updatedAtMs: now,
-            });
-            extraEvents.push(this.store.appendChange(runId, {
-              type: 'MemberUpdated', runId, member: stripStoredMemberMeta(updatedMember),
-              timestampMs: now, globalRevision,
-            }, now));
-          }
-        }
+        this.stopHostedWork(runId, now, globalRevision, extraEvents);
       }
       extraEvents.push(this.store.appendChange(runId, {type:'RunUpdated', runId, run, timestampMs:now, globalRevision}, now));
-      return {run, events: extraEvents, stopped: stopping};
+      return {run, events: extraEvents};
     });
-    if (stopped) {
-      this.doorbell.clearPendingForRun(runId);
-    }
     for (const event of events) this.emit(event);
     return {ok:true,run};
+  }
+
+  /** Retire worker deliveries in the transaction that stops the run. */
+  stopHostedWork(runId: string, now: number, globalRevision: number, events: BoardDeltaEvent[]): void {
+    this.store.prepare('DELETE FROM board_swarm_wait WHERE run_id=?').run(runId);
+    this.store.retireHostedOutbox(runId, now);
+    for (const member of this.store.listMembers(runId)) {
+      if (member.executionMode === 'external' || (member.sessionState !== 'working' && member.materialization !== 'spawning')) continue;
+      const updatedMember = this.store.updateMember(runId, member.roleId, {
+        sessionState: member.participantKey ? 'idle' : 'offline',
+        materialization: member.participantKey ? 'bound' : 'standby',
+        currentActivity: null, updatedAtMs: now,
+      });
+      events.push(this.store.appendChange(runId, {
+        type: 'MemberUpdated', runId, member: stripStoredMemberMeta(updatedMember), timestampMs: now, globalRevision,
+      }, now));
+    }
+    this.store.afterCommit(() => this.doorbell.clearPendingForRun(runId));
   }
 
   deleteRun(runId: string): DeleteRunResponse {
@@ -1998,10 +1996,6 @@ export class BoardEngine {
           stageEpoch: run.stageEpoch, stageStartedSeq: run.stageStartedSeq, runStatus: run.status,
         }, nowMs));
       }
-      if (previouslyUnread !== run.unread || nextSwarmPlan !== null || reopenedFromCompleted || autoTitlePatch !== null) {
-        committedEvents.push(this.store.appendChange(runId, { type: 'RunUpdated', runId, run,
-          globalRevision: this.store.getGlobalRevision(), timestampMs: nowMs }, nowMs));
-      }
       const doorbellTargets = this.computeDoorbellTargetsAfterPost({
         run,
         preset,
@@ -2013,6 +2007,16 @@ export class BoardEngine {
         replyToAuthorRole: req.replyTo == null ? null : analysis.bySeq.get(req.replyTo)?.authorRole,
         stageAdvanced,
       });
+      const coordinatorStopped = run.status === 'running' && authorRole === swarmCoordinator &&
+        req.statusTag === 'blocked' && doorbellTargets.length === 0;
+      if (coordinatorStopped) run = this.store.updateRun(runId, { status: 'paused' });
+      if (coordinatorStopped || stageAdvanced?.runStatus === 'completed') {
+        this.stopHostedWork(runId, nowMs, globalRevision, committedEvents);
+      }
+      if (coordinatorStopped || previouslyUnread !== run.unread || nextSwarmPlan !== null || reopenedFromCompleted || autoTitlePatch !== null) {
+        committedEvents.push(this.store.appendChange(runId, { type: 'RunUpdated', runId, run,
+          globalRevision: this.store.getGlobalRevision(), timestampMs: nowMs }, nowMs));
+      }
 
       const wait = this.applySwarmWait(run, swarmCoordinator, storedPost, member, doorbellTargets, req.waitFor);
       if (wait === 'released') releasedCoordinator = swarmCoordinator;

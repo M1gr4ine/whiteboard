@@ -451,6 +451,7 @@ export class AcpDriver implements AgentDriver {
         const state = await this.rpc!.request<ModelState>('session/set_config_option', { sessionId: request.sessionId, configId: option.id, value: desired });
         session.reasoningOption = reasoningOption(state);
       }
+      request.signal?.throwIfAborted();
       const turn: AcpTurn = { text: '', thoughtText: '', sawToolSinceThought: false, active: false, tools: new Map(), onProgress: request.onProgress };
       this.turns.set(request.sessionId, turn);
       const turnId = randomUUID();
@@ -467,6 +468,7 @@ export class AcpDriver implements AgentDriver {
         if (this.client !== 'deepseek' || turn.active || !initialPrompt.some(item => item.type === 'image') ||
             !(error instanceof RpcError) || error.code !== -32602 ||
             !/^Invalid params: model ".+" does not declare image input$/.test(error.message)) throw error;
+        request.signal?.throwIfAborted();
         return send(prompt(false));
       }).then(result => {
         if (turn.denied && !turn.text.trim()) throw new Error(turn.denied);
@@ -486,11 +488,7 @@ export class AcpDriver implements AgentDriver {
 
   async cancelTurn(sessionId: string): Promise<void> {
     if (!this.rpc || !this.turns.has(sessionId)) return;
-    try {
-      this.rpc.notify('session/cancel', { sessionId });
-    } catch {
-      // Ignore cancel notification failure if transport already closed.
-    }
+    this.rpc.notify('session/cancel', { sessionId });
   }
 
   async close(): Promise<void> {

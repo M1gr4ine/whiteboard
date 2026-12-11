@@ -35,6 +35,7 @@ export interface DriverTurnAttachment {
 }
 
 export interface DriverTurnRequest extends DriverSessionRequest {
+  signal?: AbortSignal;
   sessionId: string;
   prompt: string;
   attachments?: DriverTurnAttachment[];

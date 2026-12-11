@@ -246,6 +246,10 @@ test('stopping a hosted turn does not allow recovery until its cancellation sett
     deadline = Date.now() + 5000;
     while (driver.requests.length < 2 && Date.now() < deadline) await delay(10);
     assert.deepEqual(driver.requests.map(request => request.sessionId), ['stopping', 'stopping']);
+    observer.updateRun(run.runId, { status: 'paused' });
+    deadline = Date.now() + 5000;
+    while (driver.cancellations.length < 2 && Date.now() < deadline) await delay(10);
+    assert.deepEqual(driver.cancellations, ['stopping', 'stopping']);
   } finally {
     observer.close();
     await server.close();
