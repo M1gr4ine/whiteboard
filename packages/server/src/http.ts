@@ -1,5 +1,3 @@
-import type { SwarmPlanEdit } from '@whiteboard/protocol';
-import { historyWindow } from './history.js';
 import fs from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http, {
@@ -9,19 +7,16 @@ import http, {
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { BoardEngine, BoardEngineError, validateAttachments } from '@whiteboard/engine';
+import { BoardEngine, BoardEngineError } from '@whiteboard/engine';
 import {
   formatDecisionId,
   type AnswerCardRequest,
   type BoardApiError,
   type BoardAskUserRequest,
-  type BoardDeltaEvent,
-  type BoardEditRequest,
   type BoardErrorCode,
   type BoardListRunsRequest,
   type BoardPostRequest,
   type BoardReadRequest,
-  type BoardRetractRequest,
   type BoardStartRunRequest,
   type BoardStartRunResponse,
   type BootstrapResponse,
@@ -34,14 +29,15 @@ import {
   type DecisionSurface,
   type DemoAction,
   type HealthResponse,
-  type LiveActivitySseEvent,
   type RecoverRunResponse,
   type RunStatus,
+  type SwarmPlanEdit,
   type UpdateRoleProfileRequest,
 } from '@whiteboard/protocol';
-import type { LiveActivityHub } from './drivers/live-activity.js';
+import { createEventStream, type EventStreamOptions } from './events.js';
 import { excludeBoardDirectory, removeBoardMirror, WorkspaceBoardMirror } from './drivers/mirror.js';
 import { LocalBridge } from './bridge.js';
+import { historyWindow } from './history.js';
 import { AgentIntegrations } from './integrations/index.js';
 import { AttachmentError, claimInboxAttachments, cleanInbox, cleanOrphanScopes, createAttachmentScope, listWorkspaceFiles, MAX_ATTACHMENT_BYTES, readUploadedAttachment, removeAttachmentScope, removeInboxAttachment, resolveDriverAttachments, storeUpload } from './attachments.js';
 import { parseClientKind, resolveDefaultWebDistDir } from './config.js';
@@ -78,24 +74,19 @@ const MIME_TYPES: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-export interface HttpServerOptions {
+export interface HttpServerOptions extends EventStreamOptions {
   bridgeToken?: string;
   mirror?: WorkspaceBoardMirror;
-  liveActivity?: LiveActivityHub;
   host?: string;
   port?: number;
   dbPath?: string;
   webDistDir?: string;
-  sseKeepaliveMs?: number;
-  walPollIntervalMs?: number;
-  ssePageSize?: number;
   onRefreshModels?: () => Promise<void> | void;
   onRefreshUsage?: () => Promise<void> | void;
   onStopRun?: (runId: string) => Promise<void> | void;
   onRecoverRun?: (runId: string) => RecoverRunResponse;
   onPickFolder?: (options?: PickFolderOptions) => Promise<string | null>;
   removeRunMirror?: typeof removeBoardMirror;
-  onError?: (err: unknown) => void;
 }
 
 export interface WhiteboardHttpServer {
@@ -108,22 +99,10 @@ export interface WhiteboardHttpServer {
   close(): Promise<void>;
 }
 
-class HttpRouteError extends Error {
-  readonly statusCode: number;
-  readonly code: BoardErrorCode;
-  readonly details?: Record<string, unknown>;
-
-  constructor(
-    statusCode: number,
-    code: BoardErrorCode,
-    message: string,
-    details?: Record<string, unknown>,
-  ) {
-    super(message);
+class HttpRouteError extends BoardEngineError {
+  constructor(readonly statusCode: number, code: BoardErrorCode, message: string) {
+    super(code, message);
     this.name = 'HttpRouteError';
-    this.statusCode = statusCode;
-    this.code = code;
-    this.details = details;
   }
 }
 
@@ -164,78 +143,49 @@ function sendJson(
   res.end(body);
 }
 
-async function readAttachmentBody(req: IncomingMessage): Promise<Buffer> {
+async function readBody(req: IncomingMessage, limit: number, tooLarge: string): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of req) {
+  // Leave the socket available for the 413 response, without retaining the rest of the upload.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += data.length;
-    if (total > MAX_ATTACHMENT_BYTES) throw new HttpRouteError(413, 'INVALID_ARGUMENT', 'Attachment exceeds 10 MB');
+    if (total > limit) {
+      req.resume();
+      throw new HttpRouteError(413, 'INVALID_ARGUMENT', tooLarge);
+    }
     chunks.push(data);
   }
-  return Buffer.concat(chunks);
+  return Buffer.concat(chunks, total);
 }
 
-async function readJsonBody(
-  req: IncomingMessage,
-): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const bytes = await readBody(req, MAX_BODY_BYTES, `Request body exceeds ${MAX_BODY_BYTES} bytes`);
+  const raw = bytes.toString('utf8').trim();
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpRouteError(400, 'INVALID_ARGUMENT', 'Invalid JSON request body');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpRouteError(400, 'INVALID_ARGUMENT', 'JSON request body must be an object');
+  }
+  return parsed as Record<string, unknown>;
+}
 
-    req.on('data', (chunk: Buffer | string) => {
-      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-      totalBytes += buf.length;
-      if (totalBytes > MAX_BODY_BYTES) {
-        reject(
-          new HttpRouteError(
-            413,
-            'INVALID_ARGUMENT',
-            `Request body exceeds ${MAX_BODY_BYTES} bytes`,
-          ),
-        );
-        req.destroy();
-        return;
-      }
-      chunks.push(buf);
-    });
-
-    req.on('end', () => {
-      if (chunks.length === 0) {
-        resolve({});
-        return;
-      }
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) {
-        resolve({});
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          reject(
-            new HttpRouteError(
-              400,
-              'INVALID_ARGUMENT',
-              'JSON request body must be an object',
-            ),
-          );
-          return;
-        }
-        resolve(parsed as Record<string, unknown>);
-      } catch {
-        reject(
-          new HttpRouteError(
-            400,
-            'INVALID_ARGUMENT',
-            'Invalid JSON request body',
-          ),
-        );
-      }
-    });
-
-    req.on('error', (err) => reject(err));
+async function sendAttachment(req: IncomingMessage, res: ServerResponse, cwd: string, scope: string, id: string) {
+  const { meta, data } = await readUploadedAttachment(cwd, scope, id);
+  applyCorsHeaders(req, res);
+  res.writeHead(200, {
+    'Content-Type': meta.mimeType,
+    'Content-Length': data.length,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, max-age=86400',
+    ...(meta.kind === 'image' ? {} : { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(meta.label)}` }),
   });
+  res.end(data);
 }
 
 function parsePositiveInt(raw: string, fieldName: string): number {
@@ -250,64 +200,35 @@ function parsePositiveInt(raw: string, fieldName: string): number {
   return parsed;
 }
 
+function trimmedString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() || undefined : undefined;
+}
+
 function resolveHttpCaller(
   req: IncomingMessage,
   body: Record<string, unknown>,
-  queryRoleId?: string | null,
-  allowSimulationRole = false,
-  engine?: BoardEngine,
-  runId?: string,
+  simulation?: { engine: BoardEngine; runId: string; queryRole?: string | null },
 ): CallerContext {
-  const headerCaller =
-    typeof req.headers['x-whiteboard-caller'] === 'string'
-      ? req.headers['x-whiteboard-caller'].trim()
-      : undefined;
-  if (headerCaller && headerCaller !== 'user') {
+  const identity = trimmedString(req.headers['x-whiteboard-caller']);
+  if (identity && identity !== 'user') {
     throw new HttpRouteError(403, 'NOT_AUTHOR', 'HTTP callers cannot supply a participant identity');
   }
 
-  const headerRole =
-    typeof req.headers['x-whiteboard-role'] === 'string'
-      ? req.headers['x-whiteboard-role'].trim()
-      : undefined;
-  const bodyRole =
-    typeof body.asRoleId === 'string' && body.asRoleId.trim()
-      ? body.asRoleId.trim()
-      : undefined;
-  const roleId = bodyRole || queryRoleId?.trim() || headerRole || 'user';
-  const client = parseClientKind(req.headers['x-whiteboard-client']);
-
-  if (roleId !== 'user') {
-    if (!allowSimulationRole || !runId || !engine?.store.isDemoRun(runId)) {
-      throw new HttpRouteError(403, 'NOT_AUTHOR', 'Role simulation is available only for demo runs');
-    }
-    return {
-      participantKey: `sim:${roleId}`,
-      roleId,
-      ...(client ? { client } : {}),
-    };
+  const roleId = trimmedString(body.asRoleId) ?? trimmedString(simulation?.queryRole)
+    ?? trimmedString(req.headers['x-whiteboard-role']) ?? 'user';
+  if (roleId !== 'user' && !simulation?.engine.store.isDemoRun(simulation.runId)) {
+    throw new HttpRouteError(403, 'NOT_AUTHOR', 'Role simulation is available only for demo runs');
   }
-
+  const client = parseClientKind(req.headers['x-whiteboard-client']);
   return {
-    participantKey: 'user',
-    roleId: 'user',
+    participantKey: roleId === 'user' ? 'user' : `sim:${roleId}`,
+    roleId,
     ...(client ? { client } : {}),
   };
 }
 
-function resolveCallId(
-  req: IncomingMessage,
-  body: Record<string, unknown>,
-): string | undefined {
-  const raw =
-    body.callId ??
-    (typeof req.headers['x-call-id'] === 'string'
-      ? req.headers['x-call-id']
-      : undefined);
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    return raw.trim();
-  }
-  return undefined;
+function resolveCallId(req: IncomingMessage, body: Record<string, unknown>): string | undefined {
+  return trimmedString(body.callId ?? req.headers['x-call-id']);
 }
 
 const ENGINE_ERROR_STATUS: Record<BoardErrorCode, number> = {
@@ -336,49 +257,18 @@ function mapEngineError(err: unknown): {
   if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
     return { statusCode: 404, payload: { ok: false, code: 'INVALID_ARGUMENT', message: 'Requested file not found' } };
   }
-  if (err instanceof HttpRouteError) {
-    return {
-      statusCode: err.statusCode,
-      payload: {
-        ok: false,
-        code: err.code,
-        message: err.message,
-        ...(err.details ? { details: err.details } : {}),
-      },
-    };
-  }
-
   if (err instanceof BoardEngineError) {
     return {
-      statusCode: ENGINE_ERROR_STATUS[err.code] ?? 400,
+      statusCode: err instanceof HttpRouteError ? err.statusCode : ENGINE_ERROR_STATUS[err.code],
       payload: err.toApiError(),
     };
   }
-
-  const maybe = err as { code?: unknown; message?: unknown; details?: unknown };
-  const message =
-    typeof maybe?.message === 'string' ? maybe.message : String(err);
-  if (typeof maybe?.code === 'string' && maybe.code in ENGINE_ERROR_STATUS) {
-    const code = maybe.code as BoardErrorCode;
-    return {
-      statusCode: ENGINE_ERROR_STATUS[code],
-      payload: {
-        ok: false,
-        code,
-        message,
-        ...(maybe.details && typeof maybe.details === 'object'
-          ? { details: maybe.details as Record<string, unknown> }
-          : {}),
-      },
-    };
-  }
-
   return {
     statusCode: 500,
     payload: {
       ok: false,
       code: 'INVALID_ARGUMENT',
-      message: message || 'Internal server error',
+      message: (err instanceof Error ? err.message : String(err)) || 'Internal server error',
     },
   };
 }
@@ -463,32 +353,15 @@ function serveStaticAsset(
   return true;
 }
 
-interface SseClientEntry {
-  res: ServerResponse;
-  clientRevision: number;
-  syncTarget: number | null;
-  waitingForDrain: boolean;
-}
-
-function syncedFrame(revision: number): string {
-  return `event: synced\ndata: ${JSON.stringify({ revision })}\n\n`;
-}
-
 export function createHttpServer(
   engine: BoardEngine,
   options: HttpServerOptions = {},
 ): WhiteboardHttpServer {
   const host = options.host ?? '127.0.0.1';
   let boundPort = options.port ?? 4318;
-  const dbPath = options.dbPath ?? engine.dbPath ?? ':memory:';
+  const dbPath = options.dbPath ?? engine.dbPath;
   const assets = new Map<string, Buffer>();
   const webDistDir = options.webDistDir ?? resolveDefaultWebDistDir();
-  const sseKeepaliveMs = options.sseKeepaliveMs ?? 15_000;
-  const walPollIntervalMs = options.walPollIntervalMs ?? 500;
-  const ssePageSize = Math.max(
-    1,
-    Math.min(500, Math.floor(options.ssePageSize ?? 200)),
-  );
   const startedAtMs = Date.now();
   const bridgeSecret = Buffer.from(options.bridgeToken ?? randomBytes(32).toString('hex'));
   let ownedMirror: WorkspaceBoardMirror | undefined;
@@ -498,170 +371,7 @@ export function createHttpServer(
   }, options.onStopRun, options.onRecoverRun, options.liveActivity);
   const integrations = new AgentIntegrations();
 
-  const sseClients = new Set<SseClientEntry>();
-  let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
-  let walPollTimer: ReturnType<typeof setInterval> | undefined;
-  let flushing = false;
-  let flushQueued = false;
-
-  const stopSseTimers = (): void => {
-    if (keepaliveTimer) {
-      clearInterval(keepaliveTimer);
-      keepaliveTimer = undefined;
-    }
-    if (walPollTimer) {
-      clearInterval(walPollTimer);
-      walPollTimer = undefined;
-    }
-  };
-
-  const removeSseClient = (entry: SseClientEntry): void => {
-    if (sseClients.delete(entry) && sseClients.size === 0) {
-      stopSseTimers();
-    }
-  };
-
-  /**
-   * Paginates `board_changes` strictly from one client's private `clientRevision`
-   * cursor up to the current WAL tip — never truncating at 500 rows and never
-   * mutating any other client's watermark.
-   */
-  type SsePage = { revision: number; frame: string }[];
-  const flushClient = (entry: SseClientEntry, latest = engine.getLatestChangeRevision(), pages = new Map<number,SsePage>()): void => {
-    if (entry.res.writableEnded || entry.res.destroyed) {
-      removeSseClient(entry);
-      return;
-    }
-    if (entry.waitingForDrain) return;
-    const write = (frame: string): boolean => {
-      try {
-        if (entry.res.write(frame)) return true;
-        entry.waitingForDrain = true;
-        entry.res.once('drain', () => {
-          entry.waitingForDrain = false;
-          if (sseClients.has(entry)) flushAllClients();
-        });
-      } catch {
-        removeSseClient(entry);
-      }
-      return false;
-    };
-
-    while (
-      sseClients.has(entry) &&
-      !entry.res.writableEnded &&
-      !entry.res.destroyed
-    ) {
-      const horizon = entry.syncTarget ?? latest;
-      if (entry.clientRevision < horizon) {
-        let page = pages.get(entry.clientRevision);
-        if (!page) {
-          page = engine.getChangesSince(entry.clientRevision, ssePageSize).map(({revision,delta}) => ({
-            revision, frame: `id: ${revision}\ndata: ${JSON.stringify({...delta, revision})}\n\n`
-          }));
-          pages.set(entry.clientRevision, page);
-        }
-        for (const change of page) {
-          if (change.revision > horizon) break;
-          entry.clientRevision = change.revision;
-          if (!write(change.frame)) return;
-        }
-        if (page.length === ssePageSize && page[page.length - 1].revision < horizon) continue;
-      }
-      if (entry.syncTarget === null) return;
-      // Deleting a run may remove the target row. Exhausting that revision range
-      // still ends replay, before any newer live event is sent.
-      entry.clientRevision = horizon;
-      entry.syncTarget = null;
-      if (!write(syncedFrame(horizon))) return;
-    }
-  };
-
-  /**
-   * Unified catch-up flush for all connected SSE clients. Triggered by BOTH
-   * in-process `engine.subscribe` notifications and periodic WAL polling so
-   * interleaved external MCP (R) + local HTTP (R+1) commits always stream in
-   * exact ascending `revision` order with zero gaps or duplicates.
-   */
-  const flushAllClients = (): void => {
-    if (sseClients.size === 0) {
-      return;
-    }
-    if (flushing) {
-      flushQueued = true;
-      return;
-    }
-    flushing = true;
-    try {
-      do {
-        flushQueued = false;
-        const latest = engine.getLatestChangeRevision();
-        const pages = new Map<number,SsePage>();
-        for (const entry of sseClients) {
-          if (entry.syncTarget !== null || entry.clientRevision < latest) {
-            flushClient(entry, latest, pages);
-          }
-        }
-      } while (flushQueued && sseClients.size > 0);
-    } catch (err) {
-      options.onError?.(err);
-    } finally {
-      flushing = false;
-    }
-  };
-
-  const unsubscribeEngine = engine.subscribe(flushAllClients);
-
-  const liveActivityFrame = (event: LiveActivitySseEvent): string =>
-    `event: live_activity\ndata: ${JSON.stringify(event)}\n\n`;
-
-  const broadcastLiveActivity = (event: LiveActivitySseEvent): void => {
-    if (sseClients.size === 0) return;
-    const frame = liveActivityFrame(event);
-    for (const entry of Array.from(sseClients)) {
-      if (entry.res.writableEnded || entry.res.destroyed || entry.waitingForDrain) continue;
-      try {
-        if (!entry.res.write(frame)) {
-          entry.waitingForDrain = true;
-          entry.res.once('drain', () => {
-            entry.waitingForDrain = false;
-            if (sseClients.has(entry)) flushAllClients();
-          });
-        }
-      } catch {
-        removeSseClient(entry);
-      }
-    }
-  };
-  const unsubscribeLiveActivity = options.liveActivity?.subscribe(broadcastLiveActivity);
-
-  const syncSseTimers = (): void => {
-    if (sseClients.size === 0) {
-      stopSseTimers();
-      return;
-    }
-    if (!keepaliveTimer) {
-      keepaliveTimer = setInterval(() => {
-        if (sseClients.size === 0) {
-          stopSseTimers();
-          return;
-        }
-        for (const entry of Array.from(sseClients)) {
-          if (entry.waitingForDrain) continue;
-          try {
-            entry.res.write(': keepalive\n\n');
-          } catch {
-            removeSseClient(entry);
-          }
-        }
-      }, sseKeepaliveMs);
-      keepaliveTimer.unref();
-    }
-    if (!walPollTimer) {
-      walPollTimer = setInterval(flushAllClients, walPollIntervalMs);
-      walPollTimer.unref();
-    }
-  };
+  const events = createEventStream(engine, options);
 
   const cleanInboxes = () => Promise.all(engine.store.listWorkspaces().map(async workspace => {
     await cleanInbox(workspace.workspaceCwd);
@@ -688,6 +398,58 @@ export function createHttpServer(
       }
     }
     return failed.length ? { ...result, mirrorCleanupFailedRunIds: failed } : result;
+  }
+
+  async function startRun(request: BoardStartRunRequest, caller: CallerContext): Promise<BoardStartRunResponse> {
+    const { attachments, project } = request;
+    if (!attachments?.length) return engine.startRun(request, caller);
+
+    // A successful retry must work even after its inbox uploads have been consumed.
+    const replay = engine.lookupStartRunIdempotency(request, caller);
+    if (replay) return replay;
+    const workspace = engine.store.listWorkspaces().find(w => !w.archived &&
+      (w.projectId === project || w.name === project || w.workspaceCwd === project));
+    if (!workspace) throw new HttpRouteError(400, 'INVALID_ARGUMENT', 'Attachments require a registered workspace');
+
+    const cwd = workspace.workspaceCwd;
+    const runId = `run_${randomBytes(6).toString('hex')}`;
+    const inboxIds = new Set<string>();
+    await createAttachmentScope(cwd, runId);
+    let started: BoardStartRunResponse;
+    try {
+      const claimed = [];
+      for (const item of attachments) {
+        if (item.relPath === `.whiteboard/attachments/_inbox/${item.id}`) {
+          claimed.push(...await claimInboxAttachments(cwd, runId, [item]));
+          inboxIds.add(item.id);
+        } else {
+          await resolveDriverAttachments(cwd, runId, [item]);
+          claimed.push(item);
+        }
+      }
+      started = engine.startRun({ ...request, attachments: claimed }, caller, runId, request);
+    } catch (error) {
+      // A failure after commit must not remove the winning run's files.
+      if (!engine.store.getRun(runId)) await removeAttachmentScope(cwd, runId);
+      const concurrentReplay = engine.lookupStartRunIdempotency(request, caller);
+      if (concurrentReplay) return concurrentReplay;
+      throw error;
+    }
+
+    if (started.idempotentReplay) {
+      await removeAttachmentScope(cwd, runId);
+      return started;
+    }
+    for (const id of inboxIds) {
+      try {
+        await removeInboxAttachment(cwd, id);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        if (options.onError) options.onError(error);
+        else process.emitWarning(`Failed to clean claimed inbox attachment ${id}: ${String(error)}`);
+      }
+    }
+    return started;
   }
 
   const handleRequest = async (
@@ -718,61 +480,7 @@ export function createHttpServer(
     // -----------------------------------------------------------------------
     if (method === 'GET' && pathname === '/events') {
       applyCorsHeaders(req, res);
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      });
-      res.flushHeaders?.();
-      res.write(': connected\n\n');
-
-      const rawSince =
-        (typeof req.headers['last-event-id'] === 'string'
-          ? req.headers['last-event-id']
-          : null) ??
-        url.searchParams.get('since') ??
-        url.searchParams.get('lastEventId');
-
-      const latest = engine.getLatestChangeRevision();
-      const parsedSince = rawSince !== null && /^\d+$/.test(rawSince)
-        ? Number(rawSince) : NaN;
-      const hasExplicitSince = Number.isSafeInteger(parsedSince) && parsedSince <= latest;
-      const entry: SseClientEntry = {
-        res,
-        clientRevision: hasExplicitSince ? parsedSince : latest,
-        syncTarget: latest,
-        waitingForDrain: false,
-      };
-      sseClients.add(entry);
-      syncSseTimers();
-
-      if (!hasExplicitSince && rawSince !== null) {
-        const reset: BoardDeltaEvent = {
-          type: 'SnapshotReset', reason: 'reconnect', revision: latest,
-          globalRevision: engine.getGlobalRevision(), timestampMs: engine.getNowMs(),
-        };
-        res.write(`id: ${latest}\ndata: ${JSON.stringify(reset)}\n\n`);
-      }
-      flushClient(entry);
-      if (options.liveActivity && sseClients.has(entry) && !entry.res.writableEnded && !entry.res.destroyed) {
-        for (const activity of options.liveActivity.listSnapshot()) {
-          if (entry.res.writableEnded || entry.res.destroyed) break;
-          try {
-            entry.res.write(liveActivityFrame({ type: 'upsert', activity }));
-          } catch {
-            removeSseClient(entry);
-            break;
-          }
-        }
-      }
-
-      const cleanup = () => {
-        removeSseClient(entry);
-      };
-      req.on('close', cleanup);
-      res.on('close', cleanup);
-      res.on('error', cleanup);
+      events.connect(req, res, url);
       return;
     }
 
@@ -965,7 +673,7 @@ export function createHttpServer(
             throw new HttpRouteError(400, 'INVALID_ARGUMENT', 'Attachment filename and kind are required');
           }
           const label = decodeURIComponent(filename);
-          const data = await readAttachmentBody(req);
+          const data = await readBody(req, MAX_ATTACHMENT_BYTES, 'Attachment exceeds 10 MB');
           await excludeBoardDirectory(workspace.workspaceCwd);
           const uploaded = await storeUpload(workspace.workspaceCwd, scope, kind, label,
             (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase(), data);
@@ -983,12 +691,7 @@ export function createHttpServer(
             await removeInboxAttachment(workspace.workspaceCwd, id);
             sendJson(req, res, 200, { ok: true });
           } else {
-            const { meta, data } = await readUploadedAttachment(workspace.workspaceCwd, '_inbox', id);
-            applyCorsHeaders(req, res);
-            res.writeHead(200, { 'Content-Type': meta.mimeType, 'Content-Length': data.length,
-              'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400',
-              ...(meta.kind === 'image' ? {} : { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(meta.label)}` }) });
-            res.end(data);
+            await sendAttachment(req, res, workspace.workspaceCwd, '_inbox', id);
           }
           return;
         }
@@ -997,12 +700,7 @@ export function createHttpServer(
           const runId = decodeURIComponent(attachmentDownload[1]);
           const run = engine.store.getRun(runId);
           if (!run) throw new HttpRouteError(404, 'INVALID_ARGUMENT', 'Run not found');
-          const { meta, data } = await readUploadedAttachment(run.workspaceCwd, runId, decodeURIComponent(attachmentDownload[2]));
-          applyCorsHeaders(req, res);
-          res.writeHead(200, { 'Content-Type': meta.mimeType, 'Content-Length': data.length,
-            'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400',
-            ...(meta.kind === 'image' ? {} : { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(meta.label)}` }) });
-          res.end(data);
+          await sendAttachment(req, res, run.workspaceCwd, runId, decodeURIComponent(attachmentDownload[2]));
           return;
         }
         const runFiles = pathname.match(/^\/api\/runs\/([^/]+)\/files$/);
@@ -1120,53 +818,7 @@ export function createHttpServer(
               'hub_sheet',
             callId: resolveCallId(req, body),
           };
-          const replay = engine.lookupStartRunIdempotency(startReq, caller);
-          if (replay) {
-            sendJson(req, res, 200, replay);
-            return;
-          }
-          validateAttachments(startReq.attachments);
-          let started: BoardStartRunResponse;
-          if (startReq.attachments?.length) {
-            const workspace = engine.store.listWorkspaces().find(w => !w.archived &&
-              (w.projectId === startReq.project || w.name === startReq.project || w.workspaceCwd === startReq.project));
-            if (!workspace) throw new HttpRouteError(400, 'INVALID_ARGUMENT', 'Attachments require a registered workspace');
-            const allocatedRunId = `run_${randomBytes(6).toString('hex')}`;
-            await createAttachmentScope(workspace.workspaceCwd, allocatedRunId);
-            const claimedInboxIds: string[] = [];
-            try {
-              const claimed = [];
-              for (const item of startReq.attachments) {
-                if (item.relPath === `.whiteboard/attachments/_inbox/${item.id}`) {
-                  claimed.push(...await claimInboxAttachments(workspace.workspaceCwd, allocatedRunId, [item]));
-                  claimedInboxIds.push(item.id);
-                } else {
-                  await resolveDriverAttachments(workspace.workspaceCwd, allocatedRunId, [item]);
-                  claimed.push(item);
-                }
-              }
-              started = engine.startRun({ ...startReq, attachments: claimed }, caller, allocatedRunId, startReq);
-              if (started.idempotentReplay) await removeAttachmentScope(workspace.workspaceCwd, allocatedRunId);
-            } catch (error) {
-              if (!engine.store.getRun(allocatedRunId)) await removeAttachmentScope(workspace.workspaceCwd, allocatedRunId);
-              const concurrentReplay = engine.lookupStartRunIdempotency(startReq, caller);
-              if (concurrentReplay) {
-                sendJson(req, res, 200, concurrentReplay);
-                return;
-              }
-              throw error;
-            }
-            if (!started.idempotentReplay) {
-              for (const id of new Set(claimedInboxIds)) {
-                try { await removeInboxAttachment(workspace.workspaceCwd, id); }
-                catch (error) {
-                  if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-                  if (options.onError) options.onError(error);
-                  else process.emitWarning(`Failed to clean claimed inbox attachment ${id}: ${String(error)}`);
-                }
-              }
-            }
-          } else started = engine.startRun(startReq, caller);
+          const started = await startRun(startReq, caller);
           sendJson(req, res, started.idempotentReplay ? 200 : 201, started);
           return;
         }
@@ -1234,7 +886,7 @@ export function createHttpServer(
         if (method === 'POST' && postCreateMatch) {
           const runId = decodeURIComponent(postCreateMatch[1]);
           const body = await readJsonBody(req);
-          const caller = resolveHttpCaller(req, body, null, true, engine, runId);
+          const caller = resolveHttpCaller(req, body, { engine, runId });
           const postReq: BoardPostRequest = {
             ...(body as unknown as Omit<BoardPostRequest, 'runId'>),
             runId,
@@ -1243,24 +895,17 @@ export function createHttpServer(
               Number.isInteger(body.expectedStageEpoch)
                 ? body.expectedStageEpoch
                 : undefined,
-            pullAckToken:
-              typeof body.pullAckToken === 'string' &&
-              body.pullAckToken.trim().length > 0
-                ? body.pullAckToken.trim()
-                : undefined,
+            pullAckToken: trimmedString(body.pullAckToken),
             asRoleId:
               typeof body.asRoleId === 'string' ? body.asRoleId : undefined,
             callId: resolveCallId(req, body),
           };
-          validateAttachments(postReq.attachments);
           if (postReq.attachments?.length) {
-            const replay = engine.lookupPostIdempotency(postReq, caller);
+            const { run, replay } = engine.preparePost(postReq, caller);
             if (replay) {
               sendJson(req, res, 200, replay);
               return;
             }
-            const run = engine.store.getRun(runId);
-            if (!run) throw new HttpRouteError(404, 'RUN_NOT_FOUND', 'Run not found');
             await resolveDriverAttachments(run.workspaceCwd, runId, postReq.attachments);
           }
           const result = engine.post(postReq, caller);
@@ -1289,46 +934,27 @@ export function createHttpServer(
         const postItemMatch = pathname.match(
           /^\/api\/runs\/([^/]+)\/posts\/([^/]+)$/,
         );
-        if (postItemMatch && method === 'PATCH') {
+        if (postItemMatch && (method === 'PATCH' || method === 'DELETE')) {
           const runId = decodeURIComponent(postItemMatch[1]);
-          const seq = parsePositiveInt(
-            decodeURIComponent(postItemMatch[2]),
-            'seq',
-          );
+          const seq = parsePositiveInt(decodeURIComponent(postItemMatch[2]), 'seq');
           const body = await readJsonBody(req);
-          const caller = resolveHttpCaller(req, body, null, true, engine, runId);
-          const editReq: BoardEditRequest = {
+          const queryRole = method === 'DELETE' ? url.searchParams.get('asRoleId') : undefined;
+          const caller = resolveHttpCaller(req, body, { engine, runId, queryRole });
+          const target = {
             runId,
             seq,
-            text: body.text as string,
-            summary: typeof body.summary === 'string' || body.summary === null ? body.summary : undefined,
-            asRoleId:
-              typeof body.asRoleId === 'string' ? body.asRoleId : undefined,
+            asRoleId: typeof body.asRoleId === 'string' ? body.asRoleId : queryRole ?? undefined,
             callId: resolveCallId(req, body),
           };
-          sendJson(req, res, 200, engine.edit(editReq, caller));
-          return;
-        }
-
-        if (postItemMatch && method === 'DELETE') {
-          const runId = decodeURIComponent(postItemMatch[1]);
-          const seq = parsePositiveInt(
-            decodeURIComponent(postItemMatch[2]),
-            'seq',
-          );
-          const body = await readJsonBody(req);
-          const queryRole = url.searchParams.get('asRoleId');
-          const caller = resolveHttpCaller(req, body, queryRole, true, engine, runId);
-          const retractReq: BoardRetractRequest = {
-            runId,
-            seq,
-            asRoleId:
-              typeof body.asRoleId === 'string'
-                ? body.asRoleId
-                : queryRole ?? undefined,
-            callId: resolveCallId(req, body),
-          };
-          sendJson(req, res, 200, engine.retract(retractReq, caller));
+          if (method === 'DELETE') {
+            sendJson(req, res, 200, engine.retract(target, caller));
+          } else {
+            sendJson(req, res, 200, engine.edit({
+              ...target,
+              text: body.text as string,
+              summary: typeof body.summary === 'string' || body.summary === null ? body.summary : undefined,
+            }, caller));
+          }
           return;
         }
 
@@ -1337,7 +963,7 @@ export function createHttpServer(
         if (method === 'POST' && readMatch) {
           const runId = decodeURIComponent(readMatch[1]);
           const body = await readJsonBody(req);
-          const caller = resolveHttpCaller(req, body, null, true, engine, runId);
+          const caller = resolveHttpCaller(req, body, { engine, runId });
           const readReq: BoardReadRequest = {
             runId,
             since: typeof body.since === 'number' ? body.since : undefined,
@@ -1357,7 +983,7 @@ export function createHttpServer(
         if (method === 'POST' && askMatch) {
           const runId = decodeURIComponent(askMatch[1]);
           const body = await readJsonBody(req);
-          const caller = resolveHttpCaller(req, body, null, true, engine, runId);
+          const caller = resolveHttpCaller(req, body, { engine, runId });
           const askReq: BoardAskUserRequest = {
             ...(body as unknown as Omit<BoardAskUserRequest, 'runId'>),
             runId,
@@ -1501,23 +1127,13 @@ export function createHttpServer(
     close: async () => {
       await ownedMirror?.close();
       return new Promise<void>((resolve) => {
-        stopSseTimers();
         clearInterval(inboxTimer);
-        unsubscribeEngine();
-        unsubscribeLiveActivity?.();
-        for (const entry of sseClients) {
-          try {
-            entry.res.end();
-          } catch {
-            // ignore
-          }
-        }
-        sseClients.clear();
+        events.close();
         if (!server.listening) {
           resolve();
           return;
         }
-        server.closeAllConnections?.();
+        server.closeAllConnections();
         server.close(() => resolve());
       });
     },

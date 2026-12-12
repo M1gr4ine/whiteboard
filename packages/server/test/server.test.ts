@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { storeUpload } from '../src/attachments.js';
+import { LiveActivityHub } from '../src/drivers/live-activity.js';
 import { BoardEngine } from '@whiteboard/engine';
 import {
   DEFAULT_ROLE_PROFILES,
@@ -24,6 +25,7 @@ import {
   type DeleteRoleProfileResponse,
   type DemoActionResponse,
   type HealthResponse,
+  type LiveActivitySseEvent,
   type RunDetail,
   type UpdateRoleProfileResponse,
 } from '@whiteboard/protocol';
@@ -47,6 +49,7 @@ interface ParsedSseFrame {
 
 class SseTestClient {
   readonly syncs: Array<{ revision: number; after: number }> = [];
+  readonly activities: Array<{ type: string; roleId: string; afterSync: boolean }> = [];
   private readonly req: http.ClientRequest;
   private readonly events: ParsedSseFrame[] = [];
   private readonly waiters: Array<() => void> = [];
@@ -106,6 +109,10 @@ class SseTestClient {
       if (lines.includes('event: synced')) {
         const { revision } = JSON.parse(dataLines.join('\n')) as { revision: number };
         this.syncs.push({ revision, after: this.events.length });
+      } else if (lines.includes('event: live_activity')) {
+        const event = JSON.parse(dataLines.join('\n')) as LiveActivitySseEvent;
+        const { roleId } = event.type === 'clear' ? event : event.activity;
+        this.activities.push({ type: event.type, roleId, afterSync: this.syncs.length > 0 });
       } else {
         const parsed = JSON.parse(dataLines.join('\n')) as BoardDeltaEvent;
         this.events.push({ id, event: parsed });
@@ -191,7 +198,21 @@ async function fetchJson<T>(
   return { status: res.status, data, headers: res.headers };
 }
 
-test('1. HTTP API endpoints, CORS, static UI, and Demo Director actions', async () => {
+test('HTTP rejects malformed and oversized bodies with JSON errors before creating a run', async t => {
+  const engine = new BoardEngine({ dbPath: ':memory:', transport: null, offeredProjects: [] });
+  const server = createHttpServer(engine, { port: 0 });
+  t.after(async () => { await server.close(); engine.close(); });
+  const { url } = await server.listen();
+  const oversized = JSON.stringify({ requirement: '界'.repeat(700_000) });
+  for (const [body, expected] of [['{', 400], ['[]', 400], ['null', 400], [oversized, 413]] as const) {
+    const { status, data } = await fetchJson<{ code: string }>(url + '/api/runs', { method: 'POST', body });
+    assert.equal(status, expected);
+    assert.equal(data.code, 'INVALID_ARGUMENT');
+  }
+  assert.equal(engine.store.countRuns(), 0);
+});
+
+test('HTTP API endpoints, CORS, static UI, and Demo Director actions', async () => {
   const started = await startWhiteboardServer({
     dbPath: ':memory:',
     host: '127.0.0.1',
@@ -505,6 +526,35 @@ test('a future or malformed SSE cursor resets only its own connection and resume
   }
 });
 
+test('SSE drains large replay frames in order before the initial live activity snapshot', async t => {
+  const engine = new BoardEngine({ dbPath: ':memory:', transport: null, offeredProjects: [] });
+  const liveActivity = new LiveActivityHub({ throttleMs: 0 });
+  const server = createHttpServer(engine, { port: 0, liveActivity, ssePageSize: 2 });
+  const since = engine.getLatestChangeRevision();
+  const workspaces = [{ projectId: 'test', name: 'x'.repeat(128 * 1024), workspaceCwd: os.tmpdir() }];
+  for (let i = 0; i < 3; i++) {
+    engine.store.appendChange(null, { type: 'WorkspacesUpdated', workspaces,
+      globalRevision: engine.getGlobalRevision(), timestampMs: i }, i);
+  }
+  liveActivity.beginTurn('run', 'backend', os.tmpdir());
+  liveActivity.beginTurn('run', 'frontend', os.tmpdir());
+  // The first replay frame exceeds the socket high water mark. Change activity before drain.
+  server.server.once('request', () => {
+    liveActivity.markThinking('run', 'frontend', 'Finishing');
+    liveActivity.clear('run', 'frontend');
+  });
+  const { url } = await server.listen();
+  const client = new SseTestClient(url + '/events?since=' + since);
+  t.after(async () => { client.close(); await server.close(); liveActivity.close(); engine.close(); });
+  await client.waitFor(() => client.activities.length >= 2);
+  assert.deepEqual(client.received.map(event => event.id), [1, 2, 3].map(i => String(since + i)));
+  assert.deepEqual(client.syncs, [{ revision: since + 3, after: 3 }]);
+  assert.deepEqual(client.activities.toSorted((a, b) => a.roleId.localeCompare(b.roleId)), [
+    { type: 'upsert', roleId: 'backend', afterSync: true },
+    { type: 'clear', roleId: 'frontend', afterSync: true },
+  ]);
+});
+
 test('SSE sends synced once before live events when the replay target is deleted between pages', async t => {
   for (const liveAlreadyQueued of [false, true]) {
     await t.test(liveAlreadyQueued ? 'page crosses the deleted target' : 'history query returns empty', async t => {
@@ -566,12 +616,17 @@ test('MCP validates file references and preserves idempotent replays', async () 
     assert.equal(created.isError, false);
     const runId = created.structuredContent.run.runId as string;
     const uploaded = await storeUpload(dir, runId, 'file', 'uploaded.txt', 'application/octet-stream', Buffer.from('uploaded'));
-    const post = { runId, text: '', callId: 'file-post', attachments: [uploaded] };
-    assert.equal(call('board_post', post).structuredContent.posted, true);
+    const post = { text: '', callId: 'file-post', attachments: [uploaded] };
+    const first = call('board_post', post).structuredContent;
+    assert.equal(first.posted, true);
+    assert.equal(first.post.runId, runId);
     const wrongRun = { ...uploaded, relPath: `.whiteboard/attachments/run_aaaaaaaaaaaa/${uploaded.id}` };
     assert.equal(call('board_post', { runId, text: 'bad', attachments: [wrongRun] }).structuredContent.code, 'INVALID_ARGUMENT');
     assert.equal(call('board_start_run', { ...start, callId: 'inbox-start', attachments: [{ ...uploaded, relPath: `.whiteboard/attachments/_inbox/${uploaded.id}` }] }).structuredContent.code, 'INVALID_ARGUMENT');
     assert.equal(call('board_post', { text: 'snippet', attachments: [{ id: 's', kind: 'snippet', label: 's', content: 'plain text' }] }).structuredContent.posted, true);
+    const second = call('board_start_run', { ...start, project: dir, callId: 'files-start-2' });
+    assert.notEqual(second.structuredContent.run.runId, runId);
+    assert.equal(call('board_post', { ...post, callId: 'new-file-post' }).structuredContent.code, 'AMBIGUOUS_RUN');
     fs.unlinkSync(path.join(dir, 'local.txt'));
     fs.unlinkSync(path.join(dir, uploaded.relPath!));
     assert.equal(call('board_start_run', start).structuredContent.idempotentReplay, true);

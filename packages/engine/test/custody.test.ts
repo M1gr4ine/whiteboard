@@ -224,6 +224,26 @@ test('undoRetract refuses to resurrect an already expired post', t => {
   assert.equal(engine.store.getPost(run.runId, posted.post.seq)?.status, 'retracted');
 });
 
+test('undo respects the stage epoch of a stage-scoped post', t => {
+  const engine = new BoardEngine({ now: () => 10_000 });
+  installLegacyPresets(engine);
+  t.after(() => engine.close());
+  const { run } = engine.startRun({ title: 'stage undo', requirement: 'check expiry', presetId: 'quick-fix' });
+
+  const sameStage = engine.post({ runId: run.runId, text: 'same stage', expireAfterCurrentStage: true });
+  assert.ok(sameStage.posted);
+  assert.equal(engine.retract({ runId: run.runId, seq: sameStage.post.seq }).ok, true);
+  assert.equal(engine.undoRetract({ runId: run.runId, seq: sameStage.post.seq }).ok, true);
+
+  const expired = engine.post({ runId: run.runId, text: 'previous stage', expireAfterCurrentStage: true });
+  assert.ok(expired.posted);
+  assert.equal(engine.retract({ runId: run.runId, seq: expired.post.seq }).ok, true);
+  engine.store.withWriteTransaction(() => engine.store.updateRun(run.runId, { stageEpoch: run.stageEpoch + 1 }));
+  const undo = engine.undoRetract({ runId: run.runId, seq: expired.post.seq });
+  assert.ok(!undo.ok && undo.code === 'UNDO_WINDOW_EXPIRED');
+  assert.equal(engine.store.getPost(run.runId, expired.post.seq)?.status, 'retracted');
+});
+
 test('custom role CRUD, avatar validation, builtin delete guard, and legacy DB column upgrade', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whiteboard-roles-'));
   const dbPath = path.join(tmpDir, 'legacy.sqlite');

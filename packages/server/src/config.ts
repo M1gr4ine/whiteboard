@@ -2,16 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { CallerContext, ClientKind, OfferedProject } from '@whiteboard/protocol';
-
-const VALID_CLIENTS = new Set<ClientKind>([
-  'claude',
-  'codex',
-  'antigravity',
-  'deepseek',
-  'pi',
-  'opencode',
-]);
+import { CLIENT_KINDS, type CallerContext, type ClientKind, type OfferedProject } from '@whiteboard/protocol';
 
 export interface ServerConfig {
   host: string;
@@ -23,7 +14,7 @@ export interface ServerConfig {
   walPollIntervalMs: number;
 }
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const MODULE_DIR = import.meta.dirname;
 
 export function findWorkspaceRoot(startDir: string = MODULE_DIR): string {
   const candidates = [path.resolve(startDir), path.resolve(process.cwd())];
@@ -75,18 +66,9 @@ export function resolveEmbedHtmlPath(): string {
 }
 
 export function resolveDbPath(overridePath?: string): string {
-  const workspaceRoot = resolveWorkspaceRoot();
-  const configured = overridePath ?? process.env.WHITEBOARD_DB_PATH;
-  if (configured && configured.trim().length > 0) {
-    const trimmed = configured.trim();
-    if (trimmed === ':memory:') {
-      return trimmed;
-    }
-    return path.isAbsolute(trimmed)
-      ? path.resolve(trimmed)
-      : path.resolve(workspaceRoot, trimmed);
-  }
-  return path.resolve(workspaceRoot, '.whiteboard', 'whiteboard.sqlite');
+  const configured = (overridePath ?? process.env.WHITEBOARD_DB_PATH)?.trim();
+  if (configured === ':memory:') return configured;
+  return path.resolve(resolveWorkspaceRoot(), configured || '.whiteboard/whiteboard.sqlite');
 }
 
 export function isExecutedDirectly(metaUrl: string): boolean {
@@ -110,13 +92,8 @@ export function isExecutedDirectly(metaUrl: string): boolean {
 
 export function resolveDefaultWebDistDir(): string {
   const workspaceRoot = resolveWorkspaceRoot();
-  const envDir = process.env.WHITEBOARD_WEB_DIST;
-  if (envDir && envDir.trim().length > 0) {
-    const trimmed = envDir.trim();
-    return path.isAbsolute(trimmed)
-      ? path.resolve(trimmed)
-      : path.resolve(workspaceRoot, trimmed);
-  }
+  const envDir = process.env.WHITEBOARD_WEB_DIST?.trim();
+  if (envDir) return path.resolve(workspaceRoot, envDir);
 
   const siblingDist = path.resolve(MODULE_DIR, '../../web/dist');
   if (fs.existsSync(path.join(siblingDist, 'index.html'))) {
@@ -127,11 +104,9 @@ export function resolveDefaultWebDistDir(): string {
 }
 
 export function parseClientKind(raw: unknown): ClientKind | undefined {
-  if (typeof raw !== 'string') {
-    return undefined;
-  }
-  const normalized = raw.trim().toLowerCase() as ClientKind;
-  return VALID_CLIENTS.has(normalized) ? normalized : undefined;
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  return CLIENT_KINDS.find(client => client === normalized);
 }
 
 export function resolveMcpCallerFromEnv(
@@ -181,7 +156,7 @@ export function resolveLocalOfferedProjects(): OfferedProject[] {
 
   addIfExists(root);
   const parent = path.dirname(root);
-  if (parent && parent !== root) {
+  if (parent !== root) {
     addIfExists(path.join(parent, 'agent-hud-open'));
   }
 
@@ -195,12 +170,7 @@ export function resolveServerConfig(
 ): ServerConfig {
   const rawPort = process.env.WHITEBOARD_PORT ?? process.env.PORT ?? '4318';
   const parsedPort = Number.parseInt(rawPort, 10);
-  const port =
-    overrides.port !== undefined
-      ? overrides.port
-      : Number.isFinite(parsedPort) && parsedPort >= 0
-        ? parsedPort
-        : 4318;
+  const port = overrides.port ?? (Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 4318);
 
   return {
     host: overrides.host ?? process.env.WHITEBOARD_HOST ?? '127.0.0.1',

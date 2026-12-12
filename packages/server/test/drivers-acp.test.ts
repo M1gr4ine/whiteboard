@@ -119,7 +119,7 @@ test('ACP selects model-specific effort and gates image blocks before dispatch',
 import { createInterface } from 'node:readline';
 let model = 'a', effort = 'low';
 const counts = {};
-const opts = () => [{id:'model',category:'model',currentValue:model,options:[{value:'a'},{value:'b'}]}, {id:'reasoning_effort',category:'thought_level',currentValue:effort,options:(model === 'a' ? ['low','high'] : ['medium']).map(value => ({value,name:value}))}];
+const opts = () => [{id:'model',category:'model',currentValue:model,options:[{value:'a'},{value:'b'}]}, {id:'reasoning_effort',category:'thought_level',currentValue:effort,options:[{value:model === 'a' ? 'low' : 'medium',name:'default'},{group:'extra',options:model === 'a' ? [{value:'high',name:'High'}] : []}]}];
 const send = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\\n');
 createInterface({input:process.stdin}).on('line', line => {
  const m=JSON.parse(line); if (m.id === undefined) return;

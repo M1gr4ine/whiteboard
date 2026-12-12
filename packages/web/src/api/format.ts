@@ -5,7 +5,6 @@ import type {
   ReasoningEffort,
   ReasoningEffortOption,
   RoleProfile,
-  RunStatus,
 } from '@whiteboard/protocol';
 
 export interface ClientVisualMeta {
@@ -61,8 +60,8 @@ export const CLIENT_META: Record<ClientKind, ClientVisualMeta> = {
   },
 };
 
-export function getClientMeta(client: ClientKind): ClientVisualMeta {
-  return CLIENT_META[client] ?? CLIENT_META.antigravity;
+export function getClientMeta(client: string): ClientVisualMeta {
+  return Object.hasOwn(CLIENT_META, client) ? CLIENT_META[client as ClientKind] : CLIENT_META.antigravity;
 }
 
 const ROLE_SHORT_NAMES: Record<string, string> = {
@@ -168,21 +167,6 @@ export function formatRelativeTime(timestampMs: number, nowMs = Date.now()): str
   if (diffHr < 24) return `${diffHr}小时前`;
   const diffDay = Math.floor(diffHr / 24);
   return `${diffDay}天前`;
-}
-
-export function formatStatusLabel(status: RunStatus): string {
-  switch (status) {
-    case 'running':
-      return '进行中';
-    case 'waiting_decision':
-      return '待确认';
-    case 'paused':
-      return '已暂停';
-    case 'completed':
-      return '已完成';
-    case 'archived':
-      return '已归档';
-  }
 }
 
 export function getEffectiveModelLabel(

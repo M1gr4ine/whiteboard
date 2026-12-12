@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import {
+  CLIENT_KINDS,
   DEFAULT_OFFERED_PROJECTS,
   DEFAULT_PROVIDER_CAPABILITIES,
   DEFAULT_UNDO_WINDOW_MS,
@@ -117,6 +118,7 @@ import {
   formatTombstone,
   getPulledByTargetRoleIds,
   hasMemberPulledSeq,
+  isPostExpired,
   isRelevantPostForRole,
   mergePointPulledSeqs,
 } from './timeliness.js';
@@ -327,14 +329,6 @@ function mintPullAckToken(): string {
   return `ack_${crypto.randomBytes(12).toString('hex')}`;
 }
 
-const VALID_ROLE_CLIENTS = new Set<ClientKind>([
-  'claude',
-  'codex',
-  'antigravity',
-  'deepseek',
-  'pi',
-  'opencode',
-]);
 const RESERVED_ROLE_IDS = new Set(['user', 'system', 'all']);
 const MAX_AVATAR_URL_CHARS = 512_000;
 const VALID_AVATAR_DATA_URL_REGEX =
@@ -720,8 +714,8 @@ export class BoardEngine {
   /* ------------------------------------------------------------------------ */
 
   lookupStartRunIdempotency(req: BoardStartRunRequest, caller?: CallerContext): BoardStartRunResponse | null {
-    if (!req.callId) return null;
     validateStartRun(req);
+    if (!req.callId) return null;
     const result = this.store.lookupIdempotentResponse<BoardStartRunResponse>(req.callId,
       resolvePrincipal(caller, req.bindCallerAs ?? undefined), 'board_start_run', startRunParamsHash(req));
     if (result.status === 'conflict') throw new BoardEngineError('IDEMPOTENCY_CONFLICT', result.message, { callId: req.callId });
@@ -1308,13 +1302,19 @@ export class BoardEngine {
     return lookup.status === 'hit' ? { ...lookup.response, idempotentReplay: true } as BoardPostResponse : null;
   }
 
-  lookupPostIdempotency(req: BoardPostRequest, caller?: CallerContext): BoardPostResponse | null {
+  /** Check authorship and replay before a transport reads files outside SQLite. */
+  preparePost(req: BoardPostRequest, caller?: CallerContext): { run: BoardRun; replay: BoardPostResponse | null } {
     validatePost(req);
     const principal = resolvePrincipal(caller, req.asRoleId);
     const runId = this.resolveMutationRun(req, caller, principal, 'board_post');
-    this.requireRun(runId);
+    const run = this.requireRun(runId);
     this.resolveCallerRoleId(req.asRoleId, caller, this.store.listMembers(runId));
-    return this.lookupPostReceipt(req, principal, postParamsHash(req, runId));
+    const replay = this.lookupPostReceipt(req, principal, postParamsHash(req, runId));
+    return { run, replay };
+  }
+
+  lookupPostIdempotency(req: BoardPostRequest, caller?: CallerContext): BoardPostResponse | null {
+    return this.preparePost(req, caller).replay;
   }
 
   editSwarmPlan(runId: string, edit: SwarmPlanEdit, callId: string): BoardPostResponse {
@@ -1741,7 +1741,6 @@ export class BoardEngine {
       if (supersedesSeq === null) {
         analysis.bySeq.set(seq, storedPost);
         analysis.leafBySeq.set(seq, storedPost);
-        analysis.leafByRootSeq.set(seq, storedPost);
       }
       const createdPost = enrichPostForView(
         analysisAfter.bySeq.get(seq)!,
@@ -2769,15 +2768,7 @@ export class BoardEngine {
           };
         }
 
-        const isExpired =
-          (post.expiresAtMs !== null && post.expiresAtMs <= nowMs) ||
-          (post.expireAfterStageId !== null &&
-            (run.status === 'completed' ||
-              run.status === 'archived' ||
-              (post.expireAfterStageEpoch !== undefined &&
-                post.expireAfterStageEpoch !== null &&
-                run.stageEpoch > post.expireAfterStageEpoch)));
-        if (isExpired) {
+        if (isPostExpired(post, run, nowMs)) {
           return {
             ok: false,
             code: 'UNDO_WINDOW_EXPIRED',
@@ -3468,7 +3459,7 @@ export class BoardEngine {
     if (typeof req.responsibilities !== 'string' || !req.responsibilities.trim()) {
       throw new BoardEngineError('INVALID_ARGUMENT', 'responsibilities is required');
     }
-    if (!VALID_ROLE_CLIENTS.has(req.client)) {
+    if (!CLIENT_KINDS.includes(req.client)) {
       throw new BoardEngineError('INVALID_ARGUMENT', `Invalid client: ${String(req.client)}`);
     }
     if (req.kind !== undefined && req.kind !== 'role' && req.kind !== 'capability') {
@@ -3534,7 +3525,7 @@ export class BoardEngine {
         'responsibilities must be a non-empty string',
       );
     }
-    if (req.client !== undefined && !VALID_ROLE_CLIENTS.has(req.client)) {
+    if (req.client !== undefined && !CLIENT_KINDS.includes(req.client)) {
       throw new BoardEngineError('INVALID_ARGUMENT', `Invalid client: ${String(req.client)}`);
     }
     const avatarPatch =
@@ -3827,6 +3818,10 @@ export class BoardEngine {
 
     const enrolledSet = new Set(members.map((m) => m.roleId));
     const hasBroadcast = mentions.some((m) => m === 'at-all' || m === '@all');
+    const mentionedRoles = [...new Set(
+      mentions.filter(m => m.startsWith('@')).map(m => m.slice(1).toLowerCase())
+        .filter(role => role !== authorRole && enrolledSet.has(role)),
+    )];
 
     // Swarm mode: all enrolled pool members are unlocked from turn 1; coordinator dynamically dispatches via @mentions
     // and workers auto-return to coordinator when posting without explicit peer mentions.
@@ -3853,14 +3848,6 @@ export class BoardEngine {
           .filter((m) => m.roleId !== authorRole)
           .map((m) => m.roleId);
       }
-      const mentionedRoles = Array.from(
-        new Set(
-          mentions
-            .filter((m) => m.startsWith('@'))
-            .map((m) => m.slice(1).toLowerCase())
-            .filter((r) => r !== authorRole && enrolledSet.has(r)),
-        ),
-      );
       if (mentionedRoles.length > 0 || params.explicitMentions || mentions.includes('@user')) {
         return mentionedRoles;
       }
@@ -3910,22 +3897,9 @@ export class BoardEngine {
         .map((m) => m.roleId);
     }
 
-    const mentionedRoles = Array.from(
-      new Set(
-        mentions
-          .filter((m) => m.startsWith('@'))
-          .map((m) => m.slice(1).toLowerCase())
-          .filter(
-            (r) =>
-              r !== authorRole &&
-              enrolledSet.has(r) &&
-              unlockedRoleSet.has(r),
-          ),
-      ),
-    );
-
-    if (mentionedRoles.length > 0 || params.explicitMentions || mentions.includes('@user')) {
-      return mentionedRoles;
+    const unlockedMentions = mentionedRoles.filter(role => unlockedRoleSet.has(role));
+    if (unlockedMentions.length > 0 || params.explicitMentions || mentions.includes('@user')) {
+      return unlockedMentions;
     }
 
     if (replyToAuthorRole && replyToAuthorRole !== authorRole && enrolledSet.has(replyToAuthorRole) && unlockedRoleSet.has(replyToAuthorRole)) return [replyToAuthorRole];

@@ -74,6 +74,12 @@ const modelOption = (state: ModelState) => state.configOptions?.find(option => o
 const reasoningOption = (state: ModelState) => state.configOptions?.find(option => option.category === 'thought_level' || option.id === 'reasoning_effort' || option.id === 'effort');
 const currentModel = (state: ModelState) => modelOption(state)?.currentValue ?? state.models?.currentModelId ?? null;
 
+function optionChoices(option?: NonNullable<ModelState['configOptions']>[number]) {
+  return option?.options?.flatMap(item => item.value !== undefined
+    ? [{ value: item.value, name: item.name, description: item.description }]
+    : item.options ?? []) ?? [];
+}
+
 const DANGEROUS_SHELL_PATTERNS: RegExp[] = [
   // Mutating or destructive git operations (commits, pushes, resets, clean, rebase, config/remote edits, branch/tag/stash deletion)
   /\bgit(?:\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)|--git-dir(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)|--work-tree(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)|-c\s+(?:"[^"]+"|'[^']+'|\S+)))*\s+(?:push|reset|clean|rebase|commit|merge|cherry-pick|revert|am|apply|checkout\s+(?:--|-f\b|--force\b|\.(?:\s|$))|switch\s+(?:-f\b|--force\b|--discard-changes\b)|restore|remote|config|filter-branch|filter-repo|gc|prune|reflog\s+(?:expire|delete)|branch\s+-(?:D|d|f|m|M)|tag\s+-d|stash\s+(?:drop|clear))\b/i,
@@ -320,7 +326,7 @@ export class AcpDriver implements AgentDriver {
       availabilityReason,
       models: this.models.map(id => {
         const option = this.modelEfforts.get(id);
-        const values = option?.options?.flatMap(item => item.value !== undefined ? [{ value: item.value, name: item.name, description: item.description }] : item.options ?? []).filter(item => item.value) ?? [];
+        const values = optionChoices(option).filter(item => item.value);
         return { id, label: id, client: this.client, isDefault: id === this.defaultModel,
           supportedReasoningEfforts: values.map(item => ({ id: item.value, label: item.name ?? item.value, description: item.description })),
           defaultReasoningEffort: option?.currentValue || null };
@@ -355,7 +361,7 @@ export class AcpDriver implements AgentDriver {
   private async enableNativeAutoMode(sessionId: string, state: ModelState): Promise<boolean> {
     const modeOption = state.configOptions?.find(option => option.category === 'mode' || option.id === 'mode');
     if (modeOption) {
-      const values = modeOption.options?.flatMap(item => item.value !== undefined ? [item.value] : item.options?.map(child => child.value) ?? []) ?? [];
+      const values = optionChoices(modeOption).map(item => item.value);
       if (values.includes('auto')) {
         if (modeOption.currentValue === 'auto') return true;
         try {
@@ -444,7 +450,7 @@ export class AcpDriver implements AgentDriver {
       if (requestedModel && requestedModel !== session.model) await this.setModel(request.sessionId, requestedModel);
       if (!requestedModel && session.model) throw new Error('ACP did not advertise a default model to restore');
       const option = session.reasoningOption;
-      const values = option?.options?.flatMap(item => item.value !== undefined ? [item.value] : item.options?.map(child => child.value) ?? []) ?? [];
+      const values = optionChoices(option).map(item => item.value);
       const effort = selectReasoningEffort(request.reasoningEffort, values);
       const desired = effort ?? session.defaultReasoning;
       if (option && desired !== undefined && desired !== option.currentValue) {

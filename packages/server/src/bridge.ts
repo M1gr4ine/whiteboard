@@ -1,14 +1,17 @@
-import fs from 'node:fs';
-import type { SwarmPlanEdit } from '@whiteboard/protocol';
-import { historyWindow } from './history.js';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import { BoardEngineError, isPostAddressedToRole, type BoardEngine } from '@whiteboard/engine';
-import { resolveSwarmStyle, type BoardRunMember, type BoardStartRunRequest, type CallerContext, type McpToolName, type MemberModelSource, type RecoverRunResponse, type SessionRunState, type WorkflowPreset } from '@whiteboard/protocol';
+import { BoardEngineError, isPostAddressedToRole, resolveSwarmCoordinatorRoleId, type BoardEngine } from '@whiteboard/engine';
+import {
+  isMemberModelSource, resolveSwarmStyle, SESSION_RUN_STATES,
+  type BoardRunMember, type BoardStartRunRequest, type CallerContext, type McpToolName,
+  type RecoverRunResponse, type SwarmPlanEdit,
+} from '@whiteboard/protocol';
 import { previewBoardAttachment } from './attachments.js';
 import { normalizedPath, parseClientKind } from './config.js';
 import type { LiveActivityHub } from './drivers/live-activity.js';
-import { WhiteboardMcpServer } from './mcp.js';
+import { historyWindow } from './history.js';
+import { MCP_IDENTITY_KEYS, WhiteboardMcpServer } from './mcp.js';
 
 type Body = Record<string, unknown>;
 function invalid(message: string): never { throw new BoardEngineError('INVALID_ARGUMENT', message); }
@@ -24,20 +27,10 @@ function optionalText(body: Body, key: string) {
   return value == null || typeof value === 'string' ? value : invalid('Invalid ' + key);
 }
 
-const modelSources: MemberModelSource[] = ['explicit', 'host_hook', 'host_transcript', 'host_auto', 'host_unreported'];
-const sessionStates: SessionRunState[] = ['idle', 'working', 'offline', 'unverified'];
 const methods = new Map<string, McpToolName>([['read', 'board_read'], ['post', 'board_post'], ['edit', 'board_edit'],
   ['askUser', 'board_ask_user'], ['retract', 'board_retract']]);
 
-function coordinatorForPreset(preset: WorkflowPreset, members?: BoardRunMember[]): string | null {
-  if (preset.mode !== 'swarm') return null;
-  const enrolled = members ? new Set(members.map(member => member.roleId)) : null;
-  if (preset.coordinatorRoleId && (!enrolled || enrolled.has(preset.coordinatorRoleId))) return preset.coordinatorRoleId;
-  return preset.stages[0]?.roleIds.find(roleId => !enrolled || enrolled.has(roleId)) ?? members?.[0]?.roleId ?? preset.coordinatorRoleId ?? null;
-}
-
 export class LocalBridge {
-  private readonly sessions = new Map<string, WhiteboardMcpServer>();
   constructor(private readonly engine: BoardEngine, private readonly syncMirror: (id: string) => Promise<string>,
     private readonly stop?: (id: string) => void | Promise<void>, private readonly recover?: (id: string) => RecoverRunResponse,
     private readonly liveActivity?: LiveActivityHub) {}
@@ -53,25 +46,26 @@ export class LocalBridge {
     const runId = optionalText(body, 'runId');
     if (action === 'rpc' && !runId) invalid('Expected a bound runId');
     const findBinding = (targetRunId = runId) => {
-      const candidates = targetRunId ? this.engine.store.listMembers(targetRunId) : this.engine.store.findActiveMembersByParticipant(participantKey);
+      const members = targetRunId ? this.engine.store.listMembers(targetRunId) : undefined;
+      const candidates = members ?? this.engine.store.findActiveMembersByParticipant(participantKey);
       const matches = candidates.filter(m => {
         if (m.participantKey !== participantKey || m.executionMode !== 'external' ||
             (workspaceKey && normalizedPath(m.workspaceCwd) !== workspaceKey)) return false;
         const snapshot = this.engine.store.getRunPreset(m.runId);
-        return snapshot?.mode === 'swarm' && m.roleId === coordinatorForPreset(snapshot, this.engine.store.listMembers(m.runId));
+        return snapshot && m.roleId === resolveSwarmCoordinatorRoleId(snapshot, members ?? this.engine.store.listMembers(m.runId));
       });
       if (!targetRunId && matches.length > 1) invalid('当前会话有多个 Swarm 任务，请指定已绑定的 runId。');
       return matches[0];
     };
     if (action === 'attach' || action === 'state') {
       const model = optionalText(body, 'model');
-      const source = optionalText(body, 'modelSource') as MemberModelSource | null | undefined;
-      if (source != null && !modelSources.includes(source)) invalid('Invalid modelSource');
+      const source = body.modelSource;
+      if (source != null && !isMemberModelSource(source)) invalid('Invalid modelSource');
       const effort = optionalText(body, 'reasoningEffort');
-      const state = optionalText(body, 'sessionState') as SessionRunState | null | undefined;
-      if (state != null && !sessionStates.includes(state)) invalid('Invalid sessionState');
+      const sessionState = SESSION_RUN_STATES.find(state => state === body.sessionState);
+      if (body.sessionState != null && !sessionState) invalid('Invalid sessionState');
       const modelSource = source ?? (model === undefined ? undefined : model ? 'explicit' : 'host_unreported');
-      const patch = { model, modelSource, reasoningEffort: effort, sessionState: state ?? undefined, activitySummary: optionalText(body, 'activitySummary') };
+      const patch = { model, modelSource, reasoningEffort: effort, sessionState, activitySummary: optionalText(body, 'activitySummary') };
       if (action === 'state') {
         const member = findBinding();
         return member ? { updated: this.engine.updateExternalMemberState(member.runId, member.roleId, patch), runId: member.runId } : { updated: false };
@@ -103,10 +97,10 @@ export class LocalBridge {
           if (savedRun) throw new BoardEngineError('IDEMPOTENCY_CONFLICT', '调用记录使用了不同的 Swarm 编排。');
           invalid('当前会话已绑定其他编排；请使用 forceNew 创建新任务。');
         }
-        const coordinator = coordinatorForPreset(preset, member ? this.engine.store.listMembers(member.runId) : undefined);
+        const coordinator = member?.roleId ?? resolveSwarmCoordinatorRoleId(preset);
         if (!coordinator) invalid('Swarm 预设没有可用的协调人。');
         const req: BoardStartRunRequest = { presetId: preset.presetId, project, title, requirement,
-          bindCallerAs: coordinator, bindCallerExecutionMode: 'external', bindCallerModelSource: source ?? (model ? 'explicit' : 'host_unreported'),
+          bindCallerAs: coordinator, bindCallerExecutionMode: 'external', bindCallerModelSource: modelSource ?? 'host_unreported',
           rolesOverride: { [coordinator]: { enabled: true, client, model, reasoningEffort: effort } }, originSurface: `plugin:${client}` };
         const paramsHash = createHash('sha256').update(JSON.stringify([req, forceNew])).digest('hex');
         if (callId) {
@@ -137,41 +131,43 @@ export class LocalBridge {
       if (action === 'pending') return { attached: false, unreadCount: 0, unreadSummaries: [], workingRoles: [], activeDecisions: [] };
       throw new BoardEngineError('NOT_AUTHOR', 'This session is not bound to the requested run');
     }
-    if (action === 'pending' || (action === 'rpc' && body.method === 'status')) {
-      return this.engine.store.withReadTransaction(() => {
-        const detail = this.engine.getRunDetail(member.runId)!;
-        const current = detail.members.find(m => m.roleId === member.roleId)!;
-        const authors = new Map(detail.posts.map(p => [p.seq, p.authorRole]));
-        const roles = new Set(detail.members.map(m => m.roleId));
-        const templateByRoleId = new Map(detail.members.map(m => [m.roleId, m.templateRoleId ?? null]));
-        const swarmStyle = resolveSwarmStyle(detail.preset);
-        const notices = this.engine.store.db.prepare(`SELECT target_seq FROM board_doorbell_outbox
-          WHERE run_id=? AND role_id=? AND status='awaiting_external'`).all(member.runId, member.roleId);
-        const targets = new Set(notices.map(row => Number(row.target_seq)));
-        const candidates = detail.posts.filter(p => p.seq > current.lastPulledSeq && !current.pointPulledSeqs.includes(p.seq) &&
-          !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited') &&
-          (targets.has(p.seq) || isPostAddressedToRole(p, member.roleId, detail.preset.coordinatorRoleId,
-            p.replyToSeq == null ? null : authors.get(p.replyToSeq), roles,
-            templateByRoleId.get(p.authorRole) ?? null, swarmStyle)));
-        const held = new Set(action === 'pending'
-          ? this.engine.store.heldCompletionSeqs(member.runId, member.roleId, candidates.map(p => p.seq), this.engine.getNowMs())
-          : []);
-        const unread = candidates.filter(p => !held.has(p.seq));
-        return { attached: true, runId: member.runId, runStatus: detail.run.status, stageEpoch: detail.run.stageEpoch,
-          unreadCount: unread.length, unreadSummaries: unread.slice(0, 12).map(p => ({ seq: p.seq, summary: (p.summary || p.body).slice(0, 280) })),
-          workingRoles: detail.members.filter(m => m.sessionState === 'working').map(m => m.roleId), activeDecisions: detail.activeDecisions };
-      });
-    }
-    const tool = methods.get(String(body.method));
-    if (action !== 'rpc' || !tool || !runId) invalid('Expected a bound run and supported RPC method');
-    let session = this.sessions.get(participantKey);
-    if (!session) {
-      session = new WhiteboardMcpServer(this.engine, { defaultCaller: caller });
-      this.sessions.set(participantKey, session);
-    }
-    const params: Body = { ...object(body.params), runId };
-    for (const key of ['participantKey','participant_key','asRoleId','as_role_id','roleId','role_id','caller','callerId','caller_id']) delete params[key];
-    return session.dispatchTool(tool, params);
+    if (action === 'pending') return this.status(member, 'pending');
+    if (action === 'rpc' && body.method === 'status') return this.status(member, 'status');
+
+    const tool = typeof body.method === 'string' && methods.get(body.method);
+    if (action !== 'rpc' || !tool) invalid('Expected a bound run and supported RPC method');
+    const params: Body = { ...object(body.params), runId: member.runId };
+    for (const key of MCP_IDENTITY_KEYS) delete params[key];
+    return new WhiteboardMcpServer(this.engine, { defaultCaller: caller }).dispatchTool(tool, params);
+  }
+
+  private status(member: BoardRunMember, action: 'pending' | 'status') {
+    return this.engine.store.withReadTransaction(() => {
+      const detail = this.engine.getRunDetail(member.runId)!;
+      const current = detail.members.find(m => m.roleId === member.roleId)!;
+      const pointReads = new Set(current.pointPulledSeqs);
+      const authors = new Map(detail.posts.map(p => [p.seq, p.authorRole]));
+      const roles = new Set(detail.members.map(m => m.roleId));
+      const templateByRoleId = new Map(detail.members.map(m => [m.roleId, m.templateRoleId ?? null]));
+      const swarmStyle = resolveSwarmStyle(detail.preset);
+      const notices = this.engine.store.prepare(`SELECT target_seq FROM board_doorbell_outbox
+        WHERE run_id=? AND role_id=? AND status='awaiting_external'`).all(member.runId, member.roleId);
+      const targets = new Set(notices.map(row => Number(row.target_seq)));
+      const candidates = detail.posts.filter(p => p.seq > current.lastPulledSeq && !pointReads.has(p.seq) &&
+        !p.isDeadChain && p.supersededBySeq === null && (p.status === 'active' || p.status === 'edited') &&
+        (targets.has(p.seq) || isPostAddressedToRole(p, member.roleId, detail.preset.coordinatorRoleId,
+          p.replyToSeq == null ? null : authors.get(p.replyToSeq), roles,
+          templateByRoleId.get(p.authorRole) ?? null, swarmStyle)));
+      // Hook wakeups respect waitFor. An explicit status request can inspect the whole wave.
+      let unread = candidates;
+      if (action === 'pending' && candidates.length) {
+        const held = new Set(this.engine.store.heldCompletionSeqs(member.runId, member.roleId, candidates.map(p => p.seq), this.engine.getNowMs()));
+        unread = candidates.filter(p => !held.has(p.seq));
+      }
+      return { attached: true, runId: member.runId, runStatus: detail.run.status, stageEpoch: detail.run.stageEpoch,
+        unreadCount: unread.length, unreadSummaries: unread.slice(0, 12).map(p => ({ seq: p.seq, summary: (p.summary || p.body).slice(0, 280) })),
+        workingRoles: detail.members.filter(m => m.sessionState === 'working').map(m => m.roleId), activeDecisions: detail.activeDecisions };
+    });
   }
 
   async ui(body: Body) {

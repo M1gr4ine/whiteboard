@@ -553,7 +553,7 @@ export function EmbeddedBoardView({
                 size={15}
                 activity={coordActivity}
                 light={isLight}
-                reducedMotion={reducedMotion || coordActivity !== 'working'}
+                reducedMotion={reducedMotion}
               />
               <span
                 className="shrink-0 font-medium"

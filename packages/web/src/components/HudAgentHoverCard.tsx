@@ -113,7 +113,7 @@ export function HudAgentHoverCard({
               size={22}
               activity={activity}
               light={isLight}
-              reducedMotion={reducedMotion || activity !== 'working'}
+              reducedMotion={reducedMotion}
             />
           </div>
           <div className="min-w-0">

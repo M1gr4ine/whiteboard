@@ -1,8 +1,3 @@
-/** Keep interacted rows mounted so in-progress edits and decisions retain their state. */
-export function shouldMountRow(enabled: boolean, key: string, visible: ReadonlySet<string>, pinned: ReadonlySet<string>): boolean {
-  return !enabled || visible.has(key) || pinned.has(key);
-}
-
 export function placeholderHeight(heights: ReadonlyMap<string, number>, key: string): number {
   return heights.get(key) ?? 140;
 }

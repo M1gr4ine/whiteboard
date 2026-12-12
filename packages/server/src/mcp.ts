@@ -1,7 +1,9 @@
 import type { Readable, Writable } from 'node:stream';
-import path from 'node:path';
+import { createInterface } from 'node:readline';
 import {
+  isMemberModelSource,
   MCP_TOOL_NAMES,
+  MEMBER_MODEL_SOURCES,
   type BoardAskUserRequest,
   type BoardAttachment,
   type BoardDecisionOption,
@@ -21,7 +23,7 @@ import {
   type RunStatus,
   type StatusTag,
 } from '@whiteboard/protocol';
-import { BoardEngine, BoardEngineError, validateAttachments } from '@whiteboard/engine';
+import { BoardEngine, BoardEngineError, findOfferedProject } from '@whiteboard/engine';
 import { resolveMcpCallerFromEnv } from './config.js';
 import { validateMcpFileAttachments } from './attachments.js';
 
@@ -122,7 +124,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Role ID to bind the calling session as (sets last_pulled_seq = 1), or null.',
         },
         bindCallerExecutionMode: { type: 'string', enum: ['host', 'external'] },
-        bindCallerModelSource: { type: ['string', 'null'], enum: ['explicit', 'host_hook', 'host_transcript', 'host_auto', 'host_unreported', null] },
+        bindCallerModelSource: { type: ['string', 'null'], enum: [...MEMBER_MODEL_SOURCES, null] },
         originSurface: { type: 'string' },
         parentRunId: { type: ['string', 'null'] },
         attachments: { type: 'array', items: { type: 'object' } },
@@ -328,6 +330,10 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
 ] as const;
 
 const TOOL_NAME_SET = new Set<string>(MCP_TOOL_NAMES);
+export const MCP_IDENTITY_KEYS = [
+  'asRoleId', 'as_role_id', 'roleId', 'role_id',
+  'participantKey', 'participant_key', 'caller', 'callerId', 'caller_id',
+] as const;
 
 export interface McpServerOptions {
   defaultCaller?: CallerContext;
@@ -343,11 +349,11 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 function asOptionalString(value: unknown): string | undefined {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
-  }
-  return undefined;
+  return typeof value === 'string' ? value.trim() || undefined : undefined;
+}
+
+function nullableString(value: unknown): string | null | undefined {
+  return value === null ? null : asOptionalString(value);
 }
 
 function asRequiredString(value: unknown, field: string, allowBlank = false): string {
@@ -413,13 +419,31 @@ class McpInvalidParamsError extends BoardEngineError {
   }
 }
 
+function checkFileReferences(cwd: string, items: BoardAttachment[], runId?: string): void {
+  try {
+    validateMcpFileAttachments(cwd, runId, items);
+  } catch (error) {
+    throw new BoardEngineError('INVALID_ARGUMENT', error instanceof Error ? error.message : String(error));
+  }
+}
+
+function toolResult(id: JsonRpcResponse['id'], value: unknown, isError: boolean): JsonRpcResponse {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: {
+      content: [{ type: 'text', text: JSON.stringify(value) }],
+      structuredContent: value,
+      isError,
+    },
+  };
+}
+
 export class WhiteboardMcpServer {
-  private readonly engine: BoardEngine;
   private readonly baseCaller: CallerContext;
   private readonly onError?: (err: unknown) => void;
 
-  constructor(engine: BoardEngine, options: McpServerOptions = {}) {
-    this.engine = engine;
+  constructor(private readonly engine: BoardEngine, options: McpServerOptions = {}) {
     const resolved =
       options.defaultCaller ?? resolveMcpCallerFromEnv(options.env ?? process.env);
     const participantKey = resolved.participantKey?.trim();
@@ -459,11 +483,7 @@ export class WhiteboardMcpServer {
     rawArgs: Record<string, unknown>,
     meta: Record<string, unknown> = {},
   ): unknown {
-    const identityKeys = [
-      'asRoleId', 'as_role_id', 'roleId', 'role_id',
-      'participantKey', 'participant_key', 'caller', 'callerId', 'caller_id',
-    ];
-    if (identityKeys.some((key) => key in rawArgs || key in meta)) {
+    if (MCP_IDENTITY_KEYS.some(key => key in rawArgs || key in meta)) {
       throw new McpInvalidParamsError('Caller identity and role cannot be supplied in tool arguments or metadata');
     }
     const callId = this.resolveCallId(rawArgs, meta);
@@ -483,67 +503,38 @@ export class WhiteboardMcpServer {
         const mode = rawArgs.bindCallerExecutionMode;
         if (mode !== undefined && mode !== 'host' && mode !== 'external') throw new McpInvalidParamsError('Invalid bindCallerExecutionMode');
         const source = rawArgs.bindCallerModelSource;
-        if (source != null && (typeof source !== 'string' || !['explicit','host_hook','host_transcript','host_auto','host_unreported'].includes(source))) {
-          throw new McpInvalidParamsError('Invalid bindCallerModelSource');
-        }
-        const rawBind =
-          rawArgs.bindCallerAs !== undefined
-            ? rawArgs.bindCallerAs
-            : rawArgs.bind_caller_as;
-        const bindCallerAs =
-          rawBind === null ? null : asOptionalString(rawBind);
-
-        const rawParent =
-          rawArgs.parentRunId !== undefined
-            ? rawArgs.parentRunId
-            : rawArgs.parent_run_id;
-        const parentRunId =
-          rawParent === null ? null : asOptionalString(rawParent);
-
-        const defaultSurface: OriginSurface = caller.client
-          ? `mcp:${caller.client}`
-          : 'mcp:antigravity';
+        if (source != null && !isMemberModelSource(source)) throw new McpInvalidParamsError('Invalid bindCallerModelSource');
+        const { bindCallerAs = rawArgs.bind_caller_as, parentRunId = rawArgs.parent_run_id } = rawArgs;
+        const attachments = Array.isArray(rawArgs.attachments) ? rawArgs.attachments as BoardAttachment[] : undefined;
+        const defaultSurface: OriginSurface = `mcp:${caller.client ?? 'antigravity'}`;
 
         const req: BoardStartRunRequest = {
           title: asRequiredString(rawArgs.title, 'title'),
-          requirement: asRequiredString(rawArgs.requirement, 'requirement', Array.isArray(rawArgs.attachments) && rawArgs.attachments.length > 0),
+          requirement: asRequiredString(rawArgs.requirement, 'requirement', !!attachments?.length),
           project: asOptionalString(rawArgs.project),
           presetId: asOptionalString(rawArgs.presetId ?? rawArgs.preset_id),
           rolesOverride:
             (rawArgs.rolesOverride ?? rawArgs.roles_override) as
               | Record<string, RoleOverrideSpec>
               | undefined,
-          bindCallerAs,
+          bindCallerAs: nullableString(bindCallerAs),
           bindCallerExecutionMode: mode,
-          bindCallerModelSource: source as BoardStartRunRequest['bindCallerModelSource'],
+          bindCallerModelSource: source,
           originSurface:
             (asOptionalString(
               rawArgs.originSurface ?? rawArgs.origin_surface,
             ) as OriginSurface | undefined) ?? defaultSurface,
-          parentRunId,
-          attachments: Array.isArray(rawArgs.attachments)
-            ? (rawArgs.attachments as BoardAttachment[])
-            : undefined,
+          parentRunId: nullableString(parentRunId),
+          attachments,
           callId,
         };
-        if (req.attachments?.length) {
+        if (attachments?.length) {
           const replay = this.engine.lookupStartRunIdempotency(req, caller);
           if (replay) return replay;
-          validateAttachments(req.attachments);
-          if (req.attachments.some(item => item.path || item.relPath || item.kind === 'file' || item.kind === 'image')) {
-            const projects = this.engine.store.listWorkspaces();
-            const project = req.project?.trim();
-            const normalize = (value: string) => {
-              const resolved = path.resolve(value);
-              return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-            };
-            const workspace = !project ? projects[0] : projects.find(item =>
-              /[\\/]/.test(project) || /^[a-z]:/i.test(project)
-                ? normalize(item.workspaceCwd) === normalize(project)
-                : item.projectId.toLowerCase() === project.toLowerCase() || item.name.toLowerCase() === project.toLowerCase());
+          if (attachments.some(item => item.path || item.relPath || item.kind === 'file' || item.kind === 'image')) {
+            const workspace = findOfferedProject(req.project, this.engine.store.listWorkspaces());
             if (!workspace) throw new BoardEngineError('INVALID_ARGUMENT', 'File attachments require a registered workspace');
-            try { validateMcpFileAttachments(workspace.workspaceCwd, undefined, req.attachments); }
-            catch (error) { throw new BoardEngineError('INVALID_ARGUMENT', error instanceof Error ? error.message : String(error)); }
+            checkFileReferences(workspace.workspaceCwd, attachments);
           }
         }
         return this.engine.startRun(req, caller);
@@ -574,9 +565,10 @@ export class WhiteboardMcpServer {
       }
 
       case 'board_post': {
+        const attachments = Array.isArray(rawArgs.attachments) ? rawArgs.attachments as BoardAttachment[] : undefined;
         const req: BoardPostRequest = {
           runId: asOptionalString(rawArgs.runId ?? rawArgs.run_id),
-          text: asRequiredString(rawArgs.text, 'text', Array.isArray(rawArgs.attachments) && rawArgs.attachments.length > 0),
+          text: asRequiredString(rawArgs.text, 'text', !!attachments?.length),
           summary: asOptionalString(rawArgs.summary),
           sessionTitle: asOptionalString(rawArgs.sessionTitle),
           taskId: asOptionalString(rawArgs.taskId),
@@ -603,27 +595,14 @@ export class WhiteboardMcpServer {
           pullAckToken: asOptionalString(
             rawArgs.pullAckToken ?? rawArgs.pull_ack_token,
           ),
-          attachments: Array.isArray(rawArgs.attachments)
-            ? (rawArgs.attachments as BoardAttachment[])
-            : undefined,
+          attachments,
           callId,
         };
-        if (req.attachments?.length) {
-          const replay = this.engine.lookupPostIdempotency(req, caller);
+        if (attachments?.length) {
+          const { run, replay } = this.engine.preparePost(req, caller);
           if (replay) return replay;
-          validateAttachments(req.attachments);
-          if (req.attachments.some(item => item.path || item.relPath || item.kind === 'file' || item.kind === 'image')) {
-            const receiptRun = !req.runId && req.callId && caller.participantKey
-              ? this.engine.store.lookupIdempotentRunId(req.callId, caller.participantKey, 'board_post') : undefined;
-            const active = !req.runId && !receiptRun && caller.participantKey
-              ? [...new Set(this.engine.store.findActiveMembersByParticipant(caller.participantKey).map(member => member.runId))] : [];
-            if (active.length > 1) throw new BoardEngineError('AMBIGUOUS_RUN', `Participant ${caller.participantKey} is bound to multiple active runs (${active.join(', ')}); specify runId explicitly`, { runIds: active });
-            const runId = req.runId ?? receiptRun ?? active[0];
-            const run = runId && this.engine.store.getRun(runId);
-            if (!run) throw new BoardEngineError('RUN_NOT_FOUND', runId ? `Run not found: ${runId}` : `No active run bound for participant ${caller.participantKey}`);
-            try { validateMcpFileAttachments(run.workspaceCwd, run.runId, req.attachments); }
-            catch (error) { throw new BoardEngineError('INVALID_ARGUMENT', error instanceof Error ? error.message : String(error)); }
-          }
+          checkFileReferences(run.workspaceCwd, attachments, run.runId);
+          req.runId = run.runId;
         }
         return this.engine.post(req, caller);
       }
@@ -791,20 +770,7 @@ export class WhiteboardMcpServer {
 
         try {
           const result = this.dispatchTool(name as McpToolName, args, meta);
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify(result),
-                },
-              ],
-              structuredContent: result,
-              isError: false,
-            },
-          };
+          return toolResult(id, result, false);
         } catch (err) {
           if (err instanceof McpInvalidParamsError) {
             return {
@@ -818,21 +784,7 @@ export class WhiteboardMcpServer {
           }
 
           this.onError?.(err);
-          const errorPayload = serializeToolError(err);
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify(errorPayload),
-                },
-              ],
-              structuredContent: errorPayload,
-              isError: true,
-            },
-          };
+          return toolResult(id, serializeToolError(err), true);
         }
       }
 
@@ -896,53 +848,17 @@ export class WhiteboardMcpServer {
     stdin: Readable = process.stdin,
     stdout: Writable = process.stdout,
   ): { detach: () => void } {
-    let buffer: Buffer = Buffer.alloc(0);
-
-    const flushLine = (lineBuf: Buffer) => {
-      const line = lineBuf.toString('utf8');
-      const out = this.handleLine(line);
-      if (out !== null) {
-        stdout.write(`${out}\n`);
-      }
-    };
-
-    const onData = (chunk: Buffer | string) => {
-      const incoming = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-      buffer = buffer.length === 0 ? incoming : Buffer.concat([buffer, incoming]);
-
-      let newlineIdx = buffer.indexOf(0x0a);
-      while (newlineIdx !== -1) {
-        const lineBuf = buffer.subarray(0, newlineIdx);
-        buffer = buffer.subarray(newlineIdx + 1);
-        flushLine(lineBuf);
-        newlineIdx = buffer.indexOf(0x0a);
-      }
-    };
-
-    const onEnd = () => {
-      if (buffer.length > 0) {
-        const remaining = buffer;
-        buffer = Buffer.alloc(0);
-        flushLine(remaining);
-      }
-    };
-
-    stdin.on('data', onData);
-    stdin.on('end', onEnd);
-
-    return {
-      detach: () => {
-        stdin.off('data', onData);
-        stdin.off('end', onEnd);
-      },
-    };
+    const lines = createInterface({ input: stdin, crlfDelay: Infinity, terminal: false });
+    lines.on('line', line => {
+      const response = this.handleLine(line);
+      if (response !== null) stdout.write(response + '\n');
+    });
+    return { detach: () => lines.close() };
   }
 }
 
-function serializeToolError(err: unknown): Record<string, unknown> {
-  if (err instanceof BoardEngineError) {
-    return err.toApiError() as unknown as Record<string, unknown>;
-  }
+function serializeToolError(err: unknown) {
+  if (err instanceof BoardEngineError) return err.toApiError();
   if (err && typeof err === 'object') {
     const maybe = err as {
       code?: unknown;

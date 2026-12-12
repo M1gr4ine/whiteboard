@@ -2,9 +2,6 @@ import { agentArtwork, agentArtworkKey } from "../agent-artwork";
 export const botKey = agentArtworkKey;
 const images = new Map<string, Promise<HTMLImageElement>>();
 const canvases = new Map<string, Promise<HTMLCanvasElement>>();
-export function artworkURL(key: string, light: boolean) {
-  return agentArtwork(key, light)?.url ?? null;
-}
 export function loadArtwork(
   key: string,
   light: boolean,

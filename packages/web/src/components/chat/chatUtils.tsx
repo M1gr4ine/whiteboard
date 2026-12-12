@@ -58,7 +58,6 @@ export function ChatAvatar({
   className = '',
 }: ChatAvatarProps) {
   const isWorking = activity === 'working';
-  const botReducedMotion = reducedMotion || !isWorking;
   const hasCustomImage = Boolean(avatarUrl && avatarUrl.trim().length > 0);
   const resolvedBg =
     backgroundColor ??
@@ -124,7 +123,7 @@ export function ChatAvatar({
             size={botSize}
             activity={activity}
             light={isLight}
-            reducedMotion={botReducedMotion}
+            reducedMotion={reducedMotion}
           />
         )}
       </div>

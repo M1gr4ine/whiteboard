@@ -1,10 +1,3 @@
-import type {
-  BoardRunMember,
-  RoleProfile,
-  SwarmGroupStatus,
-} from '@whiteboard/protocol';
-import { getRoleDisplayName, parseRoleInstance } from '../../api/format.ts';
-
 export const HEX_R = 88;
 export const SQRT3 = Math.sqrt(3);
 export const HEX_STEP_R = HEX_R + 24; // Spacious ~41.6-unit channel so inter-hex arrows & streams never squish
@@ -113,34 +106,6 @@ export function generateAxialRingOffsets(
   return out;
 }
 
-export interface HiveThreadInput {
-  id: string;
-  title: string;
-  summary: string;
-  status: SwarmGroupStatus;
-  ownerRoleIds: string[];
-  doneCount: number;
-  totalCount: number;
-}
-
-export interface HiveClusterGroup<
-  T extends HiveThreadInput = HiveThreadInput,
-> {
-  id: string;
-  familyKey: string;
-  familyTitle: string;
-  cellTitle: string;
-  subtitle: string;
-  status: SwarmGroupStatus;
-  baseRoleIds: string[];
-  ownerRoleIds: string[];
-  /** Completed task count in this Hive cell (always counts tasks, never member count) */
-  doneCount: number;
-  /** Total task count in this Hive cell (sum across outer cells === threads.length) */
-  totalCount: number;
-  subGroups: T[];
-}
-
 /**
  * A member can participate in several workgroups. A role-only association is
  * usable only when it uniquely identifies one cell; explicit task IDs win.
@@ -221,17 +186,13 @@ export function mergeHiveGroupOrder(
   snapshots: readonly { seq: number; ids: readonly string[] }[],
   current: readonly string[],
 ): string[] {
-  const ids: string[] = [];
-  const seen = new Set<string>();
-  const append = (values: readonly string[]) => {
-    for (const id of values) if (!seen.has(id)) { seen.add(id); ids.push(id); }
-  };
-  if (snapshots.length) {
-    for (const snapshot of [...snapshots].sort((a, b) => a.seq - b.seq)) append(snapshot.ids);
-    append(prior);
-  } else append(prior);
-  append(current);
-  return ids;
+  const ids = new Set<string>();
+  for (const snapshot of [...snapshots].sort((a, b) => a.seq - b.seq)) {
+    for (const id of snapshot.ids) ids.add(id);
+  }
+  for (const id of prior) ids.add(id);
+  for (const id of current) ids.add(id);
+  return [...ids];
 }
 
 /** Map retained and merged group/child IDs to the visible root workgroup. */
@@ -450,148 +411,6 @@ export function compactHexTitle(rawTitle: string): string {
     .replace(/^(?:第?[一二三四五六七八九十\d]+[波轮阶段步])\s*[:：\-—·]\s*/, '')
     .trim();
   return cleaned || rawTitle.trim();
-}
-
-export function resolveHiveBaseRoleId(
-  roleId: string,
-  roles?: readonly RoleProfile[],
-  memberMap?: ReadonlyMap<string, Pick<BoardRunMember, 'templateRoleId'>>,
-): string {
-  const normalized = roleId.trim().toLowerCase();
-  if (memberMap && memberMap.has(roleId)) {
-    const tpl = memberMap.get(roleId)?.templateRoleId?.trim().toLowerCase();
-    return tpl || normalized;
-  }
-  if (memberMap && memberMap.has(normalized)) {
-    const tpl = memberMap.get(normalized)?.templateRoleId?.trim().toLowerCase();
-    return tpl || normalized;
-  }
-  return parseRoleInstance(normalized, roles, null).baseRoleId;
-}
-
-/**
- * Clusters fine-grained `swarmPlan.groups` into role-family Hive cells so multiple
- * waves or clones of the same role family (e.g. `@backend-1` Wave 4A, `@backend-2`
- * Wave 4A, `@backend-1` Wave 4B) share ONE honeycomb cell while retaining per-task
- * progress in `subGroups`.
- *
- * Every outer Hive cell counts **tasks** (`doneTasks / totalTasks`), never member count,
- * so the sum of outer cell task totals equals the center Coordinator's total task count.
- */
-export function clusterHiveThreadGroups<T extends HiveThreadInput>(
-  threads: readonly T[],
-  roles: readonly RoleProfile[] = [],
-  members: ReadonlyArray<Pick<BoardRunMember, 'roleId' | 'templateRoleId'>> = [],
-): HiveClusterGroup<T>[] {
-  if (threads.length === 0) return [];
-
-  const memberMap = new Map(members.map((m) => [m.roleId, m]));
-
-  interface MutableBucket {
-    familyKey: string;
-    baseRoleIds: string[];
-    ownerRoleIds: string[];
-    subGroups: T[];
-  }
-
-  const buckets = new Map<string, MutableBucket>();
-
-  for (const group of threads) {
-    const orderedBases: string[] = [];
-    for (const rid of group.ownerRoleIds) {
-      const base = resolveHiveBaseRoleId(rid, roles, memberMap);
-      if (!orderedBases.includes(base)) {
-        orderedBases.push(base);
-      }
-    }
-    if (orderedBases.length === 0) {
-      orderedBases.push('worker');
-    }
-
-    const familyKey = [...orderedBases].sort().join('+');
-    let bucket = buckets.get(familyKey);
-    if (!bucket) {
-      bucket = {
-        familyKey,
-        baseRoleIds: orderedBases,
-        ownerRoleIds: [],
-        subGroups: [],
-      };
-      buckets.set(familyKey, bucket);
-    } else {
-      for (const b of orderedBases) {
-        if (!bucket.baseRoleIds.includes(b)) {
-          bucket.baseRoleIds.push(b);
-        }
-      }
-    }
-
-    for (const rid of group.ownerRoleIds) {
-      if (!bucket.ownerRoleIds.includes(rid)) {
-        bucket.ownerRoleIds.push(rid);
-      }
-    }
-    bucket.subGroups.push(group);
-  }
-
-  const result: HiveClusterGroup<T>[] = [];
-
-  for (const bucket of buckets.values()) {
-    const { familyKey, baseRoleIds, ownerRoleIds, subGroups } = bucket;
-    const familyTitle = baseRoleIds
-      .map((b) => getRoleDisplayName(b, roles))
-      .join(' · ');
-
-    const totalTasks = subGroups.length;
-    const doneTasks = subGroups.filter((g) => g.status === 'done').length;
-    const hasBlocked = subGroups.some((g) => g.status === 'blocked');
-    const hasActive = subGroups.some((g) => g.status === 'in_progress');
-
-    const status: SwarmGroupStatus =
-      subGroups.length === 1
-        ? subGroups[0].status
-        : hasBlocked
-          ? 'blocked'
-          : doneTasks >= totalTasks
-            ? 'done'
-            : hasActive || doneTasks > 0
-              ? 'in_progress'
-              : 'pending';
-
-    if (subGroups.length === 1) {
-      const single = subGroups[0];
-      result.push({
-        id: single.id,
-        familyKey,
-        familyTitle,
-        cellTitle: compactHexTitle(single.title),
-        subtitle: `${doneTasks}/${totalTasks} 项`,
-        status,
-        baseRoleIds,
-        ownerRoleIds,
-        doneCount: doneTasks,
-        totalCount: totalTasks,
-        subGroups,
-      });
-      continue;
-    }
-
-    result.push({
-      id: `hive-family-${familyKey}`,
-      familyKey,
-      familyTitle,
-      cellTitle: familyTitle,
-      subtitle: `${doneTasks}/${totalTasks} 项`,
-      status,
-      baseRoleIds,
-      ownerRoleIds,
-      doneCount: doneTasks,
-      totalCount: totalTasks,
-      subGroups,
-    });
-  }
-
-  return result;
 }
 
 /* -------------------------------------------------------------------------- */

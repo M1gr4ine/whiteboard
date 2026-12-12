@@ -437,7 +437,7 @@ test('a new post arriving during an unread review turn triggers another review w
 
 test('Swarm initial prompts instruct coordinator to triage/veto review feedback and instruct reviewer to report only to coordinator', async t => {
   const { cwd, engine, driver, errors } = await fixture(t);
-  const runId = engine.startRun({
+  engine.startRun({
     title: 'Swarm review triage prompts',
     requirement: 'Verify coordinator audit gate',
     project: cwd,
@@ -447,7 +447,7 @@ test('Swarm initial prompts instruct coordinator to triage/veto review feedback 
       backend: { client: 'codex', model: 'mock' },
       reviewer: { client: 'codex', model: 'mock', sandboxMode: 'read-only' },
     },
-  }).run.runId;
+  });
   await waitUntil(() => driver.turns.length === 1);
   const leadPrompt = driver.turns[0].request.prompt;
   assert.match(leadPrompt, /岗位 @tech-lead/);

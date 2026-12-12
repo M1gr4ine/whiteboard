@@ -4,12 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { AgentIntegrationStatus, ClientKind, InstallIntegrationClientResult, IntegrationSupportTier } from '@whiteboard/protocol';
+import { CLIENT_KINDS, type AgentIntegrationStatus, type ClientKind, type InstallIntegrationClientResult, type IntegrationSupportTier } from '@whiteboard/protocol';
 import { normalizedPath, resolveAppDataDir, resolveEmbedHtmlPath, resolvePluginAssetsDir } from '../config.js';
 import { findCodex } from '../drivers/codex-app-server.js';
 import { dshEntry, findAgy } from '../drivers/acp-driver.js';
 
-const clients: ClientKind[] = ['antigravity', 'codex', 'deepseek', 'claude', 'pi', 'opencode'];
 const names = { antigravity: 'Antigravity', codex: 'Codex', deepseek: 'DeepSeek Harness', claude: 'Claude Code', pi: 'Pi', opencode: 'OpenCode' };
 const tiers: Record<ClientKind, IntegrationSupportTier> = { antigravity: 'full', codex: 'full', deepseek: 'skill_only',
   claude: 'roadmap', pi: 'unsupported', opencode: 'unsupported' };
@@ -146,7 +145,7 @@ export class AgentIntegrations {
   }
   async scan(refresh = false) {
     if (refresh) { this.probes.clear(); this.desktopProbe = undefined; }
-    const found = await Promise.all(clients.map(c => this.status(c)));
+    const found = await Promise.all(CLIENT_KINDS.map(c => this.status(c)));
     return found.sort((a, b) => Number(b.cliAvailable || b.configDirDetected) - Number(a.cliAvailable || a.configDirDetected));
   }
   private async status(client: ClientKind): Promise<AgentIntegrationStatus & { notice: string }> {

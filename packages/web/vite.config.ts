@@ -23,5 +23,12 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          framework: ['react', 'react-dom/client', 'motion/react'],
+        },
+      },
+    },
   },
 });

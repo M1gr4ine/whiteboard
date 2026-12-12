@@ -16,7 +16,6 @@ import { isSwarmCoordinatorGatedPost } from './workflow.js';
 export interface SupersedeChainAnalysis {
   bySeq: Map<number, StoredBoardPost>;
   leafBySeq: Map<number, StoredBoardPost>;
-  leafByRootSeq: Map<number, StoredBoardPost>;
   deadSeqs: Set<number>;
   isLiveLeaf(post: StoredBoardPost): boolean;
   findPulledAncestorSeq(
@@ -24,6 +23,14 @@ export interface SupersedeChainAnalysis {
     prevLastPulledSeq: number,
     pointPulledSeqs: number[] | ReadonlySet<number>,
   ): number | null;
+}
+
+export function isPostExpired(post: StoredBoardPost, run: BoardRun, nowMs: number): boolean {
+  return (post.expiresAtMs !== null && post.expiresAtMs <= nowMs) ||
+    (post.expireAfterStageId !== null &&
+      (run.status === 'completed' ||
+        run.status === 'archived' ||
+        (post.expireAfterStageEpoch != null && run.stageEpoch > post.expireAfterStageEpoch)));
 }
 
 /**
@@ -47,17 +54,7 @@ export function evaluateLazyExpiry(
   for (const post of posts) {
     const isActiveOrEdited =
       post.status === 'active' || post.status === 'edited';
-    const timeExpired = post.expiresAtMs !== null && post.expiresAtMs <= nowMs;
-
-    const stageExpired =
-      post.expireAfterStageId !== null &&
-      (run.status === 'completed' ||
-        run.status === 'archived' ||
-        (post.expireAfterStageEpoch !== undefined &&
-          post.expireAfterStageEpoch !== null &&
-          run.stageEpoch > post.expireAfterStageEpoch));
-
-    if (isActiveOrEdited && (timeExpired || stageExpired)) {
+    if (isActiveOrEdited && isPostExpired(post, run, nowMs)) {
       expiredSeqs.push(post.seq);
       if (persist) {
         expiryRevision ||= store.nextGlobalRevision();
@@ -114,10 +111,9 @@ export function analyzeSupersedeChains(
   }
 
   const leafBySeq = new Map<number, StoredBoardPost>();
-  const leafByRootSeq = new Map<number, StoredBoardPost>();
   const deadSeqs = new Set<number>();
 
-  for (const [rootSeq, chainPosts] of byRoot.entries()) {
+  for (const chainPosts of byRoot.values()) {
     // Walk forward from the highest-seq terminal candidate (supersededBySeq === null)
     const terminals = chainPosts.filter((p) => p.supersededBySeq === null);
     let leaf: StoredBoardPost;
@@ -136,7 +132,6 @@ export function analyzeSupersedeChains(
       leaf = curr;
     }
 
-    leafByRootSeq.set(rootSeq, leaf);
     const chainIsDead = leaf.status === 'retracted' || leaf.status === 'expired';
 
     for (const p of chainPosts) {
@@ -150,7 +145,6 @@ export function analyzeSupersedeChains(
   return {
     bySeq,
     leafBySeq,
-    leafByRootSeq,
     deadSeqs,
     isLiveLeaf(post: StoredBoardPost): boolean {
       const leaf = leafBySeq.get(post.seq);

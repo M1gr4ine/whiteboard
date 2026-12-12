@@ -10,13 +10,8 @@ export type RunStatus =
   | 'completed'
   | 'archived';
 
-export type ClientKind =
-  | 'claude'
-  | 'codex'
-  | 'antigravity'
-  | 'deepseek'
-  | 'pi'
-  | 'opencode';
+export const CLIENT_KINDS = ['antigravity', 'codex', 'deepseek', 'claude', 'pi', 'opencode'] as const;
+export type ClientKind = (typeof CLIENT_KINDS)[number];
 
 export type OriginSurface =
   | `mcp:${ClientKind}`
@@ -119,9 +114,15 @@ export interface SwarmPlan {
   updatedBySeq?: number;
 }
 
-export type SessionRunState = 'idle' | 'working' | 'unverified' | 'offline';
+export const SESSION_RUN_STATES = ['idle', 'working', 'unverified', 'offline'] as const;
+export type SessionRunState = (typeof SESSION_RUN_STATES)[number];
 export type MemberExecutionMode = 'host' | 'external';
-export type MemberModelSource = 'explicit' | 'host_hook' | 'host_transcript' | 'host_auto' | 'host_unreported';
+export const MEMBER_MODEL_SOURCES = ['explicit', 'host_hook', 'host_transcript', 'host_auto', 'host_unreported'] as const;
+export type MemberModelSource = (typeof MEMBER_MODEL_SOURCES)[number];
+
+export function isMemberModelSource(value: unknown): value is MemberModelSource {
+  return MEMBER_MODEL_SOURCES.some(source => source === value);
+}
 export type DoorbellOutboxStatus = 'pending' | 'leased' | 'awaiting_external' | 'delivered' | 'failed';
 
 export type IntegrationSupportTier = 'full' | 'skill_only' | 'roadmap' | 'unsupported';

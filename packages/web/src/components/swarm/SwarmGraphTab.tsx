@@ -1,18 +1,17 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type UIEvent,
 } from 'react';
 import {
-  AlertTriangle,
   ArrowUpRight,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  CircleDashed,
   Pause,
   Play,
   SkipBack,
@@ -53,7 +52,6 @@ import {
   stepLiveGraphDeliveries,
   stepReplaySeqTrigger,
   type EdgeArcSampler,
-  type HiveClusterGroup,
 } from './hiveCluster';
 import {
   deriveThreadGroups,
@@ -445,7 +443,6 @@ export function SwarmGraphTab({
 }: SwarmGraphTabProps) {
   const isLight = theme === 'light';
   const { run, preset, members, posts } = runDetail;
-  const isSwarm = preset?.mode === 'swarm';
   const rawScopeId = useId();
   const svgScopeId = useMemo(
     () => `wbg_${rawScopeId.replace(/[^a-zA-Z0-9_-]/g, '')}`,
@@ -568,12 +565,6 @@ export function SwarmGraphTab({
       return index === null ? null : (validPosts[Math.max(0, Math.min(maxIndex, index))]?.seq ?? null);
     });
   };
-
-  useEffect(() => {
-    onViewChange?.({ mode: graphMode, seq: scrubSeq, selectedCellId, speed, scrollTop: scrollTopRef.current, zoom,
-      canvasLeft: canvasPositionRef.current.left, canvasTop: canvasPositionRef.current.top,
-      cellOrder: cellOrderRef.current });
-  }, [graphMode, scrubSeq, selectedCellId, speed, zoom, onViewChange]);
 
   const coordinatorRoleId =
     preset?.coordinatorRoleId ?? members[0]?.roleId ?? 'tech-lead';
@@ -730,6 +721,11 @@ export function SwarmGraphTab({
   const coordinatorMember =
     memberMap.get(coordinatorRoleId) ?? members[0] ?? null;
 
+  const planAtFrame = useMemo(
+    () => cutoffSeq === undefined ? run.swarmPlan : resolvePlanSnapshot(validPosts, cutoffSeq),
+    [run.swarmPlan, validPosts, cutoffSeq],
+  );
+
   const threads = useMemo(
     () => deriveThreadGroups(runDetail, roles, cutoffSeq),
     [runDetail, roles, cutoffSeq],
@@ -750,22 +746,6 @@ export function SwarmGraphTab({
     return counts;
   }, [threads]);
 
-  const hiveClusters = useMemo<HiveClusterGroup<DerivedThreadGroup>[]>(() => {
-    return threads.map((group) => ({
-      id: group.id,
-      familyKey: group.id,
-      familyTitle: group.title,
-      cellTitle: compactHexTitle(group.title),
-      subtitle: group.source === 'member' ? '成员动态' : `${group.doneCount}/${group.totalCount}`,
-      status: group.status,
-      baseRoleIds: group.ownerRoleIds,
-      ownerRoleIds: group.ownerRoleIds,
-      doneCount: group.doneCount,
-      totalCount: group.totalCount,
-      subGroups: [group],
-    }));
-  }, [threads]);
-
   const cellOrder = useMemo(() => mergeHiveGroupOrder(
     cellOrderRef.current,
     validPosts.filter((post) => post.planSnapshot).map((post) => ({
@@ -774,13 +754,29 @@ export function SwarmGraphTab({
     threads.map((thread) => thread.id),
   ), [validPosts, threads]);
   cellOrderRef.current = cellOrder;
-  useEffect(() => {
-    onViewChange?.({ mode: graphMode, seq: scrubSeq, selectedCellId, speed,
-      scrollTop: scrollTopRef.current, zoom, canvasLeft: canvasPositionRef.current.left,
-      canvasTop: canvasPositionRef.current.top, cellOrder });
+  const rememberView = useCallback(() => {
+    onViewChange?.({
+      mode: graphMode, seq: scrubSeq, selectedCellId, speed, zoom, cellOrder,
+      scrollTop: scrollTopRef.current,
+      canvasLeft: canvasPositionRef.current.left,
+      canvasTop: canvasPositionRef.current.top,
+    });
   }, [cellOrder, graphMode, scrubSeq, selectedCellId, speed, zoom, onViewChange]);
 
-  const activeClusterId = selectedCellId;
+  useEffect(rememberView, [rememberView]);
+
+  const attachCanvas = useCallback((element: HTMLDivElement | null) => {
+    canvasScrollRef.current = element;
+    if (!element) return;
+    element.scrollLeft = canvasPositionRef.current.left;
+    element.scrollTop = canvasPositionRef.current.top;
+  }, []);
+
+  const onCanvasScroll = ({ currentTarget }: UIEvent<HTMLDivElement>) => {
+    canvasPositionRef.current = { left: currentTarget.scrollLeft, top: currentTarget.scrollTop };
+    rememberView();
+  };
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setSelectedCellId(null);
@@ -789,10 +785,7 @@ export function SwarmGraphTab({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const inspectedCluster = useMemo(
-    () => hiveClusters.find((c) => c.id === activeClusterId) ?? null,
-    [hiveClusters, activeClusterId],
-  );
+  const inspectedGroup = threads.find((group) => group.id === selectedCellId) ?? null;
 
   const endTimestamp =
     currentPost?.createdAtMs ?? run.updatedAtMs ?? Date.now();
@@ -815,7 +808,7 @@ export function SwarmGraphTab({
       showProgress: boolean;
       status: 'done' | 'in_progress' | 'blocked' | 'pending';
       roleIds: string[];
-      cluster?: HiveClusterGroup<DerivedThreadGroup>;
+      group?: DerivedThreadGroup;
     }
 
     const cells: HexCell[] = [];
@@ -853,34 +846,29 @@ export function SwarmGraphTab({
       roleIds: [coordinatorRoleId],
     });
 
-    const planAtFrame = isLive ? run.swarmPlan : resolvePlanSnapshot(validPosts, cutoffSeq ?? 0);
     const ringOffsets = generateAxialRingOffsets(cellOrder.length);
-    hiveClusters.forEach((cluster) => {
-      const [q, r] = ringOffsets[cellOrder.indexOf(cluster.id)];
+    threads.forEach((group) => {
+      const [q, r] = ringOffsets[cellOrder.indexOf(group.id)];
       const { x, y } = axialToPixel(q, r);
       const ratio =
-        cluster.totalCount > 0 ? cluster.doneCount / cluster.totalCount : 0;
-      const fullTitle =
-        cluster.subGroups.length === 1
-          ? cluster.subGroups[0].title
-          : `${cluster.familyTitle}（${cluster.subGroups.length} 项子任务）`;
+        group.totalCount > 0 ? group.doneCount / group.totalCount : 0;
       cells.push({
-        id: cluster.id,
+        id: group.id,
         kind: 'group',
         cx: x,
         cy: y,
-        title: cluster.cellTitle,
-        fullTitle,
-        subtitle: cluster.subtitle,
+        title: compactHexTitle(group.title),
+        fullTitle: group.title,
+        subtitle: group.source === 'member' ? '成员动态' : `${group.doneCount}/${group.totalCount}`,
         doneRatio: ratio,
-        showProgress: cluster.subGroups[0]?.source !== 'member',
-        status: cluster.status,
+        showProgress: group.source !== 'member',
+        status: group.status,
         roleIds: [...new Set([
-          ...cluster.ownerRoleIds,
-          ...(planAtFrame?.groups.filter((group) => group.id === cluster.id || group.mergedInto === cluster.id) ?? [])
-            .flatMap((group) => [...group.ownerRoleIds, ...(group.children ?? []).flatMap((child) => child.ownerRoleIds)]),
+          ...group.ownerRoleIds,
+          ...(planAtFrame?.groups.filter((item) => item.id === group.id || item.mergedInto === group.id) ?? [])
+            .flatMap((item) => [...item.ownerRoleIds, ...(item.children ?? []).flatMap((child) => child.ownerRoleIds)]),
         ])],
-        cluster,
+        group,
       });
     });
 
@@ -1151,7 +1139,8 @@ export function SwarmGraphTab({
       vbH: Math.max(190, maxY - minY),
     };
   }, [
-    threads.length,
+    threads,
+    planAtFrame,
     doneThreads,
     isLive,
     run.status,
@@ -1159,7 +1148,6 @@ export function SwarmGraphTab({
     runDetail,
     coordinatorRoleId,
     roles,
-    hiveClusters,
     cellOrder,
     currentPost,
     validPosts,
@@ -1167,22 +1155,14 @@ export function SwarmGraphTab({
     validGraphRoles,
     authorBySeq,
     members,
-    selectedCellId,
     liveHiveRoleFlights,
     activeReplayMotion,
     effectiveReducedMotion,
     svgScopeId,
   ]);
 
-  const hiveUnitScale = useMemo(() => {
-    if (!hiveLayout.vbW || hiveLayout.vbW <= 0) return 0.8;
-    return Math.max(0.32, Math.min(1.25, stageWidthPx / hiveLayout.vbW));
-  }, [stageWidthPx, hiveLayout.vbW]);
-
-  const cellDensity = useMemo(
-    () => resolveHiveCellDensity(HEX_R * hiveUnitScale),
-    [hiveUnitScale],
-  );
+  const hiveUnitScale = Math.max(0.32, Math.min(1.25, stageWidthPx / hiveLayout.vbW));
+  const cellDensity = resolveHiveCellDensity(HEX_R * hiveUnitScale);
 
   // Compute Mentions Network layout (1.6s live directional highlight + 0.9s replay travelling dots)
   const mentionsLayout = useMemo(() => {
@@ -1433,44 +1413,21 @@ export function SwarmGraphTab({
   const sliderPct =
     maxIndex > 0 ? (currentIndex / maxIndex) * 100 : 100;
 
-  const openSubGroupInBoard = (sg: DerivedThreadGroup) => {
+  const openGroupInBoard = (group: DerivedThreadGroup) => {
     if (!onOpenThreadInBoard) return;
-    const hasSharedOwner = sg.ownerRoleIds.some(
+    const hasSharedOwner = group.ownerRoleIds.some(
       (rid) => (taskCountByRole.get(rid) ?? 0) > 1,
     );
-    const ownersLabel = sg.ownerRoleIds
+    const ownersLabel = group.ownerRoleIds
       .map((rid) =>
         getRoleDisplayName(rid, roles, memberMap.get(rid)?.templateRoleId),
       )
       .join('、');
     onOpenThreadInBoard({
-      ...sg,
+      ...group,
       filterLabel: hasSharedOwner
         ? `相关成员：${ownersLabel}`
-        : `工作组：${sg.title}`,
-    }, cutoffSeq);
-  };
-
-  const openClusterInBoard = (cluster: HiveClusterGroup<DerivedThreadGroup>) => {
-    if (!onOpenThreadInBoard) return;
-    if (cluster.subGroups.length === 1) {
-      openSubGroupInBoard(cluster.subGroups[0]);
-      return;
-    }
-    const membersLabel = cluster.ownerRoleIds
-      .map((rid) =>
-        getRoleDisplayName(rid, roles, memberMap.get(rid)?.templateRoleId),
-      )
-      .join('、');
-    onOpenThreadInBoard({
-      id: cluster.id,
-      title: cluster.familyTitle,
-      summary: `${cluster.subGroups.length} 项子任务`,
-      status: cluster.status,
-      ownerRoleIds: cluster.ownerRoleIds,
-      doneCount: cluster.doneCount,
-      totalCount: cluster.totalCount,
-      filterLabel: `岗位成员：${membersLabel}`,
+        : `工作组：${group.title}`,
     }, cutoffSeq);
   };
 
@@ -1480,16 +1437,14 @@ export function SwarmGraphTab({
       ref={(el) => { if (el && el.scrollTop === 0 && scrollTopRef.current) el.scrollTop = scrollTopRef.current; }}
       onScroll={(event) => {
         scrollTopRef.current = event.currentTarget.scrollTop;
-        onViewChange?.({ mode: graphMode, seq: scrubSeq, selectedCellId, speed, scrollTop: scrollTopRef.current, zoom,
-      canvasLeft: canvasPositionRef.current.left, canvasTop: canvasPositionRef.current.top,
-      cellOrder: cellOrderRef.current });
+        rememberView();
       }}
       className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-5 pt-3"
     >
-      {!isLive && exactIndex < 0 && scrubSeq !== null && (
+      {!isLive && exactIndex < 0 && (
         <p role="status" className="mb-2 text-xs">消息 #{scrubSeq} 已不可用，显示相邻记录。</p>
       )}
-      {!isLive && !runDetail.posts.some((p) => p.seq <= (cutoffSeq ?? 0) && p.planSnapshot) && (
+      {!isLive && !planAtFrame && (
         <p className="mb-2 text-xs">此时没有保存的计划快照，无法还原工作组状态。</p>
       )}
       {/* 1. Timeline Transport & Scrubber */}
@@ -1713,18 +1668,7 @@ export function SwarmGraphTab({
         </div>
         {graphMode === 'hive' ? (
           <div className="w-full space-y-3">
-            <div ref={(element) => {
-              canvasScrollRef.current = element;
-              if (element && (canvasPositionRef.current.left || canvasPositionRef.current.top)) {
-                element.scrollLeft = canvasPositionRef.current.left;
-                element.scrollTop = canvasPositionRef.current.top;
-              }
-            }} onScroll={(event) => {
-              canvasPositionRef.current = { left: event.currentTarget.scrollLeft, top: event.currentTarget.scrollTop };
-              onViewChange?.({ mode: graphMode, seq: scrubSeq, selectedCellId, speed, scrollTop: scrollTopRef.current,
-                zoom, canvasLeft: canvasPositionRef.current.left, canvasTop: canvasPositionRef.current.top,
-      cellOrder: cellOrderRef.current });
-            }} tabIndex={0} aria-label="蜂巢画布，可滚动平移" className="w-full overflow-auto" style={{ maxHeight: 'min(60vh, 520px)' }}>
+            <div ref={attachCanvas} onScroll={onCanvasScroll} tabIndex={0} aria-label="蜂巢画布，可滚动平移" className="w-full overflow-auto" style={{ maxHeight: 'min(60vh, 520px)' }}>
             <div
               ref={hiveStageRef}
               data-testid="swarm-hive-stage"
@@ -1743,7 +1687,7 @@ export function SwarmGraphTab({
                 {hiveLayout.cells.map((cell) => {
                   const pts = flatHexPoints(cell.cx, cell.cy, HEX_R);
                   const isSelected =
-                    cell.kind === 'group' && cell.id === activeClusterId;
+                    cell.kind === 'group' && cell.id === selectedCellId;
                   const isCellWorking = hiveLayout.busyCellIds.has(cell.id);
                   const progressPct = Math.round(
                     Math.min(1, Math.max(0, cell.doneRatio)) * 100,
@@ -1869,8 +1813,6 @@ export function SwarmGraphTab({
                   ((cell.cx - hiveLayout.minX) / hiveLayout.vbW) * 100;
                 const topPct =
                   ((cell.cy - hiveLayout.minY) / hiveLayout.vbH) * 100;
-                const subGroups = cell.cluster?.subGroups ?? [];
-                const isMultiTask = subGroups.length > 1;
                 const roleCount = cell.roleIds.length;
                 const shownRoles = cell.roleIds.slice(
                   0,
@@ -1885,15 +1827,13 @@ export function SwarmGraphTab({
                     type="button"
                     data-testid={`swarm-hive-cell-${cell.id}`}
                     onClick={() => {
-                      if (!cell.cluster) return;
+                      if (!cell.group) return;
                       setSelectedCellId((prev) =>
                         prev === cell.id ? null : cell.id,
                       );
                     }}
                     onDoubleClick={() => {
-                      if (cell.cluster) {
-                        openClusterInBoard(cell.cluster);
-                      }
+                      if (cell.group) openGroupInBoard(cell.group);
                     }}
                     style={{
                       left: `${leftPct}%`,
@@ -1904,7 +1844,7 @@ export function SwarmGraphTab({
                       clipPath: HEX_CELL_CLIP_POLYGON,
                     }}
                     className={`absolute flex origin-center flex-col items-center justify-center overflow-hidden text-center ${
-                      cell.cluster ? 'cursor-pointer' : 'cursor-default'
+                      cell.group ? 'cursor-pointer' : 'cursor-default'
                     }`}
                     title={`${cell.fullTitle} (${cell.subtitle})`}
                   >
@@ -1947,34 +1887,6 @@ export function SwarmGraphTab({
                           {cell.subtitle}
                         </div>
 
-                        {isMultiTask && (
-                          <div
-                            className="mt-1 flex items-center justify-center gap-[3.5px]"
-                            aria-label={`${subGroups.length} 项子任务状态`}
-                          >
-                            {subGroups.slice(0, 6).map((sg) => {
-                              const pipColor =
-                                sg.status === 'done'
-                                  ? 'var(--m3-status-done)'
-                                  : sg.status === 'blocked'
-                                    ? 'var(--md-sys-color-error)'
-                                    : sg.status === 'in_progress'
-                                      ? 'var(--md-sys-color-primary)'
-                                      : 'var(--md-sys-color-outline)';
-                              return (
-                                <span
-                                  key={sg.id}
-                                  title={`${sg.title} (${getGroupStatusLabel(sg.status)})`}
-                                  className="h-[5px] w-[10px] rounded-full"
-                                  style={{
-                                    backgroundColor: pipColor,
-                                    opacity: sg.status === 'pending' ? 0.45 : 1,
-                                  }}
-                                />
-                              );
-                            })}
-                          </div>
-                        )}
                       </div>
 
                       {cell.kind === 'coordinator' ? (
@@ -1996,9 +1908,7 @@ export function SwarmGraphTab({
                                 size={26}
                                 activity={act}
                                 light={isLight}
-                                reducedMotion={
-                                  effectiveReducedMotion || act !== 'working'
-                                }
+                                reducedMotion={effectiveReducedMotion}
                               />
                             );
                           })()}
@@ -2021,9 +1931,7 @@ export function SwarmGraphTab({
                                 size={cellDensity === 'minimal' ? 24 : 21}
                                 activity={act}
                                 light={isLight}
-                                reducedMotion={
-                                  effectiveReducedMotion || act !== 'working'
-                                }
+                                reducedMotion={effectiveReducedMotion}
                               />
                             );
                           })}
@@ -2067,9 +1975,7 @@ export function SwarmGraphTab({
                                   size={roleCount === 1 ? 22 : 19}
                                   activity={act}
                                   light={isLight}
-                                  reducedMotion={
-                                    effectiveReducedMotion || act !== 'working'
-                                  }
+                                  reducedMotion={effectiveReducedMotion}
                                 />
                                 <span
                                   className="w-full truncate text-[9.5px] leading-[12px]"
@@ -2103,9 +2009,7 @@ export function SwarmGraphTab({
                                   size={18}
                                   activity={act}
                                   light={isLight}
-                                  reducedMotion={
-                                    effectiveReducedMotion || act !== 'working'
-                                  }
+                                  reducedMotion={effectiveReducedMotion}
                                 />
                               );
                             })}
@@ -2127,7 +2031,7 @@ export function SwarmGraphTab({
                               color: 'var(--md-sys-color-on-surface-variant)',
                             }}
                           >
-                            {cell.cluster?.familyTitle} · {roleCount}人
+                            {cell.group?.title} · {roleCount}人
                           </span>
                         </div>
                       )}
@@ -2138,8 +2042,8 @@ export function SwarmGraphTab({
             </div>
 
             </div>
-            {/* Sub-Task Breakdown Card for Clustered / Selected Hive Cell */}
-            {inspectedCluster && (
+            {/* Selected workgroup and its recorded child tasks */}
+            {inspectedGroup && (
               <div
                 data-testid="swarm-hive-cluster-detail"
                 className="mx-auto w-full max-w-[440px] rounded-[12px] border px-3 py-2.5"
@@ -2152,9 +2056,10 @@ export function SwarmGraphTab({
                   <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
                     <span
                       className="truncate font-semibold"
+                      title={inspectedGroup.title}
                       style={{ color: 'var(--md-sys-color-on-surface)' }}
                     >
-                      {inspectedCluster.familyTitle}
+                      {inspectedGroup.title}
                     </span>
                     <span
                       className="wb-tnum shrink-0 text-[11px]"
@@ -2162,14 +2067,14 @@ export function SwarmGraphTab({
                         color: 'var(--md-sys-color-on-surface-variant)',
                       }}
                     >
-                      · {inspectedCluster.subtitle}
+                      · {inspectedGroup.source === 'member' ? '成员动态' : `${inspectedGroup.doneCount}/${inspectedGroup.totalCount}`}
                     </span>
                   </div>
 
                   {onOpenThreadInBoard && (
                     <button
                       type="button"
-                      onClick={() => openClusterInBoard(inspectedCluster)}
+                      onClick={() => openGroupInBoard(inspectedGroup)}
                       className="m3-interactive inline-flex shrink-0 items-center gap-0.5 rounded-[6px] px-1.5 py-0.5 text-[11px] font-medium"
                       style={{ color: 'var(--md-sys-color-primary)' }}
                     >
@@ -2179,16 +2084,19 @@ export function SwarmGraphTab({
                   )}
                 </div>
 
+                <p className="mt-1 text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                  {inspectedGroup.ownerRoleIds.map((id) => getRoleDisplayName(id, roles, memberMap.get(id)?.templateRoleId)).join('、') || '未指定负责人'} · {getGroupStatusLabel(inspectedGroup.status)}
+                </p>
+
                 {(() => {
-                  const plan = isLive ? run.swarmPlan : resolvePlanSnapshot(validPosts, cutoffSeq ?? 0);
-                  const group = plan?.groups.find((g) => g.id === inspectedCluster.id);
-                  const merged = plan?.groups.filter((item) => item.mergedInto === inspectedCluster.id) ?? [];
-                  const taskIds = new Set([inspectedCluster.id, ...(group?.children ?? []).map((child) => child.id),
+                  const group = planAtFrame?.groups.find((g) => g.id === inspectedGroup.id);
+                  const merged = planAtFrame?.groups.filter((item) => item.mergedInto === inspectedGroup.id) ?? [];
+                  const taskIds = new Set([inspectedGroup.id, ...(group?.children ?? []).map((child) => child.id),
                     ...merged.flatMap((item) => [item.id, ...(item.children ?? []).map((child) => child.id)])]);
                   const linked = validPosts.filter((p) => p.seq <= (cutoffSeq ?? Infinity) && taskBySeq.has(p.seq) && taskIds.has(taskBySeq.get(p.seq)!));
-                  const latestBlocker = [...linked].reverse().find((p) => p.statusTag === 'blocked' || p.statusTag === 'changes-requested');
-                  const latestDelivery = [...linked].reverse().find((p) => p.statusTag === 'done' || p.statusTag === 'approved');
-                  const memberReasons = isLive ? inspectedCluster.ownerRoleIds.map((id) => memberMap.get(id)).filter((member) => member?.statusReason?.trim()) : [];
+                  const latestBlocker = linked.findLast((p) => p.statusTag === 'blocked' || p.statusTag === 'changes-requested');
+                  const latestDelivery = linked.findLast((p) => p.statusTag === 'done' || p.statusTag === 'approved');
+                  const memberReasons = isLive ? inspectedGroup.ownerRoleIds.map((id) => memberMap.get(id)).filter((member) => member?.statusReason?.trim()) : [];
                   return <div className="mt-2 space-y-1 text-xs">
                     {group?.summary && <p>{group.summary}</p>}
                     {merged.map((item) => <div key={item.id}>
@@ -2207,92 +2115,12 @@ export function SwarmGraphTab({
                       : <p>没有明确关联的任务记录；看板可按相关成员查看。</p>}
                   </div>;
                 })()}
-                <div className="mt-2 space-y-1.5">
-                  {inspectedCluster.subGroups.map((sg) => {
-                    const ownersLabel = sg.ownerRoleIds
-                      .map((rid) =>
-                        getRoleDisplayName(
-                          rid,
-                          roles,
-                          memberMap.get(rid)?.templateRoleId,
-                        ),
-                      )
-                      .join('、');
-
-                    return (
-                      <button
-                        key={sg.id}
-                        type="button"
-                        onClick={() => openSubGroupInBoard(sg)}
-                        className="m3-interactive flex w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1 text-left text-[11.5px]"
-                        style={{
-                          backgroundColor:
-                            'var(--md-sys-color-surface-container-low)',
-                        }}
-                      >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          {sg.status === 'done' ? (
-                            <CheckCircle2
-                              size={13}
-                              className="shrink-0"
-                              style={{ color: 'var(--m3-status-done)' }}
-                            />
-                          ) : sg.status === 'blocked' ? (
-                            <AlertTriangle
-                              size={13}
-                              className="shrink-0"
-                              style={{ color: 'var(--md-sys-color-error)' }}
-                            />
-                          ) : (
-                            <CircleDashed
-                              size={13}
-                              className="shrink-0"
-                              style={{
-                                color:
-                                  sg.status === 'in_progress'
-                                    ? 'var(--md-sys-color-primary)'
-                                    : 'var(--md-sys-color-on-surface-variant)',
-                              }}
-                            />
-                          )}
-                          <span
-                            className="truncate"
-                            style={{ color: 'var(--md-sys-color-on-surface)' }}
-                            title={sg.title}
-                          >
-                            {sg.title}
-                          </span>
-                        </span>
-
-                        <span
-                          className="shrink-0 text-[10.5px]"
-                          style={{
-                            color: 'var(--md-sys-color-on-surface-variant)',
-                          }}
-                        >
-                          {ownersLabel} · {getGroupStatusLabel(sg.status)}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
               </div>
             )}
           </div>
         ) : (
           /* Flow / Mentions Network Mode: silky source-to-target extending arrows (`从这头指向那头`) */
-          <div ref={(element) => {
-            canvasScrollRef.current = element;
-            if (element && (canvasPositionRef.current.left || canvasPositionRef.current.top)) {
-              element.scrollLeft = canvasPositionRef.current.left;
-              element.scrollTop = canvasPositionRef.current.top;
-            }
-          }} onScroll={(event) => {
-            canvasPositionRef.current = { left: event.currentTarget.scrollLeft, top: event.currentTarget.scrollTop };
-            onViewChange?.({ mode: graphMode, seq: scrubSeq, selectedCellId, speed, scrollTop: scrollTopRef.current,
-              zoom, canvasLeft: canvasPositionRef.current.left, canvasTop: canvasPositionRef.current.top,
-              cellOrder: cellOrderRef.current });
-          }} tabIndex={0} aria-label="流转画布，可滚动平移" className="w-full overflow-auto" style={{ maxHeight: 'min(60vh, 520px)' }}>
+          <div ref={attachCanvas} onScroll={onCanvasScroll} tabIndex={0} aria-label="流转画布，可滚动平移" className="w-full overflow-auto" style={{ maxHeight: 'min(60vh, 520px)' }}>
           <div
             className="relative mx-auto select-none"
             style={{

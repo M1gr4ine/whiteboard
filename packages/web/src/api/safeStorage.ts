@@ -56,19 +56,6 @@ export const safeStorage = {
       }
     }
   },
-
-  isPersistentAvailable(): boolean {
-    const ls = getNativeStorage();
-    if (!ls) return false;
-    const probeKey = '__wb_storage_probe__';
-    try {
-      ls.setItem(probeKey, '1');
-      ls.removeItem(probeKey);
-      return true;
-    } catch {
-      return false;
-    }
-  },
 };
 
 /**

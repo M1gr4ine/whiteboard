@@ -10,6 +10,7 @@ export {
 
 export {
   BoardStore,
+  findOfferedProject,
   type OutboxRecord,
   type StoredBoardMember,
   type StoredBoardPost,
@@ -36,4 +37,5 @@ export {
   SWARM_COORDINATOR_CC_TAGS,
   isSwarmCoordinatorGatedPost,
   isSwarmReviewRole,
+  resolveSwarmCoordinatorRoleId,
 } from './workflow.js';

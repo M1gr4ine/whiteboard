@@ -90,63 +90,55 @@ function compactResult(method, result, summaryOnly) {
   return result;
 }
 
+async function requestPanel(args, sessionId) {
+  const panel = panels.get(args.token);
+  if (!panel || (sessionId !== null && panel.sessionId !== sessionId)) {
+    return uiResult(403, { error: '面板凭证无效或不属于当前会话。' });
+  }
+  if (!uiActions.includes(args.action) || (args.payload !== undefined && !isObject(args.payload)) ||
+      (args.payload?.runId != null && args.payload.runId !== panel.runId)) {
+    return uiResult(400, { error: '无效的面板操作或任务。' });
+  }
+  const instance = await discoverInstance();
+  if (!instance) return uiResult(503, { error: 'Whiteboard 服务未就绪。' });
+  const payload = args.action === 'changes' ? args.payload : { ...args.payload, runId: panel.runId };
+  const { status, body } = await bridgeRequest(instance, 'ui/rpc', { runId: panel.runId, action: args.action, payload });
+  return uiResult(status, body);
+}
+
 async function callTool({ name, arguments: args = {}, _meta }) {
   const definition = tools.find(t => t.name === name);
   if (!definition || !isObject(args) || Object.keys(args).some(k => !Object.hasOwn(definition.inputSchema.properties, k))) {
     throw new Error('未知的白板工具或参数。');
   }
   const sessionId = resolveSessionId(_meta);
-  if (name === 'whiteboard_ui_request') {
-    const panel = panels.get(args.token);
-    if (!panel || (sessionId !== null && panel.sessionId !== sessionId)) {
-      return uiResult(403, { error: '面板凭证无效或不属于当前会话。' });
-    }
-    if (!uiActions.includes(args.action) || (args.payload !== undefined && !isObject(args.payload)) ||
-        (args.payload?.runId != null && args.payload.runId !== panel.runId)) {
-      return uiResult(400, { error: '无效的面板操作或任务。' });
-    }
-    const instance = await discoverInstance();
-    if (!instance) return uiResult(503, { error: 'Whiteboard 服务未就绪。' });
-    const payload = args.action === 'changes' ? args.payload : { ...args.payload, runId: panel.runId };
-    const { status, body } = await bridgeRequest(instance, 'ui/rpc', { runId: panel.runId, action: args.action, payload });
-    return uiResult(status, body);
-  }
-  if (!sessionId) {
-    const msg = '宿主未提供当前主会话身份，不能代选最近会话。';
-    if (name === 'whiteboard_open_board') return content(msg);
-    throw new Error(msg);
-  }
+  if (name === 'whiteboard_ui_request') return requestPanel(args, sessionId);
+
+  // Opening an unbound panel gives setup guidance without creating a run.
+  const openBoard = name === 'whiteboard_open_board';
+  const unavailable = message => openBoard ? content(message) : { ...content(message), isError: true };
+  if (!sessionId) return unavailable('宿主未提供当前主会话身份，不能代选最近会话。');
   const session = await loadSession(client, sessionId);
-  if (!session) {
-    const msg = '未收到当前会话的 Whiteboard Hook。请确认插件已加载、Hook 已受信任，并在当前会话发送消息后重试。';
-    if (name === 'whiteboard_open_board') return content(msg);
-    throw new Error(msg);
-  }
+  if (!session) return unavailable('未收到当前会话的 Whiteboard Hook。请确认插件已加载、Hook 已受信任，并在当前会话发送消息后重试。');
   const identity = { client, externalSessionId: sessionId };
-  let binding = await loadBinding(session);
+  const binding = await loadBinding(session);
   if (name === 'whiteboard_start_swarm') {
     if (!args.requirement?.trim()) throw new Error('启动 Swarm 需要提供具体需求。');
     const result = await agentRequest(await ensureInstance(), 'attach', {
       ...args, ...identity, ...(!args.forceNew && binding?.runId ? { runId: binding.runId } : {}),
       workspaceCwd: session.workspaceCwd, model: session.model, modelSource: session.modelSource,
     });
-    binding = { runId: result.run.runId };
-    await saveBinding(session, binding.runId);
+    const { runId } = result.run;
+    await saveBinding(session, runId);
     const roster = Array.isArray(result.team) && result.team.length ? ` 团队：${result.team.join(' ')}。` : '';
-    return content(`${result.created ? '已启动' : '已连接'} Swarm ${binding.runId}。${roster}只读镜像：${result.mirrorPath}`);
+    return content(`${result.created ? '已启动' : '已连接'} Swarm ${runId}。${roster}只读镜像：${result.mirrorPath}`);
   }
-  if (!binding) {
-    const msg = '当前会话尚未绑定白板。请先用斜杠命令或 whiteboard_start_swarm 启动协作。';
-    if (name === 'whiteboard_open_board') return content(msg);
-    throw new Error(msg);
-  }
+  if (!binding) return unavailable('当前会话尚未绑定白板。请先用斜杠命令或 whiteboard_start_swarm 启动协作。');
   const instance = await discoverInstance();
-  if (!instance) {
-    const msg = 'Whiteboard 服务未就绪，请先启动 Whiteboard 或用斜杠命令发起协作。';
-    if (name === 'whiteboard_open_board') return content(msg);
-    throw new Error('Whiteboard 服务未就绪。');
-  }
-  if (name !== 'whiteboard_open_board') {
+  if (!instance) return unavailable(openBoard
+    ? 'Whiteboard 服务未就绪，请先启动 Whiteboard 或用斜杠命令发起协作。'
+    : 'Whiteboard 服务未就绪。');
+  if (!openBoard) {
     const method = name === 'whiteboard_ask_user' ? 'askUser' : name.slice('whiteboard_'.length);
     const { summaryOnly, includeAll, ...params } = args;
     if (method === 'read' && !includeAll && !params.seqs?.length) params.relevantOnly = true;
@@ -215,8 +207,8 @@ async function* frames(input) {
 for await (const frame of frames(process.stdin)) {
   let id = null, reply;
   try {
-    const message = frame && JSON.parse(frame.toString('utf8'));
     if (!frame) throw new SyntaxError('请求过大。');
+    const message = JSON.parse(frame.toString('utf8'));
     if (!isObject(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string' ||
         (message.id !== undefined && typeof message.id !== 'string' && !Number.isSafeInteger(message.id)) ||
         (message.params !== undefined && !isObject(message.params))) {

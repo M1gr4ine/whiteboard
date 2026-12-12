@@ -2,7 +2,6 @@ import type {
   BoardDeltaEvent,
   BoardPost,
   BoardRunMember,
-  ClientKind,
   RoleProfile,
   RunDetail,
   SwarmGroupStatus,
@@ -54,7 +53,7 @@ export interface DerivedThreadGroup {
 }
 
 export interface SquareBotAvatarProps {
-  client?: ClientKind | string;
+  client?: string;
   avatarUrl?: string | null;
   monogram?: string;
   name: string;
@@ -91,14 +90,9 @@ export function SquareBotAvatar({
   className = '',
 }: SquareBotAvatarProps) {
   const isWorking = activity === 'working';
-  const botReducedMotion = reducedMotion || !isWorking;
   const resolvedBotSize = botSize ?? Math.max(14, Math.round(size * 0.6));
   const hasCustomImage = Boolean(avatarUrl && avatarUrl.trim().length > 0);
-  const meta = getClientMeta(
-    (client in { claude: 1, codex: 1, antigravity: 1, deepseek: 1, pi: 1, opencode: 1 }
-      ? client
-      : 'antigravity') as ClientKind,
-  );
+  const meta = getClientMeta(client);
 
   const bg = monogram && !hasCustomImage
     ? 'var(--md-sys-color-primary-container)'
@@ -162,7 +156,7 @@ export function SquareBotAvatar({
             size={resolvedBotSize}
             activity={activity}
             light={isLight}
-            reducedMotion={botReducedMotion}
+            reducedMotion={reducedMotion}
           />
         )}
       </div>
@@ -266,38 +260,14 @@ export function deriveThreadGroups(
 ): DerivedThreadGroup[] {
   const { run, preset, members, posts, stages } = runDetail;
   const isSwarm = preset?.mode === 'swarm';
-  const coordinatorRoleId =
-    preset?.coordinatorRoleId ?? members[0]?.roleId ?? 'tech-lead';
-
-  const visiblePosts =
-    maxSeq !== undefined ? posts.filter((p) => p.seq <= maxSeq) : posts;
-
-  const latestByAuthor = new Map<string, BoardPost>();
-  const activeDispatchedRoles = new Set<string>();
-
-  for (const p of visiblePosts) {
-    if (p.seq <= 1 || p.isDeadChain || p.status === 'retracted' ||
-        p.status === 'expired' || p.supersededBySeq != null) continue;
-    const previous = latestByAuthor.get(p.authorRole);
-    if (!previous || p.seq > previous.seq) latestByAuthor.set(p.authorRole, p);
-    for (const m of p.mentions) {
-      if (m.startsWith('@')) {
-        const rid = m.slice(1).toLowerCase();
-        if (rid !== coordinatorRoleId && rid !== 'user' && rid !== 'all') {
-          activeDispatchedRoles.add(rid);
-        }
-      }
-    }
-  }
-
-  const memberMap = new Map(members.map((m) => [m.roleId, m]));
 
   // A replay may use only a recorded plan snapshot. The current plan and a
   // member's last completion cannot establish historical task state.
   const plan = maxSeq === undefined
     ? run.swarmPlan
-    : resolvePlanSnapshot(visiblePosts, maxSeq);
+    : resolvePlanSnapshot(posts, maxSeq);
   if (isSwarm && plan?.groups.length) {
+    const memberMap = new Map(members.map((m) => [m.roleId, m]));
     return plan.groups.filter((g) => !g.mergedInto).map((g) => {
       const owners = g.ownerRoleIds;
       return {
@@ -343,7 +313,31 @@ export function deriveThreadGroups(
     });
   }
 
-  // Fallback for Swarm before coordinator emits `swarmPlan`: group active non-coordinator members
+  // Only the fallback needs to infer activity from individual posts.
+  const coordinatorRoleId =
+    preset?.coordinatorRoleId ?? members[0]?.roleId ?? 'tech-lead';
+
+  const visiblePosts =
+    maxSeq !== undefined ? posts.filter((p) => p.seq <= maxSeq) : posts;
+
+  const latestByAuthor = new Map<string, BoardPost>();
+  const activeDispatchedRoles = new Set<string>();
+
+  for (const p of visiblePosts) {
+    if (p.seq <= 1 || p.isDeadChain || p.status === 'retracted' ||
+        p.status === 'expired' || p.supersededBySeq != null) continue;
+    const previous = latestByAuthor.get(p.authorRole);
+    if (!previous || p.seq > previous.seq) latestByAuthor.set(p.authorRole, p);
+    for (const m of p.mentions) {
+      if (m.startsWith('@')) {
+        const rid = m.slice(1).toLowerCase();
+        if (rid !== coordinatorRoleId && rid !== 'user' && rid !== 'all') {
+          activeDispatchedRoles.add(rid);
+        }
+      }
+    }
+  }
+
   const wokenWorkers = members.filter(
     (m) =>
       m.roleId !== coordinatorRoleId &&

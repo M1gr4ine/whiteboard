@@ -145,10 +145,15 @@ test('member fallback uses the latest valid evidence without inventing task prog
     assert.ok(!fallbackHtml.includes('0/0'));
     assert.ok(!fallbackHtml.includes('1/1 已完成'));
 
-    const planDetail = { ...runDetail, run: { ...runDetail.run,
-      swarmPlan: { goal: '目标', groups: [{ id: 'g', title: '计划组', status: 'blocked', ownerRoleIds: ['frontend'],
-        children: [{ id: 'sub', title: '子任务', status: 'pending', ownerRoleIds: ['frontend'], summary: '子任务说明' }] }] } },
-      posts: [post(2, 'blocked', { taskId: 'g', body: '阻塞证据', createdAtMs: 2 }),
+    const snapshot = { goal: '目标', groups: [
+      { id: 'g', title: '计划组', status: 'blocked', ownerRoleIds: ['frontend'],
+        children: [{ id: 'sub', title: '子任务', status: 'pending', ownerRoleIds: ['frontend'], summary: '子任务说明' }] },
+      { id: 'other', title: '另一工作组', status: 'pending', ownerRoleIds: ['frontend'] },
+      { id: 'old', title: '旧工作组', status: 'done', ownerRoleIds: ['frontend'], mergedInto: 'g',
+        children: [{ id: 'old-sub', title: '旧子任务', status: 'done', ownerRoleIds: ['frontend'] }] },
+    ] };
+    const planDetail = { ...runDetail, run: { ...runDetail.run, swarmPlan: snapshot },
+      posts: [post(2, 'blocked', { taskId: 'g', body: '阻塞证据', createdAtMs: 2, planSnapshot: snapshot }),
         post(3, 'done', { taskId: 'sub', body: '交付证据', createdAtMs: 3 }),
         post(4, 'changes-requested', { taskId: 'sub', body: '返工证据', createdAtMs: 4 })] };
     const planHtml = renderToStaticMarkup(React.createElement(SwarmGraphTab, { ...graphProps, runDetail: planDetail,
@@ -157,6 +162,18 @@ test('member fallback uses the latest valid evidence without inventing task prog
     assert.ok(planHtml.includes('交付证据'));
     assert.ok(planHtml.includes('返工证据'));
     assert.ok(planHtml.includes('子任务说明'));
+    assert.ok(planHtml.includes('已合并的历史组：旧工作组'));
+    assert.ok(planHtml.includes('旧子任务'));
+    assert.ok(planHtml.includes('data-testid="swarm-hive-cell-g"'));
+    assert.ok(planHtml.includes('data-testid="swarm-hive-cell-other"'));
+    const replayHtml = renderToStaticMarkup(React.createElement(SwarmGraphTab, { ...graphProps, runDetail: planDetail,
+      onOpenThreadInBoard() {},
+      initialView: { mode: 'hive', seq: 3, selectedCellId: 'g', speed: 1, scrollTop: 0 } }));
+    assert.ok(replayHtml.includes('查看看板'));
+    assert.ok(replayHtml.includes('子任务说明'));
+    assert.ok(replayHtml.includes('已合并的历史组：旧工作组'));
+    assert.ok(replayHtml.includes('交付证据'));
+    assert.ok(!replayHtml.includes('返工证据'));
     const flowHtml = renderToStaticMarkup(React.createElement(SwarmGraphTab, { ...graphProps, runDetail: planDetail,
       initialView: { mode: 'mentions', seq: null, selectedCellId: null, speed: 1, scrollTop: 0 } }));
     assert.ok(flowHtml.includes('流转画布，可滚动平移'));

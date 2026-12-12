@@ -432,35 +432,41 @@ function mapOutboxRow(row: OutboxRow): OutboxRecord {
   };
 }
 
+function projectKey(trimmed: string) {
+  const looksLikePath = /[\\/]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed);
+  const normalized = looksLikePath ? normalizeCwd(trimmed) : trimmed.toLowerCase();
+
+  return { looksLikePath, normalized };
+}
+
+function normalizeCwd(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/** Attachments may only reference registered workspaces, even when a run could create one. */
+export function findOfferedProject(
+  projectInput: string | undefined,
+  projects: readonly OfferedProject[],
+): OfferedProject | undefined {
+  const value = projectInput?.trim();
+  if (!value) return projects[0];
+  const { looksLikePath, normalized } = projectKey(value);
+  return projects.find(project => looksLikePath
+    ? normalizeCwd(project.workspaceCwd) === normalized
+    : project.projectId.toLowerCase() === normalized || project.name.toLowerCase() === normalized);
+}
+
 export function canonicalizeProject(
   projectInput: string | undefined,
   offeredProjects: OfferedProject[] = DEFAULT_OFFERED_PROJECTS,
 ): OfferedProject {
-  if (!projectInput || !projectInput.trim()) {
-    return (
-      offeredProjects[0] ?? {
-        projectId: 'whiteboard',
-        name: 'whiteboard',
-        workspaceCwd: process.cwd(),
-      }
-    );
-  }
+  const offered = findOfferedProject(projectInput, offeredProjects);
+  if (offered) return offered;
+  const trimmed = projectInput?.trim();
+  if (!trimmed) return { projectId: 'whiteboard', name: 'whiteboard', workspaceCwd: process.cwd() };
 
-  const trimmed = projectInput.trim();
-  const looksLikePath = /[\\/]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed);
-  const normalizeCwd = (cwd: string) => {
-    const resolved = path.resolve(cwd);
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-  };
-  const normalized = looksLikePath ? normalizeCwd(trimmed) : trimmed.toLowerCase();
-
-  for (const offered of offeredProjects) {
-    if (looksLikePath ? normalizeCwd(offered.workspaceCwd) === normalized :
-        offered.projectId.toLowerCase() === normalized || offered.name.toLowerCase() === normalized) {
-      return offered;
-    }
-  }
-
+  const { looksLikePath, normalized } = projectKey(trimmed);
   const baseName = looksLikePath
     ? path.basename(trimmed.replace(/[\\/]+$/, ''))
     : trimmed;

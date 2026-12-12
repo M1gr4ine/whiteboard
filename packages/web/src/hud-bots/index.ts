@@ -1,4 +1,3 @@
-export { BotMark, type BotMarkProps } from "./BotMark";
 export { HUDArtwork, type HUDArtworkProps } from "./HUDArtwork";
 export {
   agentArtwork,
@@ -10,7 +9,6 @@ export {
 } from "./agent-artwork";
 export {
   AgentBotAvatar,
-  activityToMarkState,
   resolveBotSource,
   type AgentBotActivity,
   type AgentBotAvatarProps,

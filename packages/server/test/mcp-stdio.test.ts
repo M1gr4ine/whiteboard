@@ -19,35 +19,19 @@ function runStdioRoundtrip(engine: BoardEngine, participantKey: string) {
   const stdout = new PassThrough();
   const attached = mcp.attachStdio(stdin, stdout);
   try {
-    const receivedLines: string[] = [];
-    let outBuf = '';
-    stdout.on('data', (chunk: Buffer) => {
-      outBuf += chunk.toString('utf8');
-      let nl = outBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = outBuf.slice(0, nl).trim();
-        outBuf = outBuf.slice(nl + 1);
-        if (line) {
-          receivedLines.push(line);
-        }
-        nl = outBuf.indexOf('\n');
-      }
-    });
-
     const sendRpc = (payload: Record<string, unknown>, chunkSplit = false) => {
-      const before = receivedLines.length;
       const bytes = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
       const t0 = performance.now();
-      if (chunkSplit && bytes.length > 20) {
-        // Deliberately split inside a UTF-8 sequence to test buffer framing
-        stdin.write(bytes.subarray(0, 17));
-        stdin.write(bytes.subarray(17));
+      if (chunkSplit) {
+        const start = bytes.indexOf('中文');
+        assert.notEqual(start, -1);
+        stdin.write(bytes.subarray(0, start + 1));
+        stdin.write(bytes.subarray(start + 1));
       } else {
         stdin.write(bytes);
       }
       const elapsedMs = performance.now() - t0;
-      const responseLine =
-        receivedLines.length > before ? receivedLines[before] : null;
+      const responseLine = stdout.read()?.toString('utf8');
       return {
         elapsedMs,
         response: responseLine
@@ -110,7 +94,7 @@ function runStdioRoundtrip(engine: BoardEngine, participantKey: string) {
     assert.equal(runsTool?.annotations?.readOnlyHint, true);
     assert.deepEqual(askTool?.inputSchema?.properties?.category?.enum, ['ambiguity']);
 
-    // 5) tools/call across all 8 tools (including snake_case + _meta call_id + UTF-8 split)
+    // Check both MCP response representations through the wire protocol.
     const callTool = (
       id: number,
       name: string,
@@ -134,10 +118,9 @@ function runStdioRoundtrip(engine: BoardEngine, participantKey: string) {
       assert.ok(rpc.response?.result, `Tool ${name} returned no result`);
       assert.equal(rpc.response.result.isError, false, `Tool ${name} failed`);
       const content = rpc.response.result.content as Array<{ text: string }>;
-      return {
-        elapsedMs: rpc.elapsedMs,
-        data: JSON.parse(content[0].text) as Record<string, unknown>,
-      };
+      const data = JSON.parse(content[0].text) as Record<string, unknown>;
+      assert.deepEqual(data, rpc.response.result.structuredContent);
+      return { elapsedMs: rpc.elapsedMs, data };
     };
 
     const r1 = callTool(10, 'board_list_workflows', {});
@@ -155,8 +138,8 @@ function runStdioRoundtrip(engine: BoardEngine, participantKey: string) {
       { call_id: participantKey + ':start' },
       true,
     );
-    const run = r2.data.run as { runId: string };
-    assert.ok(run.runId);
+    const run = r2.data.run as { runId: string; title: string };
+    assert.equal(run.title, '中文 MCP 联调测试');
 
     // Replay same _meta.call_id -> idempotentReplay: true
     const r2Replay = callTool(
@@ -231,7 +214,25 @@ function runStdioRoundtrip(engine: BoardEngine, participantKey: string) {
   }
 }
 
-test('3. MCP stdio server protocol roundtrip (all 8 tools, <10ms latency, chunked UTF-8)', t => {
+test('MCP stdio handles multiple frames, CRLF and an unterminated final request', async t => {
+  const engine = new BoardEngine({ dbPath: ':memory:', transport: null });
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const lines = createMcpServer(engine).attachStdio(stdin, stdout);
+  t.after(() => { lines.detach(); engine.close(); });
+  const ping = (id: number) => JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' });
+  const ended = new Promise<void>(resolve => stdin.once('end', resolve));
+  stdin.end([ping(1), '', '{', ping(2)].join('\r\n'));
+  await ended;
+  const responses = stdout.read().toString('utf8').trim().split('\n').map((line: string) => JSON.parse(line));
+  assert.deepEqual(responses, [
+    { jsonrpc: '2.0', id: 1, result: {} },
+    { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: invalid JSON' } },
+    { jsonrpc: '2.0', id: 2, result: {} },
+  ]);
+});
+
+test('MCP stdio roundtrip exercises all tools with chunked UTF-8 and <10ms latency', t => {
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: false, transport: null });
   installLegacyPresets(engine);
   t.after(() => engine.close());

@@ -4,7 +4,6 @@ import {
   isExecutedDirectly,
   resolveDbPath,
   resolveLocalOfferedProjects,
-  resolveMcpCallerFromEnv,
 } from './config.js';
 import { createMcpServer } from './mcp.js';
 
@@ -28,15 +27,13 @@ export function startStdioMcpServer(options?: {
     autoSeedIfEmpty,
   });
 
-  const defaultCaller = resolveMcpCallerFromEnv(process.env);
   const mcpServer = createMcpServer(engine, {
-    defaultCaller,
     onError: (err) => {
       process.stderr.write(`[whiteboard-mcp] error: ${String(err)}\n`);
     },
   });
 
-  const attached = mcpServer.attachStdio(process.stdin, process.stdout);
+  const attached = mcpServer.attachStdio();
 
   let closed = false;
   const close = () => {
@@ -49,14 +46,12 @@ export function startStdioMcpServer(options?: {
   };
 
   process.stdin.once('end', close);
-  process.once('SIGINT', () => {
+  const shutdown = () => {
     close();
     process.exit(0);
-  });
-  process.once('SIGTERM', () => {
-    close();
-    process.exit(0);
-  });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 
   return { close };
 }

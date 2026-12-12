@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { AlertTriangle, Loader2, PanelLeftOpen, Plus, X } from 'lucide-react';
+import { AlertTriangle, PanelLeftOpen, Plus, X } from 'lucide-react';
 import { QuickFind } from './components/QuickFind';
 import { exportMarkdown } from './api/exportMarkdown';
 import type { BoardPostRequest, BoardStartRunRequest, DemoAction } from '@whiteboard/protocol';
@@ -34,11 +34,13 @@ import {
   syncNativeHudMode,
 } from './api/tauriHud';
 import { Sidebar, type MainAreaRoute } from './components/Sidebar';
-import { SettingsView } from './components/SettingsView';
+import { lazyView, ViewLoading } from './components/lazyView';
 import { NewSessionDialog } from './components/NewSessionDialog';
 import { HudModeView } from './components/HudModeView';
-import { EmbeddedBoardView } from './components/embed/EmbeddedBoardView';
-import { GroupChatPane } from './components/chat/GroupChatPane';
+
+const SettingsView = lazyView(() => import('./components/SettingsView').then(m => m.SettingsView));
+const GroupChatPane = lazyView(() => import('./components/chat/GroupChatPane').then(m => m.GroupChatPane));
+const EmbeddedBoardView = lazyView(() => import('./components/embed/EmbeddedBoardView').then(m => m.EmbeddedBoardView));
 
 type ThemeMode = 'dark' | 'light';
 
@@ -679,18 +681,7 @@ export function App() {
                   onShowToast={handleShowToast}
                 />
               ) : state.loading && !state.activeRunDetail ? (
-                <div className="flex flex-1 items-center justify-center gap-2 text-[13px]">
-                  <Loader2
-                    size={18}
-                    className="wb-animate-spin"
-                    style={{ color: 'var(--md-sys-color-primary)' }}
-                  />
-                  <span
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
-                    正在加载…
-                  </span>
-                </div>
+                <ViewLoading />
               ) : state.activeRunDetail ? (
                 <GroupChatPane
                   hasOlder={hasOlder} onLoadOlder={loadOlder} loadingOlder={loadingOlder}

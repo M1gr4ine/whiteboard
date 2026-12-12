@@ -1,15 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createChatRowRegistry, firstVisibleRowIndex, placeholderHeight, shouldMountRow, visitVisibleRows } from '../src/components/chat/rowWindow.ts';
+import { createChatRowRegistry, firstVisibleRowIndex, placeholderHeight, visitVisibleRows } from '../src/components/chat/rowWindow.ts';
 
-test('offscreen rows retain their measured height and interacted rows remain mounted', () => {
-  const visible = new Set(['run:1']);
-  const pinned = new Set(['run:3']);
+test('offscreen rows retain their measured height', () => {
   const heights = new Map([['run:2', 218]]);
-  assert.equal(shouldMountRow(true, 'run:1', visible, pinned), true);
-  assert.equal(shouldMountRow(true, 'run:2', visible, pinned), false);
-  assert.equal(shouldMountRow(true, 'run:3', visible, pinned), true);
-  assert.equal(shouldMountRow(false, 'run:2', visible, pinned), true);
   assert.equal(placeholderHeight(heights, 'run:2'), 218);
   assert.equal(placeholderHeight(heights, 'run:4'), 140);
 });

@@ -11,10 +11,10 @@ import { safeStorage } from '../../api/safeStorage';
 import { isCapabilityWorkflow } from '../../api/swarmUi';
 import { CapabilityBetaBadge } from '../CapabilityBetaBadge';
 import { getMemberBotActivity } from '../chat/chatUtils';
-import { SwarmBoardTab, type SwarmBoardViewState } from './SwarmBoardTab';
+import { lazyView } from '../lazyView';
+import type { SwarmBoardViewState } from './SwarmBoardTab';
 import { resolvePlanSnapshot, resolvePostTaskIds } from './hiveCluster';
-import { SwarmGraphTab, type SwarmGraphViewState } from './SwarmGraphTab';
-import { SwarmMembersTab } from './SwarmMembersTab';
+import type { SwarmGraphViewState } from './SwarmGraphTab';
 import { SwarmOverviewTab } from './SwarmOverviewTab';
 import type {
   BoardFilterState,
@@ -22,6 +22,10 @@ import type {
   FlightDeltaEvent,
   SwarmTabId,
 } from './swarmTypes';
+
+const SwarmBoardTab = lazyView(() => import('./SwarmBoardTab').then(m => m.SwarmBoardTab));
+const SwarmGraphTab = lazyView(() => import('./SwarmGraphTab').then(m => m.SwarmGraphTab));
+const SwarmMembersTab = lazyView(() => import('./SwarmMembersTab').then(m => m.SwarmMembersTab));
 
 const SIDE_WIDTH_STORAGE_KEY = 'whiteboard.swarmSideWidth';
 const DEFAULT_SIDE_WIDTH = 440;

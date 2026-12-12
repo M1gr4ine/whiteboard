@@ -77,46 +77,6 @@ function sdRoundedBox(px, py, cx, cy, hw, hh, r) {
   return Math.hypot(ox, oy) + Math.min(Math.max(qx, qy), 0) - r;
 }
 
-function sdSegment(px, py, ax, ay, bx, by) {
-  const pax = px - ax;
-  const pay = py - ay;
-  const bax = bx - ax;
-  const bay = by - ay;
-  const denom = bax * bax + bay * bay;
-  const h = denom > 0 ? clamp01((pax * bax + pay * bay) / denom) : 0;
-  return Math.hypot(pax - bax * h, pay - bay * h);
-}
-
-function sdTriangle(px, py, x0, y0, x1, y1, x2, y2) {
-  const e0x = x1 - x0, e0y = y1 - y0;
-  const e1x = x2 - x1, e1y = y2 - y1;
-  const e2x = x0 - x2, e2y = y0 - y2;
-  const v0x = px - x0, v0y = py - y0;
-  const v1x = px - x1, v1y = py - y1;
-  const v2x = px - x2, v2y = py - y2;
-
-  const t0 = clamp01((v0x * e0x + v0y * e0y) / (e0x * e0x + e0y * e0y));
-  const t1 = clamp01((v1x * e1x + v1y * e1y) / (e1x * e1x + e1y * e1y));
-  const t2 = clamp01((v2x * e2x + v2y * e2y) / (e2x * e2x + e2y * e2y));
-
-  const pq0x = v0x - e0x * t0, pq0y = v0y - e0y * t0;
-  const pq1x = v1x - e1x * t1, pq1y = v1y - e1y * t1;
-  const pq2x = v2x - e2x * t2, pq2y = v2y - e2y * t2;
-
-  const s = Math.sign(e0x * e2y - e0y * e2x) || 1;
-  const d0 = pq0x * pq0x + pq0y * pq0y;
-  const d1 = pq1x * pq1x + pq1y * pq1y;
-  const d2 = pq2x * pq2x + pq2y * pq2y;
-
-  const c0 = s * (v0x * e0y - v0y * e0x);
-  const c1 = s * (v1x * e1y - v1y * e1x);
-  const c2 = s * (v2x * e2y - v2y * e2x);
-
-  const minD = Math.min(d0, d1, d2);
-  const minC = Math.min(c0, c1, c2);
-  return -Math.sqrt(minD) * Math.sign(minC);
-}
-
 function blendOver(dst, sr, sg, sb, sa) {
   if (sa <= 0) return;
   const outA = sa + dst[3] * (1 - sa);

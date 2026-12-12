@@ -2173,9 +2173,7 @@ export function SettingsView({
                                 sess.state === 'working' ? 'working' : 'idle'
                               }
                               light={isLight}
-                              reducedMotion={
-                                reducedMotion || sess.state !== 'working'
-                              }
+                              reducedMotion={reducedMotion}
                             />
                           </div>
                           <div className="min-w-0">

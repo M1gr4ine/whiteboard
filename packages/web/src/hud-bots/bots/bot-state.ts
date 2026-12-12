@@ -43,7 +43,6 @@ export interface BotCue {
   at: number;
 }
 export const BOT_EVENT_FRESHNESS = 3;
-export const BOT_CARD_LONG_TURN = 600;
 export const BOT_SIGNS: readonly BotSign[] = [
   "exclamation",
   "question",
@@ -110,22 +109,10 @@ export function botPhaseState(phase: BotPhase): BotState {
             : {},
   );
 }
-export function facingFromEdge(
-  edge: "top" | "bottom" | "left" | "right",
-): BotFacing {
-  return ({ top: "down", bottom: "up", left: "right", right: "left" } as const)[
-    edge
-  ];
-}
 export function facingAim(facing: BotFacing): readonly [number, number] {
   return (
     { left: [-0.6, 0], right: [0.6, 0], up: [0, -0.6], down: [0, 0.6] } as const
   )[facing];
-}
-export function cardForReply(start: number | null, end: number): BotCard {
-  return start !== null && end - start >= BOT_CARD_LONG_TURN
-    ? "long-done"
-    : "done";
 }
 export function sameBotState(one: BotState, other: BotState): boolean {
   return (

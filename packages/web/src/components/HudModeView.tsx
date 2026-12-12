@@ -631,7 +631,7 @@ export function HudModeView({
                     size={metrics.botSize}
                     activity={activity}
                     light={isLight}
-                    reducedMotion={reducedMotion || activity !== 'working'}
+                    reducedMotion={reducedMotion}
                   />
                 </div>
               </div>
@@ -782,7 +782,7 @@ export function HudModeView({
                     size={metrics.botSize}
                     activity={activity}
                     light={isLight}
-                    reducedMotion={reducedMotion || activity !== 'working'}
+                    reducedMotion={reducedMotion}
                   />
                 </div>
               </div>

@@ -108,7 +108,7 @@ export async function createAttachmentScope(cwd: string, runId: string): Promise
 export async function removeAttachmentScope(cwd: string, runId: string): Promise<void> {
   if (!RUN.test(runId)) throw new AttachmentError('Invalid attachment scope');
   let directory: string;
-  try { directory = await safePath(cwd, `.whiteboard/attachments/${runId}`); }
+  try { directory = safePath(cwd, `.whiteboard/attachments/${runId}`); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
@@ -119,14 +119,14 @@ export async function removeAttachmentScope(cwd: string, runId: string): Promise
 
 export async function cleanOrphanScopes(cwd: string, hasRun: (runId: string) => boolean, now = Date.now()): Promise<void> {
   let directory: string;
-  try { directory = await safePath(cwd, '.whiteboard/attachments'); }
+  try { directory = safePath(cwd, '.whiteboard/attachments'); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     if (!RUN.test(entry.name) || !entry.isDirectory() || entry.isSymbolicLink() || hasRun(entry.name)) continue;
-    const candidate = await safePath(cwd, `.whiteboard/attachments/${entry.name}`);
+    const candidate = safePath(cwd, `.whiteboard/attachments/${entry.name}`);
     if (now - (await lstat(candidate)).mtimeMs > 10 * 60 * 1000 && !hasRun(entry.name)) await removeAttachmentScope(cwd, entry.name);
   }
 }
@@ -148,13 +148,13 @@ function attachment(scope: string, meta: Metadata): BoardAttachment {
     ...(scope !== '_inbox' ? { url: `/api/runs/${scope}/attachments/${meta.id}` } : {}) };
 }
 
-async function getUpload(cwd: string, scope: string, id: string): Promise<{ meta: Metadata; data: Buffer; file: string }> {
+export async function readUploadedAttachment(cwd: string, scope: string, id: string): Promise<{ meta: Metadata; data: Buffer; file: string }> {
   validateScope(scope);
   if (!ID.test(id)) throw new AttachmentError('Invalid attachment ID');
   const prefix = `.whiteboard/attachments/${scope}/${id}`;
-  const metaFile = await safePath(cwd, prefix + '.json');
+  const metaFile = safePath(cwd, prefix + '.json');
   const meta = JSON.parse((await readRegular(metaFile, 4096)).toString('utf8')) as Metadata;
-  const file = await safePath(cwd, prefix);
+  const file = safePath(cwd, prefix);
   const data = await readRegular(file, MAX_ATTACHMENT_BYTES);
   validateUpload(meta, id, data);
   return { meta, data, file };
@@ -174,10 +174,6 @@ export async function storeUpload(cwd: string, scope: string, kind: UploadKind, 
   return attachment(scope, meta);
 }
 
-export async function readUploadedAttachment(cwd: string, runId: string, id: string) {
-  return getUpload(cwd, runId, id);
-}
-
 export async function previewBoardAttachment(cwd: string, runId: string, item: BoardAttachment) {
   const limit = 2 * 1024 * 1024;
   const relative = item.relPath ?? item.path;
@@ -189,7 +185,7 @@ export async function previewBoardAttachment(cwd: string, runId: string, item: B
     data = Buffer.from(content, 'utf8');
   } else if (relative.toLowerCase().startsWith('.whiteboard/')) {
     if (relative !== `.whiteboard/attachments/${runId}/${item.id}`) throw new AttachmentError('Attachment belongs to another scope');
-    data = (await getUpload(cwd, runId, item.id)).data;
+    data = (await readUploadedAttachment(cwd, runId, item.id)).data;
   } else {
     if (relative.split('/').some(part => part.toLowerCase() === '.whiteboard')) throw new AttachmentError('Internal workspace path');
     const file = safePath(cwd, relative);
@@ -211,26 +207,24 @@ export async function previewBoardAttachment(cwd: string, runId: string, item: B
 }
 
 export async function removeInboxAttachment(cwd: string, id: string): Promise<void> {
-  await getUpload(cwd, '_inbox', id);
+  await readUploadedAttachment(cwd, '_inbox', id);
   for (const suffix of ['', '.json']) {
-    const file = await safePath(cwd, `.whiteboard/attachments/_inbox/${id}${suffix}`);
+    const file = safePath(cwd, `.whiteboard/attachments/_inbox/${id}${suffix}`);
     await rm(file);
   }
 }
 
 export async function cleanInbox(cwd: string, now = Date.now()): Promise<void> {
-  const directory = path.join(await realpath(cwd), '.whiteboard', 'attachments', '_inbox');
   let entries;
   try {
-    await safePath(cwd, '.whiteboard/attachments/_inbox');
-    entries = await readdir(directory);
+    entries = await readdir(safePath(cwd, '.whiteboard/attachments/_inbox'));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
   for (const name of entries) {
     if (!ID.test(name.replace(/\.json$/, ''))) continue;
-    const file = await safePath(cwd, `.whiteboard/attachments/_inbox/${name}`);
+    const file = safePath(cwd, `.whiteboard/attachments/_inbox/${name}`);
     if (now - (await lstat(file)).mtimeMs > 24 * 60 * 60 * 1000) await rm(file);
   }
 }
@@ -240,13 +234,13 @@ export async function claimInboxAttachments(cwd: string, runId: string, items: B
   const results: BoardAttachment[] = [];
   for (const item of items) {
     if (item.relPath !== `.whiteboard/attachments/_inbox/${item.id}`) throw new AttachmentError('New-run attachment must be an inbox upload');
-    const { meta, data } = await getUpload(cwd, '_inbox', item.id);
+    const { meta, data } = await readUploadedAttachment(cwd, '_inbox', item.id);
     const dir = await ensureDirectory(cwd, ['.whiteboard', 'attachments', runId]);
     for (const [name, content] of [[meta.id, data], [meta.id + '.json', Buffer.from(JSON.stringify(meta))]] as const) {
       try { await writeFile(path.join(dir, name), content, { flag: 'wx' }); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const existing = await safePath(cwd, `.whiteboard/attachments/${runId}/${name}`);
+        const existing = safePath(cwd, `.whiteboard/attachments/${runId}/${name}`);
         if (!(await readRegular(existing, MAX_ATTACHMENT_BYTES)).equals(content)) throw new AttachmentError('Attachment claim conflict');
       }
     }
@@ -258,20 +252,27 @@ export async function claimInboxAttachments(cwd: string, runId: string, items: B
 export async function resolveDriverAttachments(cwd: string, runId: string, items: BoardAttachment[], onUnavailable?: (item: BoardAttachment) => void): Promise<DriverTurnAttachment[]> {
   validateScope(runId);
   const root = await realpath(cwd);
-  let inline = 0;
   const result: DriverTurnAttachment[] = [];
+  let inlineImages = 0;
+  function addImage(file: string, name: string, mimeType: string, data: Buffer) {
+    if (data.length <= MAX_INLINE_BYTES && inlineImages < 4) {
+      inlineImages++;
+      result.push({ kind: 'image', name, path: file, mimeType, data: data.toString('base64') });
+    } else {
+      result.push({ kind: 'file', name, path: file, mimeType });
+    }
+  }
+
   for (const item of items) {
     try {
       const relative = item.relPath ?? item.path;
       if (!relative || !['file', 'image', 'snippet'].includes(item.kind)) continue;
       if (relative.toLowerCase().startsWith('.whiteboard/')) {
         if (relative !== `.whiteboard/attachments/${runId}/${item.id}`) throw new AttachmentError('Attachment belongs to a different run');
-        const { meta, data, file } = await getUpload(root, runId, item.id);
+        const { meta, data, file } = await readUploadedAttachment(root, runId, item.id);
         if (item.kind !== meta.kind) throw new AttachmentError('Attachment kind mismatch');
-        const useInline = meta.kind === 'image' && data.length <= MAX_INLINE_BYTES && inline < 4;
-        if (useInline) inline++;
-        result.push({ kind: useInline ? 'image' : meta.kind === 'image' ? 'file' : meta.kind, name: meta.label, path: file,
-          mimeType: meta.mimeType, ...(useInline ? { data: data.toString('base64') } : {}) });
+        if (meta.kind === 'image') addImage(file, meta.label, meta.mimeType, data);
+        else result.push({ kind: meta.kind, name: meta.label, path: file, mimeType: meta.mimeType });
         continue;
       }
       if (relative.split('/').some(part => part.toLowerCase() === '.whiteboard')) throw new AttachmentError('Invalid attachment path');
@@ -282,10 +283,7 @@ export async function resolveDriverAttachments(cwd: string, runId: string, items
         const data = await readRegular(file, MAX_ATTACHMENT_BYTES);
         const mimeType = imageMime(data);
         if (!mimeType || (item.mimeType && item.mimeType !== mimeType)) throw new AttachmentError('Image content does not match MIME type');
-        const useInline = data.length <= MAX_INLINE_BYTES && inline < 4;
-        if (useInline) inline++;
-        result.push({ kind: useInline ? 'image' : 'file', name: path.basename(file), path: file, mimeType,
-          ...(useInline ? { data: data.toString('base64') } : {}) });
+        addImage(file, path.basename(file), mimeType, data);
       } else result.push({ kind: item.kind === 'snippet' ? 'snippet' : 'file', name: path.basename(file), path: file });
     } catch (error) {
       if (!onUnavailable || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -314,8 +312,9 @@ export async function listWorkspaceFiles(cwd: string, query: string, limit: numb
     fileLists.set(root, cached);
   }
   const files: Array<{ path: string; name: string }> = [];
+  const search = query.toLowerCase();
   for (const relative of cached.paths) {
-    if (!relative.toLowerCase().includes(query.toLowerCase()) ||
+    if (!relative.toLowerCase().includes(search) ||
         relative.split('/').some(part => excludedDirectories.has(part.toLowerCase()))) continue;
     try {
       const file = resolveWorkspaceFile(root, relative);

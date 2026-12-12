@@ -13,14 +13,19 @@ import { installLegacyPresets } from './fixtures/legacy-presets.js';
 const image = Buffer.from('89504e470d0a1a0a00000000', 'hex');
 const runId = 'run_111111111111';
 
-test('uploaded images are scoped, content checked and limited to four inline blocks', async () => {
+test('uploads and workspace images share the four inline slots and respect scope and content checks', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-attachments-'));
   try {
     const inbox = await storeUpload(cwd, '_inbox', 'image', 'image.png', 'image/png', image);
     await createAttachmentScope(cwd, runId);
     const [claimed] = await claimInboxAttachments(cwd, runId, [inbox]);
-    const delivered = await resolveDriverAttachments(cwd, runId, Array(5).fill(claimed));
-    assert.deepEqual(delivered.map(item => item.kind), ['image', 'image', 'image', 'image', 'file']);
+    await writeFile(path.join(cwd, 'local.png'), image);
+    const local = { id: 'local', kind: 'image' as const, label: 'local.png', relPath: 'local.png' };
+    const delivered = await resolveDriverAttachments(cwd, runId, [claimed, local, claimed, local, claimed, local]);
+    assert.deepEqual(delivered.map(item => item.kind), ['image', 'image', 'image', 'image', 'file', 'file']);
+    assert.equal(delivered[1].data, image.toString('base64'));
+    assert.equal(delivered[4].data, undefined);
+    assert.equal(delivered[5].data, undefined);
     assert.equal(delivered[0].data, image.toString('base64'));
     await assert.rejects(resolveDriverAttachments(cwd, 'run_222222222222', [claimed]), /different run/);
     await assert.rejects(storeUpload(cwd, runId, 'image', 'bad.png', 'image/png', Buffer.from('not an image')), /MIME/);

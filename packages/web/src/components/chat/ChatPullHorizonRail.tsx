@@ -56,7 +56,6 @@ export interface ChatPullHorizonCellProps {
   isLight: boolean;
   recentlyPulledRoleIds: ReadonlySet<string>;
   reducedMotion: boolean;
-  onPullBoard?: (roleId: string) => void;
 }
 
 /**
@@ -73,7 +72,6 @@ export function ChatPullHorizonCell({
   isLight,
   recentlyPulledRoleIds,
   reducedMotion,
-  onPullBoard,
 }: ChatPullHorizonCellProps) {
   const runId = runDetail.run.runId;
   const hasCursors = anchoredMembers.length > 0;

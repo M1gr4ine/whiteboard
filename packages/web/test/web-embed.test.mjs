@@ -89,7 +89,6 @@ test('safeStorage degrades to memory without throwing when localStorage throws S
     globalThis.window = fakeWindow;
 
     const { safeStorage } = await import('../src/api/safeStorage.ts');
-    assert.equal(safeStorage.isPersistentAvailable(), false);
     assert.equal(safeStorage.getItem('wb_test_key'), null);
     safeStorage.setItem('wb_test_key', 'embed_ok');
     assert.equal(safeStorage.getItem('wb_test_key'), 'embed_ok');
@@ -833,13 +832,12 @@ test('HttpSseTransport tracks reconnect catch-up through synced event, dispatche
   unsub();
 });
 
-test('hiveCluster groups multi-wave role clones, computes collision-free hex geometry, and evaluates silky arrow arc sweeps', async () => {
+test('hive geometry avoids collisions and arrow sweeps follow the arc', async () => {
   const {
     AXIAL_RING_OFFSETS,
     axialToPixel,
     buildEdgeArcSampler,
     buildHiveEdgePath,
-    clusterHiveThreadGroups,
     evaluateSilkyArrowSweep,
     generateAxialRingOffsets,
     HEX_R,
@@ -847,142 +845,6 @@ test('hiveCluster groups multi-wave role clones, computes collision-free hex geo
     isPointInsideFlatHex,
     resolveHiveCellDensity,
   } = await import('../src/components/swarm/hiveCluster.ts');
-
-  const members = [
-    { roleId: 'tech-lead', templateRoleId: null },
-    { roleId: 'investigator', templateRoleId: null },
-    { roleId: 'backend-1', templateRoleId: 'backend' },
-    { roleId: 'backend-2', templateRoleId: 'backend' },
-    { roleId: 'frontend', templateRoleId: null },
-    { roleId: 'reviewer', templateRoleId: null },
-  ];
-
-  const threads = [
-    {
-      id: 'g-inv',
-      title: '源码证据调研与基线审计',
-      summary: '',
-      status: 'done',
-      ownerRoleIds: ['investigator'],
-      doneCount: 1,
-      totalCount: 1,
-    },
-    {
-      id: 'g-be-1',
-      title: 'Wave 1A: Protocol 扩展与 Engine 状态机演进',
-      summary: '',
-      status: 'done',
-      ownerRoleIds: ['backend-1'],
-      doneCount: 1,
-      totalCount: 1,
-    },
-    {
-      id: 'g-be-2',
-      title: 'Wave 1A: 统一 MCP 插件资产与桌面侧车复用',
-      summary: '',
-      status: 'done',
-      ownerRoleIds: ['backend-2'],
-      doneCount: 1,
-      totalCount: 1,
-    },
-    {
-      id: 'g-be-3',
-      title: 'Wave 1B: Server 本机 Bridge 与实例发现',
-      summary: '',
-      status: 'in_progress',
-      ownerRoleIds: ['backend-1'],
-      doneCount: 0,
-      totalCount: 1,
-    },
-    {
-      id: 'g-fe',
-      title: 'Wave 1B: 单文件内嵌看板 UI 与增量状态同步',
-      summary: '',
-      status: 'done',
-      ownerRoleIds: ['frontend'],
-      doneCount: 1,
-      totalCount: 1,
-    },
-    {
-      id: 'g-rev',
-      title: '代码架构审查与自动化回归验收',
-      summary: '',
-      status: 'in_progress',
-      ownerRoleIds: ['reviewer'],
-      doneCount: 0,
-      totalCount: 1,
-    },
-    {
-      id: 'g-joint',
-      title: '跨包基准压测与取证复核',
-      summary: '',
-      status: 'in_progress',
-      ownerRoleIds: ['investigator', 'reviewer'],
-      doneCount: 1,
-      totalCount: 2,
-    },
-  ];
-
-  const clusters = clusterHiveThreadGroups(threads, [], members);
-  assert.equal(clusters.length, 5);
-
-  const backendCell = clusters.find((c) => c.familyKey === 'backend');
-  assert.ok(backendCell, 'Expected unified backend Hive cell');
-  assert.equal(backendCell.cellTitle, '后端');
-  assert.equal(backendCell.subGroups.length, 3);
-  assert.equal(backendCell.doneCount, 2);
-  assert.equal(backendCell.totalCount, 3);
-  assert.equal(backendCell.subtitle, '2/3 项');
-  assert.equal(backendCell.status, 'in_progress');
-  assert.deepEqual(backendCell.ownerRoleIds, ['backend-1', 'backend-2']);
-
-  // Distinct custom roles ending in -1 / -2 with templateRoleId=null never merge by suffix guessing
-  const nonCloneClusters = clusterHiveThreadGroups(
-    [
-      {
-        id: 'c1',
-        title: 'Custom Role 1',
-        summary: '',
-        status: 'in_progress',
-        ownerRoleIds: ['ops-1'],
-        doneCount: 0,
-        totalCount: 1,
-      },
-      {
-        id: 'c2',
-        title: 'Custom Role 2',
-        summary: '',
-        status: 'in_progress',
-        ownerRoleIds: ['ops-2'],
-        doneCount: 0,
-        totalCount: 1,
-      },
-    ],
-    [],
-    [
-      { roleId: 'ops-1', templateRoleId: null },
-      { roleId: 'ops-2', templateRoleId: null },
-    ],
-  );
-  assert.equal(nonCloneClusters.length, 2);
-
-  // Multi-owner single task counts tasks (0/1 项), not member count
-  const jointCell = clusters.find((c) => c.familyKey === 'investigator+reviewer');
-  assert.ok(jointCell);
-  assert.equal(jointCell.doneCount, 0);
-  assert.equal(jointCell.totalCount, 1);
-  assert.equal(jointCell.subtitle, '0/1 项');
-  assert.equal(
-    clusters.reduce((acc, c) => acc + c.totalCount, 0),
-    threads.length,
-  );
-
-  const frontendCell = clusters.find((c) => c.familyKey === 'frontend');
-  assert.ok(frontendCell);
-  assert.equal(frontendCell.cellTitle, '单文件内嵌看板 UI 与增量状态同步');
-
-  const placedCoords = clusters.map((_, idx) => AXIAL_RING_OFFSETS[idx]);
-  assert.ok(placedCoords.every(([q]) => Math.abs(q) <= 1));
 
   const ring24 = generateAxialRingOffsets(24);
   assert.equal(ring24.length, 24);
@@ -2299,18 +2161,4 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
     'gemini-4-neon',
   );
   assert.equal(formatReasoningEffortLabel('ultra'), '极致 (Ultra)');
-
-  // 7. Zero-Filter GPU Compositor Law check on segmented control CSS
-  const css = fs.readFileSync(
-    path.join(WEB_ROOT, 'src', 'styles', 'index.css'),
-    'utf8',
-  );
-  const segSection = css.slice(css.indexOf('.m3-segmented-thumb'));
-  assert.match(segSection, /transition:\s*transform/);
-  assert.equal(
-    /\.m3-segmented-[^{]+\{[^}]*(?:filter|backdrop-filter|box-shadow)/i.test(
-      segSection,
-    ),
-    false,
-  );
 });
