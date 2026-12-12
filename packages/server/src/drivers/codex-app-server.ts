@@ -226,7 +226,7 @@ export class CodexAppServerDriver implements AgentDriver {
       });
       this.rpc = rpc;
       try {
-        await rpc.request('initialize', { clientInfo: { name: 'whiteboard', title: 'Whiteboard', version: '0.2.2' }, capabilities: null });
+        await rpc.request('initialize', { clientInfo: { name: 'whiteboard', title: 'Whiteboard', version: '0.2.3' }, capabilities: null });
         rpc.notify('initialized');
         return rpc;
       } catch (error) {

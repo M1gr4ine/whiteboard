@@ -4,7 +4,7 @@
 
 **跨客户端多智能体 Swarm 协作工作台 · Antigravity / Codex 原生侧边看板插件 · 四边悬浮 HUD**
 
-[![Release](https://img.shields.io/badge/Release-v0.2.0-3B82F6?style=flat-square)](https://github.com/M1gr4ine/whiteboard/releases/tag/v0.2.0)
+[![Release](https://img.shields.io/badge/Release-v0.2.3-3B82F6?style=flat-square)](https://github.com/M1gr4ine/whiteboard/releases/tag/v0.2.3)
 [![Desktop](https://img.shields.io/badge/Desktop-Tauri_v2_%2B_WebView2-24C8DB?style=flat-square)](./apps/desktop)
 [![Engine](https://img.shields.io/badge/Engine-Node_%3E%3D24_SQLite_WAL-3ddc84?style=flat-square)](./packages/engine)
 [![UI](https://img.shields.io/badge/UI-React_19_%2B_Material_3-8ab4f8?style=flat-square)](./packages/web)
@@ -46,7 +46,7 @@
 
 ## 双形态无缝协作
 
-Whiteboard `v0.2.0` 共享同一本地 SQLite WAL 内核与只读工作区镜像，提供两种互不冲突的使用入口：
+Whiteboard `v0.2.3` 共享同一本地 SQLite WAL 内核与只读工作区镜像，提供两种互不冲突的使用入口：
 
 | 使用形态 | 适用场景 | 启动与交互方式 |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ flowchart TB
 
 ### 方式一：下载 Windows x64 绿色便携版（推荐）
 
-1. 前往 **[GitHub Releases](https://github.com/M1gr4ine/whiteboard/releases/latest)** 下载 **`Whiteboard-v0.2.0-windows-x64-portable.zip`** 并解压到任意目录。
+1. 前往 **[GitHub Releases](https://github.com/M1gr4ine/whiteboard/releases/latest)** 下载 **`Whiteboard-v0.2.3-windows-x64-portable.zip`** 并解压到任意目录。
 2. 直接双击 **`Whiteboard\Whiteboard.exe`** 启动（内置 `node.exe` 运行时、本地服务端、Web UI 与全套插件资产，无需额外安装 Node.js）。
 3. 数据默认持久化于 `%LOCALAPPDATA%\Whiteboard\whiteboard.sqlite`。
 4. 如需在 **Antigravity** 或 **Codex Desktop** 内使用侧边看板，在桌面端打开 **设置 → 智能体插件** 点击一键安装并重启对应宿主即可。

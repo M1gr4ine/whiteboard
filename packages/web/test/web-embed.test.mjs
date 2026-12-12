@@ -45,7 +45,7 @@ function makeCanonicalBootstrapBody(overrides = {}) {
       uptimeMs: 1200,
       globalRevision: 2,
       platform: 'win32',
-      version: '0.2.2',
+      version: '0.2.3',
     },
     ...overrides,
   };

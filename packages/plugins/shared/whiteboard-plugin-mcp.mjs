@@ -162,7 +162,7 @@ async function handle(message) {
     case 'initialize': {
       const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
       return { result: { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
-        serverInfo: { name: 'whiteboard', version: '0.2.2' }, capabilities: { tools: {}, resources: {} } } };
+        serverInfo: { name: 'whiteboard', version: '0.2.3' }, capabilities: { tools: {}, resources: {} } } };
     }
     case 'ping': return { result: {} };
     case 'tools/list': return { result: { tools } };
