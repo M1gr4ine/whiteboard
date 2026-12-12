@@ -36,13 +36,13 @@ Antigravity 和 Codex 可以从当前会话发起协作，直接在侧栏里查�
   <img src="./docs/screenshots/v1.0/plugin.jpg" alt="Whiteboard 完整插件的嵌入式协作看板" />
 </p>
 
-### CLI 原生插件版 · 写代码时查看进度
+### CLI 原生插件版 · 在 Claude Code 里跟进任务
 
-这里以 OpenCode 为例。左侧继续讨论缓存策略，右侧查看同一任务的分工、最新消息和待拍板问题。只读看板按需刷新，发帖和拍板回到白板完成。
+在 Claude Code 中输入 `/whiteboard`，就能一边对话，一边在右侧原生窗格里查看分工、近期消息和待拍板的问题。只读窗格支持刷新、翻页和切换任务。发帖和拍板请回到白板。
 
-![OpenCode 原生终端右栏显示离线阅读任务和第 6 条待拍板问题](./docs/screenshots/v1.0/opencode.jpg)
+![Claude Code 的 Whiteboard 窗格显示离线阅读任务的三项分工和待拍板问题「缓存保留多久？」](./docs/screenshots/v1.0/claude-code.jpg)
 
-<sub>三张图使用同一份隔离演示数据。插件图来自发布包内的嵌入式看板，终端图由实际 OpenCode 会话输出渲染。详见[实测说明](./docs/宿主适配与验证.md#验证范围)。</sub>
+<sub>三张图展示同一项离线阅读演示任务。终端图来自 Claude Code 的实际输出，左侧回复由本机模拟服务提供。详见[实测说明](./docs/宿主适配与验证.md#验证范围)。</sub>
 
 ## 快速开始
 
