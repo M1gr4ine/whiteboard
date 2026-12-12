@@ -11,6 +11,7 @@ export function renderBoardPost(post: BoardPost): string {
     post.taskId ? 'taskId: ' + post.taskId : null,
     post.withdrawnRoleIds?.length ? '已撤销原派工，以下成员无需执行：' + post.withdrawnRoleIds.join('、') : null,
     post.mentions.join(' '),
+    post.statusTag === 'changes-requested' && post.summary && post.summary !== post.body ? post.summary : null,
     post.body,
     ...(post.attachments.length ? ['Attachments:', ...post.attachments.map(item => {
       const location = item.relPath ?? item.path ?? item.url;

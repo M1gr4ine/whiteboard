@@ -1,0 +1,6 @@
+{
+  "name": "whiteboard",
+  "version": "1.0.0",
+  "description": "在 Claude Code 中用 /whiteboard 打开当前项目的只读协作看板。",
+  "author": { "name": "Whiteboard" }
+}

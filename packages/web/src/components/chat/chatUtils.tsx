@@ -8,6 +8,8 @@ import type {
 } from '@whiteboard/protocol';
 import { AgentBotAvatar, type AgentBotActivity } from '../../hud-bots';
 import { getRoleDisplayName, resolveRoleProfile } from '../../api/format';
+import { cleanHumanBriefText } from '../../api/planText';
+export { cleanHumanBriefText };
 
 /** Returns the custom uploaded avatar URL for a role (falling back to template role for numbered clones). */
 export function getRoleAvatarUrl(
@@ -332,16 +334,6 @@ export function useNowTick(enabled: boolean, intervalMs = 250): number {
     return () => window.clearInterval(id);
   }, [enabled, intervalMs]);
   return now;
-}
-
-/**
- * Strips raw protocol status prefixes (`[done]`, `[approved]`, etc.) so human briefs
- * read like crisp natural messages rather than wire logs.
- */
-export function cleanHumanBriefText(body: string): string {
-  return body
-    .replace(/^\s*\[(done|approved|changes-requested|blocked)\]\s*/i, '')
-    .trim();
 }
 
 /**

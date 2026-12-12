@@ -30,6 +30,10 @@ const html = fs.readFileSync(OUTPUT_HTML, 'utf8');
 const byteLength = Buffer.byteLength(html, 'utf8');
 const mib = (byteLength / (1024 * 1024)).toFixed(3);
 
+if (html.includes('__VITE_PRELOAD__')) {
+  throw new Error('Unresolved Vite preload marker in the embedded sidebar. Check generateBundle hook order.');
+}
+
 if (byteLength <= 0 || byteLength >= MAX_EMBED_BYTES) {
   throw new Error(
     `Embed HTML size ${byteLength} bytes (${mib} MiB) exceeds < 2 MiB budget (${MAX_EMBED_BYTES} bytes)`,

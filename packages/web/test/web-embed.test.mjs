@@ -45,7 +45,7 @@ function makeCanonicalBootstrapBody(overrides = {}) {
       uptimeMs: 1200,
       globalRevision: 2,
       platform: 'win32',
-      version: '0.2.3',
+      version: '1.0.0',
     },
     ...overrides,
   };
@@ -69,6 +69,7 @@ test('single-file whiteboard-embed.html is < 2 MiB with all CSS/JS/PNG assets in
   assert.match(html, /<style>[\s\S]+<\/style>/i);
   assert.match(html, /<script type="module">[\s\S]+<\/script>/i);
   assert.match(html, /data:image\/png;base64,/);
+  assert.equal(html.includes('__VITE_PRELOAD__'), false, 'unresolved preload marker breaks lazy views in the sidebar');
 
   assert.equal(/<script\b[^>]*\bsrc=/i.test(html), false);
   assert.equal(/<link\b[^>]*\bhref=/i.test(html), false);

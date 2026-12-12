@@ -1,29 +1,30 @@
 # 白板（Whiteboard）演进路线图
 
-> 当前版本：v0.2.3 · 最后核对：2026-12-13
-
----
+> 当前版本：v1.0.0 · 最后核对：2026-12-13
 
 ## 当前待办（Next）
 
-- [ ] **[P0] ACP 驱动取消超时处理**（`packages/server/src/drivers`）：为 `AcpDriver` 增加 `session/cancel` 超时后的进程终止与会话隔离恢复，避免暂停运行后后台任务继续执行。
-- [ ] **[P1] 长方案自动归档**（`apps/desktop`）：在已有手动导出基础上，补充可选的自动归档、存储位置与清理设置。
-
----
-
 ## 规划中（Backlog）
 
-- [ ] **[P1] 外部主协调离线唤醒兜底**（`packages/plugins` · `packages/web`）：当前事件驱动唤醒依赖 MCP Apps 侧栏保持打开且宿主声明支持 `hostCapabilities.message`；待宿主开放后台会话原生推送能力后，补齐侧栏关闭或无 `ui/message` 宿主下的静默唤醒。
-- [ ] **[P1] Claude Code 原生侧栏集成**（`packages/plugins` · `packages/server/src/integrations`）：验证宿主原生 Pane 对 Whiteboard React 看板或精简视图的承载能力，补齐除托管驱动外的宿主内侧边协作入口。
-- [ ] **[P1] DeepSeek Harness 原生侧栏集成**（`packages/plugins/deepseek`）：当前已落地 `skill_only` 技能与只读镜像协同；待验证实际分发版本的原生 UI 扩展槽后再接入内嵌侧边看板。
-- [ ] **[P1] `autoloop` 自动任务发现与配额感知退避**（`packages/server` · `packages/engine`）：监听仓库 `TODO.autoloop.md`、GitHub Issue / PR 检查失败及定时健康巡检，内置指纹去重与配额阈值自动退避，支持「推入待确认卡片」与「静默自驱开跑」两种策略。
-- [ ] **[P1] 飞书（`lark-ws`）交互式卡片双向同步**（`packages/server` · `packages/protocol`）：基于飞书出站 WebSocket 无公网长连接，仅在 `board_ask_user` 拍板、交付完成或暂停时推送卡片 2.0，实现移动端拍板与桌面 HUD 原子单赢同步。
-- [ ] **[P2] 原版 HUD 通知提醒功能整合**（`packages/web` · `apps/desktop`）：参考原版 Agent HUD 提醒能力，在任务完成、需要拍板（`ask_user` / `user_gate`）或出现阻塞/失败时提供轻量 HUD 状态/提示音提醒与一键跳转对应会话（低优先级 / 非紧急）。
-- [ ] **[P2] 能力编排同伴返工熔断守卫**（`packages/engine`）：在 `swarmStyle = 'capability'` 下统计同主题/同对成员的连续 `changes-requested` 返工轮次，超过阈值（默认 2 轮）时由引擎硬收口至主导人裁决，防止同伴自发往返死循环。
-
----
+- [ ] **[P1] 外部主协调离线唤醒**（`packages/plugins` · `packages/web`）：待宿主提供后台会话推送接口后，补齐 MCP Apps 侧栏关闭或缺少 `ui/message` 能力时的唤醒。
+- [ ] **[P1] 自动发现任务与配额退避**（`packages/server` · `packages/engine`）：从 `TODO.autoloop.md`、GitHub Issue、PR 检查和定时巡检中发现任务，去重后按配额退避，支持先确认或自动启动。
+- [ ] **[P1] 飞书交互卡片双向同步**（`packages/server` · `packages/protocol`）：通过出站 WebSocket 同步拍板、完成与暂停事件，确保移动端与桌面同时答复时仅首次提交生效。
+- [ ] **[P2] HUD 通知**（`packages/web` · `apps/desktop`）：任务完成、等待拍板、阻塞或失败时提供可选提示音和状态提醒，支持直接跳转到对应会话。
 
 ## 已完成（Shipped）
+
+### v1.0.0
+
+- [x] **[feat] Claude Code 原生看板**（`packages/plugins/claude`）：输入 `/whiteboard` 打开只读 Pane，支持切换任务、翻页和刷新。
+- [x] **[feat] DeepSeek Harness 右侧看板**（`packages/plugins/deepseek` · `packages/server`）：识别自定义安装目录下的 DSH，启用本地插件包后可在右栏查看当前工作区的分工、拍板和近期帖子。
+- [x] **[feat] Pi 看板和托管派工**（`packages/plugins/pi` · `packages/server`）：在输入框上方显示只读看板，通过 RPC 为各角色限定工具和工作区，支持取消与续接。
+- [x] **[feat] OpenCode 看板和托管派工**（`packages/plugins/opencode` · `packages/server`）：在终端会话右栏显示只读看板，通过 ACP 选择模型、校验写入权限并续接任务。
+- [x] **[feat] 六种宿主统一管理**（`packages/server/src/integrations` · `packages/web`）：设置页区分完整插件和只读看板，列出版本、安装路径与启用步骤，更新和卸载时保留本地编辑。
+- [x] **[fix] 完整插件侧栏白屏**（`packages/web`）：在 Vite 处理完动态导入后再内联单文件看板，构建和测试均检查未解析的预加载标记。
+- [x] **[fix] 只读看板消息预览**（`packages/plugins/shared`）：移除镜像中的独立收件人行，避免群发标记和重复成员名混入帖子正文。
+- [x] **[fix] ACP 暂停超时与恢复**（`packages/server/src/drivers`）：按会话隔离进程，取消后 5 秒仍未结束时仅终止该会话的进程树，恢复时按宿主能力重连。
+- [x] **[fix] 能力编排返工上限**（`packages/engine`）：按阶段、任务或讨论串及成员对累计返工，第三次起只通知主导人裁决，编辑和重启后仍生效。
+- [x] **[feat] 长方案自动归档**（`apps/desktop` · `packages/web`）：桌面主窗口可选自动保存新收到的决策卡与长篇交付，支持设置位置、保留期和清理过期副本。
 
 ### v0.2.3
 
@@ -53,7 +54,11 @@
 - [x] **[feat] 主流智能体插件一键装卸、精简 5 角色与审查回流裁决**（`packages/plugins` · `packages/server` · `packages/engine`）：新增 Antigravity/Codex 单文件侧边看板插件与 DeepSeek `skill_only` 技能的一键安装/更新/卸载，内置角色精简为 5 个，Swarm 下审查与非主导人 `changes-requested` 强制仅回流主导人裁决。
 - [x] **[feat] 实时配额遥测与重置倒计时同步**（`packages/server/src/usage` · `packages/web`）：接入 Antigravity（含 `5h`/`7d` 窗口）、Codex、Claude 用量窗口与 DeepSeek API 余额，每 3 分钟自动刷新并同步至设置页、HUD 配额圆环及重置倒计时。
 
-### v0.1.x
+### v0.1.1
+
+- [x] **[feat] 从对话新建任务**（`packages/web` · `apps/desktop`）：通过原生目录选择器选取项目，发送首条消息后自动生成标题，并将 HUD 入口收拢为一个按钮。
+
+### v0.1.0
 
 - [x] **[feat] 宿主原生 `AgentDriver` 与零全局 MCP 架构**（`packages/server/src/drivers`）：落地 `CodexAppServerDriver`、`AcpDriver`（`agy acp` / `dsh --profile acp`）与 `ClaudeStreamDriver`，通过协议流回执 `whiteboard-receipt` 与工作区只读镜像 `.whiteboard/run-<runId>.md` 闭环协作。
 - [x] **[fix] HUD 贴边拖拽卡死修复与非模态光标跟踪**（`apps/desktop/src-tauri` · `packages/web`）：Windows 端移除模态 `start_dragging()`，改为 `GetCursorPos` + `VK_LBUTTON` 非模态跟踪经 `run_on_main_thread` 串行落位，并以 `is_dragging` 原子门控屏蔽拖拽期悬停扩缩窗竞争。

@@ -625,7 +625,7 @@ export class DoorbellManager {
     if (provider && !provider.atStart && !provider.perMessage) {
       return null;
     }
-    return member.effectiveModel ?? provider?.defaultModel ?? null;
+    return member.effectiveModel ?? (provider?.defaultModel || null);
   }
 
 }

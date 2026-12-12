@@ -7,7 +7,7 @@ import { renderBoardPost, WorkspaceBoardMirror, type MirrorSnapshot } from './mi
 import { parseAgentTurnOutput } from './receipt.js';
 import type { AgentDriver, DriverProgressEvent, DriverTurnCompletion, DriverTurnRequest } from './types.js';
 
-type Slot = { eventId?: string; runId: string; roleId: string; startRevision: number; client: ClientKind; sessionId?: string; stop: AbortController; accepted: Promise<DeliveryResult> };
+type Slot = { eventId?: string; runId: string; roleId: string; startRevision: number; client: ClientKind; sessionId?: string; cancellation?: Promise<void>; stop: AbortController; accepted: Promise<DeliveryResult> };
 
 export interface HostTransportOptions {
   drivers: AgentDriver[];
@@ -44,6 +44,7 @@ function initialPrompt(p: Delivery, snapshot: MirrorSnapshot, roleProfiles: Role
     '等待用 {"action":"no_op"}，不轮询。用户拍板用 action=ask_user，附 question、whyAsking、options:[{id,label}]。',
   ];
   if (swarm && !lead) rules.push('单任务交付在回执带原派工的 taskId 和 replyTo，无法确认归属时省略 taskId。');
+  if (capability) rules.push('同一对成员在同一任务或讨论串的第三次 changes-requested 只发给主导人裁决，被审者等重新派工。');
   if (lead) {
     rules.push('按交付目标维护稳定任务树，一级建议 2–6 组、标题 4–10 汉字，按实际规模调整。跨轮沿用 id，子任务 children 只嵌套一层，返工、复测和并行实例留在原组。保留已完成项及用户锁定项，合并用 mergedInto 指向保留组。更新 swarmPlan 时填 expectedPlanSeq（当前 updatedBySeq，首次 0），新增、调整、返工写 changeReason 并引用依据。旧版本先重读，别重复派工。不改树时派工也要在回执顶层写 expectedPlanSeq。单任务消息带 taskId，多组不确定时省略。');
     if (capability) {
@@ -157,14 +158,23 @@ export class HostAgentTransport implements DoorbellTransport {
   }
 
   private releaseSlot(key: string, runId: string): void {
-    if (!this.slots.delete(key)) return;
-    if (!this.slots.size) {
-      clearInterval(this.stopWatch);
-      this.stopWatch = undefined;
-    }
-    if (!this.closed && !this.hasActiveTurn(runId)) {
-      this.engine.notifyStoppedHostTurnSettled(runId);
-    }
+    const slot = this.slots.get(key);
+    if (!slot) return;
+    const release = () => {
+      if (this.slots.get(key) !== slot) return;
+      this.slots.delete(key);
+      if (!this.slots.size) {
+        clearInterval(this.stopWatch);
+        this.stopWatch = undefined;
+      }
+      if (!this.closed && !this.hasActiveTurn(runId)) {
+        this.engine.notifyStoppedHostTurnSettled(runId);
+      }
+    };
+    // A prompt can reject before its process tree has exited. Keep recovery
+    // gated, and let concurrent stop callers await the same cancellation.
+    if (slot.cancellation) void slot.cancellation.then(release, release).catch(this.onError);
+    else release();
   }
 
   recoverRun(runId: string): RecoverRunResponse {
@@ -232,14 +242,15 @@ export class HostAgentTransport implements DoorbellTransport {
   async stopRun(runId: string, revision?: number): Promise<void> {
     const cancellations: Promise<void>[] = [];
     for (const slot of this.slots.values()) {
-      if (slot.runId !== runId || slot.stop.signal.aborted || (revision !== undefined && slot.startRevision >= revision)) continue;
-      this.liveActivity.clear(runId, slot.roleId);
-      slot.stop.abort();
-      if (!slot.sessionId) continue;
-      const driver = this.drivers.get(slot.client);
-      if (driver?.cancelTurn) {
-        cancellations.push(driver.cancelTurn(slot.sessionId));
+      if (slot.runId !== runId || (revision !== undefined && slot.startRevision >= revision)) continue;
+      if (!slot.stop.signal.aborted) {
+        this.liveActivity.clear(runId, slot.roleId);
+        slot.stop.abort();
       }
+      if (slot.sessionId) {
+        slot.cancellation ??= this.drivers.get(slot.client)?.cancelTurn?.(slot.sessionId);
+      }
+      if (slot.cancellation) cancellations.push(slot.cancellation);
     }
     await Promise.all(cancellations);
   }
@@ -292,16 +303,24 @@ export class HostAgentTransport implements DoorbellTransport {
     const validate = () => {
       if (this.closed) throw new Error('Host transport is closed');
       signal.throwIfAborted();
-      const state = p.checkBeforeSend?.(sentPosts) ?? 'send';
-      if (state !== 'send') this.releaseSlot(key, p.runId);
-      return state;
+      return p.checkBeforeSend?.(sentPosts) ?? 'send';
     };
     const ready = validate();
-    if (ready !== 'send') return ready;
+    if (ready !== 'send') { this.releaseSlot(key, p.runId); return ready; }
     const sessionId = p.isLazySpawn ? await driver.startSession(settings) : p.participantKey!.slice(prefix.length);
     if (p.isLazySpawn) {
-      const afterStart = validate();
-      if (afterStart !== 'send') return afterStart;
+      let afterStart: 'send' | 'skip' | 'retry';
+      try {
+        afterStart = validate();
+      } catch (error) {
+        await driver.releaseSession?.(sessionId);
+        throw error;
+      }
+      if (afterStart !== 'send') {
+        await driver.releaseSession?.(sessionId);
+        this.releaseSlot(key, p.runId);
+        return afterStart;
+      }
     }
     const participantKey = prefix + sessionId;
     const caller = { participantKey, client: p.client, roleId: p.roleId };
@@ -310,12 +329,23 @@ export class HostAgentTransport implements DoorbellTransport {
       signal.throwIfAborted();
       slot.sessionId = undefined;
       const handle = await driver.sendTurn(turnRequest);
-      if (signal.aborted) await driver.cancelTurn?.(sessionId);
-      else slot.sessionId = sessionId;
+      if (signal.aborted) {
+        void handle.completion.catch(() => {});
+        slot.cancellation ??= driver.cancelTurn?.(sessionId);
+        await slot.cancellation;
+        signal.throwIfAborted();
+      }
+      slot.sessionId = sessionId;
       return handle;
     };
     this.liveActivity.beginTurn(p.runId, p.roleId, p.workspaceCwd);
-    const handle = await send(request);
+    let handle: Awaited<ReturnType<AgentDriver['sendTurn']>>;
+    try {
+      handle = await send(request);
+    } catch (error) {
+      if (p.isLazySpawn) await driver.releaseSession?.(sessionId);
+      throw error;
+    }
     const observe = (state: 'idle' | 'working', currentActivity: string | null, tokensTotal?: number, appliedReasoningEffort = handle.appliedReasoningEffort) => {
       const observation = { ...caller, state, currentActivity, tokensTotal, model: p.model ?? undefined,
         ...(state === 'working' ? { appliedReasoningEffort } : {}),

@@ -169,6 +169,11 @@ export function formatRelativeTime(timestampMs: number, nowMs = Date.now()): str
   return `${diffDay}天前`;
 }
 
+export function getDefaultModelLabel(provider?: ProviderCapability): string {
+  const id = provider?.defaultModel;
+  return id ? `默认 · ${provider?.models.find(m => m.id === id)?.label || id}` : '宿主默认';
+}
+
 export function getEffectiveModelLabel(
   client: ClientKind,
   model: string | null,
@@ -178,10 +183,8 @@ export function getEffectiveModelLabel(
   if (client === 'codex' && !model) {
     return `默认 · ${provider?.defaultModel ?? 'gpt-6.2-astra'}`;
   }
-  if (!model) {
-    return provider?.defaultModel ?? '默认';
-  }
-  return model;
+  const id = model || provider?.defaultModel;
+  return provider?.models.find(m => m.id === id)?.label || id || '宿主默认';
 }
 
 export function getMemberModelLabel(

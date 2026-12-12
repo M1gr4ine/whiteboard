@@ -61,6 +61,8 @@ export interface AgentDriver {
   /** Resolves after dispatch. Only completion waits for model output. */
   sendTurn(request: DriverTurnRequest): Promise<DriverTurnHandle>;
   cancelTurn?(sessionId: string): Promise<void>;
+  /** Releases an unbound session after a cancelled or skipped spawn. */
+  releaseSession?(sessionId: string): Promise<void>;
   close(): Promise<void>;
 }
 

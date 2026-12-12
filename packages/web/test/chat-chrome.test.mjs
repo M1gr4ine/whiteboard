@@ -15,6 +15,43 @@ async function createRenderer(t) {
   return server;
 }
 
+test('the archive control is exclusive to desktop main window appearance settings', async t => {
+  const server = await createRenderer(t);
+  const { SettingsView } = await server.ssrLoadModule('/src/components/SettingsView.tsx');
+  const render = () => renderToStaticMarkup(React.createElement(SettingsView, {
+    initialTab: 'appearance', theme: 'light', reducedMotion: true, hudPrefs: { scale: 'md' },
+    roles: [], providers: [], workflows: [], standaloneSessions: [], userAvatarUrl: null,
+  }));
+  assert.doesNotMatch(render(), /plan-archive-settings/);
+  t.after(() => { delete globalThis.window; });
+  globalThis.window = {
+    location: { pathname: '/', search: '' },
+    __TAURI_INTERNALS__: { invoke: () => assert.fail('rendering should not invoke the desktop') },
+  };
+  assert.match(render(), /plan-archive-enabled/);
+  window.location.search = '?mode=hud';
+  assert.doesNotMatch(render(), /plan-archive-settings/);
+});
+
+test('compact host integrations require detection and model selectors show host labels', async t => {
+  const server = await createRenderer(t);
+  const { isIntegrationInstallable } = await server.ssrLoadModule('/src/components/IntegrationsSettingsPanel.tsx');
+  const { getDefaultModelLabel, getEffectiveModelLabel, resolveModelReasoningCapability } =
+    await server.ssrLoadModule('/src/api/format.ts');
+  const item = { supportTier: 'compact', installStatus: 'not_installed' };
+  assert.equal(isIntegrationInstallable(item), false);
+  assert.ok(isIntegrationInstallable({ ...item, configDirDetected: true }));
+  assert.ok(isIntegrationInstallable({ ...item, cliAvailable: true }));
+  assert.equal(isIntegrationInstallable({ ...item, cliAvailable: true, installStatus: 'unsupported' }), false);
+  const id = JSON.stringify(['deepseek-official', 'deepseek-v4-flash']);
+  const dsh = { client: 'deepseek', defaultModel: id, models: [{ id, label: 'deepseek-v4-flash' }] };
+  const claude = { client: 'claude', defaultModel: '', models: [], supportedReasoningEfforts: [{ id: 'high', label: 'High' }] };
+  assert.equal(getDefaultModelLabel(dsh), '默认 · deepseek-v4-flash');
+  assert.equal(getEffectiveModelLabel('deepseek', id, [dsh]), 'deepseek-v4-flash');
+  assert.equal(getDefaultModelLabel(claude), '宿主默认');
+  assert.equal(resolveModelReasoningCapability('claude', null, [claude]).options[0].id, 'high');
+});
+
 test('avatars load a canvas only for working agents with motion enabled', async t => {
   const server = await createRenderer(t);
   const { AgentBotAvatar } = await server.ssrLoadModule('/src/hud-bots/AgentBotAvatar.tsx');

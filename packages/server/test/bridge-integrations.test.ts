@@ -321,7 +321,8 @@ test('installer uses isolated homes, preserves unrelated files, and reports manu
   const temp = (file: string) => path.join(root, file);
   const originals = new Map<string, string | undefined>();
   const override = (key: string, value: string) => { originals.set(key, process.env[key]); process.env[key] = value; };
-  for (const key of ['HOME', 'USERPROFILE', 'LOCALAPPDATA', 'CODEX_HOME', 'DSH_HOME', 'WHITEBOARD_APP_DATA_DIR']) {
+  for (const key of ['HOME', 'USERPROFILE', 'LOCALAPPDATA', 'CODEX_HOME', 'DSH_HOME', 'WHITEBOARD_APP_DATA_DIR',
+    'PI_CODING_AGENT_DIR', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME']) {
     override(key, temp(key)); fs.mkdirSync(process.env[key]!);
   }
   override('WHITEBOARD_CODEX_BIN', process.execPath); // version probe succeeds, but this executable has no Codex plugin subcommand
@@ -333,6 +334,13 @@ test('installer uses isolated homes, preserves unrelated files, and reports manu
   fs.writeFileSync(path.join(assets, 'whiteboard-embed.html'), '<html>isolated panel</html>');
   override('WHITEBOARD_PLUGINS_DIR', assets);
   fs.mkdirSync(temp('HOME/.gemini'), { recursive: true });
+  fs.mkdirSync(temp('XDG_CONFIG_HOME/opencode'));
+  const old = temp('DSH_HOME/skills/whiteboard');
+  fs.mkdirSync(old, { recursive: true });
+  fs.writeFileSync(path.join(old, 'SKILL.md'), 'previous skill');
+  fs.writeFileSync(path.join(old, '.whiteboard-install.json'), JSON.stringify({
+    registered: true, version: '1.0.0', files: { 'SKILL.md': createHash('sha256').update('previous skill').digest('hex') },
+  }));
   fs.writeFileSync(temp('CODEX_HOME/config.toml'), '# keep me');
   t.after(() => {
     for (const [key, value] of originals) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
@@ -344,10 +352,33 @@ test('installer uses isolated homes, preserves unrelated files, and reports manu
     data ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {})).json();
   const { integrations } = await api('?refresh=true') as { integrations: AgentIntegrationStatus[] };
   assert.equal(integrations.length, 6);
-  assert.equal(integrations.find(c => c.client === 'deepseek')?.supportTier, 'skill_only');
-  assert.equal(integrations.find(c => c.client === 'claude')?.supportTier, 'roadmap');
-  const { results } = await api('/install', { clients: ['antigravity', 'deepseek', 'codex', 'pi'] }) as InstallIntegrationsResponse;
-  assert.deepEqual(results.map(r => r.status.installStatus), ['installed', 'installed', 'partial', 'unsupported']);
+  assert.equal(integrations.find(c => c.client === 'deepseek')?.installStatus, 'outdated');
+  const compact = integrations.filter(c => c.supportTier === 'compact');
+  assert.deepEqual(compact.map(c => c.client).sort(), ['claude', 'deepseek', 'opencode', 'pi']);
+  assert.ok(compact.every(c => !c.capabilities.hooks && !c.capabilities.autoModelDetect && c.loadedInSession === null &&
+    (c.client === 'pi' ? c.capabilities.widget && !c.capabilities.sidePanel : c.capabilities.sidePanel)));
+  const clients = ['antigravity', 'deepseek', 'codex', 'pi', 'claude', 'opencode'];
+  const { results } = await api('/install', { clients }) as InstallIntegrationsResponse;
+  assert.deepEqual(results.map(r => r.status.installStatus), ['installed', 'installed', 'partial', 'installed', 'installed', 'installed']);
+  for (const name of ['DSH_HOME/skills/whiteboard/panel/package.json', 'CLAUDE_CONFIG_DIR/skills/whiteboard/.claude-plugin/plugin.json',
+    'CLAUDE_CONFIG_DIR/skills/whiteboard/shared/compact-board.mjs', 'PI_CODING_AGENT_DIR/extensions/whiteboard/index.ts',
+    'PI_CODING_AGENT_DIR/skills/whiteboard/SKILL.md', 'XDG_CONFIG_HOME/opencode/plugins/whiteboard/tui.tsx',
+    'XDG_CONFIG_HOME/opencode/skills/whiteboard/SKILL.md']) assert.ok(fs.statSync(temp(name)).isFile(), name);
+  assert.match(fs.readFileSync(path.join(old, 'panel/client.js'), 'utf8'), /function compactBoard/);
+  assert.ok(!fs.existsSync(temp('PI_CODING_AGENT_DIR/extensions/whiteboard/workspace-guard.mjs')));
+  assert.ok(!fs.existsSync(path.join(results[0].status.targetPaths[0], 'shared/compact-board.mjs')));
+  const manifest = JSON.parse(fs.readFileSync(temp('XDG_CONFIG_HOME/opencode/plugins/whiteboard/package.json'), 'utf8'));
+  assert.equal(manifest.exports['./tui'], './tui.tsx');
+  const piSkill = temp('PI_CODING_AGENT_DIR/skills/whiteboard/SKILL.md');
+  fs.writeFileSync(piSkill, 'hand edited');
+  const repair = await api('/install', { clients: ['pi'] }) as InstallIntegrationsResponse;
+  assert.equal(repair.results[0].ok, false);
+  for (const client of ['pi', 'opencode', 'claude']) {
+    assert.ok(((await api('/' + client + '/uninstall', {})) as InstallIntegrationClientResult).ok);
+  }
+  assert.equal(fs.readFileSync(piSkill, 'utf8'), 'hand edited');
+  assert.ok(!fs.existsSync(temp('PI_CODING_AGENT_DIR/extensions/whiteboard')));
+  assert.ok(!fs.existsSync(temp('XDG_CONFIG_HOME/opencode/skills/whiteboard/SKILL.md')));
   const ag = results[0].status.targetPaths[0];
   assert.equal(fs.readFileSync(path.join(ag, 'shared/whiteboard-embed.html'), 'utf8'), '<html>isolated panel</html>');
   for (const file of ['plugin.json','mcp_config.json','hooks.json','skills/whiteboard/SKILL.md']) assert.ok(fs.statSync(path.join(ag, file)).isFile());

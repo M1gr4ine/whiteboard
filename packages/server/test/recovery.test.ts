@@ -257,6 +257,54 @@ test('stopping a hosted turn does not allow recovery until its cancellation sett
   }
 });
 
+test('pause HTTP response waits for cancellation and reports termination failures', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-stop-http-'));
+  const dbPath = path.join(cwd, 'test.sqlite');
+  const driver = new RecoveryDriver();
+  let rejectCancel!: (error: Error) => void;
+  const cancellation = new Promise<void>((_resolve, reject) => { rejectCancel = reject; });
+  driver.cancelTurn = async (sessionId: string) => {
+    driver.cancellations.push(sessionId);
+    await cancellation;
+  };
+  const before = new BoardEngine({ dbPath, transport: null, providerCapabilities: [await driver.detectCapabilities()] });
+  installLegacyPresets(before);
+  const { run } = before.startRun({ title: 'pause HTTP', requirement: 'test', project: cwd, presetId: 'quick-fix',
+    rolesOverride: { backend: { client: 'codex', model: 'mock' } } });
+  before.store.db.prepare('DELETE FROM board_doorbell_outbox WHERE run_id = ?').run(run.runId);
+  before.store.updateMember(run.runId, 'backend', { participantKey: 'codex:stopping', materialization: 'bound',
+    spawnRequestId: 'host-stopping', sessionState: 'idle', currentActivity: null });
+  before.close();
+  const server = await startWhiteboardServer({ dbPath, appDataDir: path.join(cwd, 'app-data'), port: 0, autoSeed: false, drivers: [driver], discoverModelsOnStart: false });
+  try {
+    server.engine.post({ runId: run.runId, text: '@backend work' });
+    const deadline = Date.now() + 5000;
+    while ((driver.requests.length < 1 || server.engine.store.getMember(run.runId, 'backend')!.sessionState !== 'working') && Date.now() < deadline) await delay(10);
+    assert.equal(driver.requests.length, 1);
+    const responsePromise = fetch(`${server.url}/api/runs/${run.runId}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'paused' }),
+    });
+    let returned = false;
+    void responsePromise.then(() => { returned = true; });
+    while (!driver.cancellations.length && Date.now() < deadline) await delay(10);
+    assert.deepEqual(driver.cancellations, ['stopping']);
+    // The RPC stream may have ended while descendants are still being stopped.
+    driver.finish[0]();
+    await delay(30);
+    assert.equal(returned, false);
+    assert.equal(server.engine.getRunDetail(run.runId)!.run.canRecover, false);
+    rejectCancel(new Error('process termination failed'));
+    const response = await responsePromise;
+    assert.equal(response.status, 500);
+    const body = await response.json() as { message: string };
+    assert.match(body.message, /process termination failed/);
+    assert.equal(server.engine.store.getRun(run.runId)!.status, 'paused');
+  } finally {
+    await server.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test('expired lease refreshes paused recovery through HTTP SSE without another mutation', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-lease-sse-'));
   const dbPath = path.join(cwd, 'test.sqlite');

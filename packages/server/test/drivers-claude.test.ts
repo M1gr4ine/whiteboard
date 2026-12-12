@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import ClaudeStreamDriver from '../src/drivers/claude-stream-driver.js';
+import { mergeProviderCapabilities } from '../src/drivers/index.js';
 
 const fakeClaude = String.raw`
 const args = process.argv.slice(1);
@@ -31,6 +32,10 @@ test('Claude streams a new turn, resumes it, and applies read-only permissions',
   try {
     const request = { workspaceCwd: cwd, model: 'model-test', sandboxMode: 'read-only' as const };
     const sessionId = await driver.startSession(request);
+    const provider = mergeProviderCapabilities([await driver.detectCapabilities()]).find(p => p.client === 'claude')!;
+    assert.equal(provider.defaultModel, '');
+    assert.ok(provider.models.some(m => m.id === 'sonnet'));
+    assert.deepEqual(provider.supportedReasoningEfforts?.map(e => e.id), ['low','medium','high','xhigh','max']);
     const first = await driver.sendTurn({ ...request, sessionId, prompt: 'hello' });
     let completed = false;
     void first.completion.then(() => { completed = true; });

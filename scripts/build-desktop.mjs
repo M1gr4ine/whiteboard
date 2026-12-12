@@ -682,7 +682,7 @@ export function bundlePluginAssets(templatesDir, embedHtml, resourcesDir) {
   const target = path.join(resourcesDir, 'plugins');
   fs.rmSync(target, { recursive: true, force: true });
   fs.mkdirSync(target, { recursive: true });
-  for (const name of ['shared', 'antigravity', 'codex', 'deepseek']) {
+  for (const name of ['shared', 'antigravity', 'codex', 'deepseek', 'claude', 'pi', 'opencode']) {
     fs.cpSync(path.join(templatesDir, name), path.join(target, name), { recursive: true });
   }
   fs.copyFileSync(embedHtml, path.join(target, 'whiteboard-embed.html'));

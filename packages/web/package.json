@@ -1,6 +1,6 @@
 {
   "name": "@whiteboard/web",
-  "version": "0.2.3",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "白板 (Whiteboard) 4-zone Kanban + Group Chat + Master Dispatcher + GPU Motion Web UI",

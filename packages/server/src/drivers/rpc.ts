@@ -1,5 +1,26 @@
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+
+export async function killProcessTree(child: ChildProcessWithoutNullStreams): Promise<Error | undefined> {
+  const pid = child.pid;
+  let failure: Error | undefined;
+  if (pid && child.exitCode === null && child.signalCode === null) {
+    if (process.platform === 'win32') {
+      failure = await new Promise<Error | undefined>(resolve => {
+        const taskkill = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+        execFile(taskkill, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 },
+          error => resolve(error ?? undefined));
+      });
+    } else {
+      try { process.kill(-pid, 'SIGKILL'); }
+      catch (error) {
+        if (child.exitCode === null && child.signalCode === null) failure = error as Error;
+      }
+    }
+  }
+  return failure;
+}
 
 export class RpcError extends Error {
   constructor(message: string, readonly code: number, readonly data?: unknown) {
@@ -17,21 +38,30 @@ export class StdioRpc {
   }>();
   private failure?: Error;
   private readonly exited: Promise<void>;
+  private readonly fail: (error: Error) => void;
+  private termination?: Promise<void>;
+  private closing = false;
 
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
     onNotification: (method: string, params: any) => void,
     onClose: (error: Error) => void,
     onRequest?: (method: string, params: any) => unknown | Promise<unknown>,
+    terminateTreeOnFailure = false,
   ) {
     const fail = (error: Error) => {
       if (this.failure) return;
       this.failure = error;
       for (const request of this.pending.values()) request.reject(error);
       this.pending.clear();
-      child.kill();
+      if (terminateTreeOnFailure && !this.closing) {
+        void this.terminateTree().catch(() => {});
+      } else {
+        child.kill();
+      }
       onClose(error);
     };
+    this.fail = fail;
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
     this.exited = new Promise(resolve => child.once('close', (code, signal) => {
@@ -90,11 +120,45 @@ export class StdioRpc {
     this.write({ method, params });
   }
 
+  get failureCleanup(): Promise<void> | undefined {
+    return this.termination;
+  }
+
+  /** Terminates an isolated process and its descendants before allowing a session to resume. */
+  terminateTree(): Promise<void> {
+    if (!this.termination) this.termination = this.terminateTreeOnce();
+    return this.termination;
+  }
+
+  private async terminateTreeOnce(): Promise<void> {
+    const failure = await killProcessTree(this.child);
+    await this.close();
+    if (failure) throw new Error('Failed to terminate ACP process tree', { cause: failure });
+  }
+
   async close(): Promise<void> {
+    this.closing = true;
     this.child.stdin.end();
     this.child.kill();
     const force = setTimeout(() => this.child.kill('SIGKILL'), 1000);
-    try { await this.exited; }
-    finally { clearTimeout(force); }
+    let deadline: NodeJS.Timeout | undefined;
+    try {
+      const exited = await Promise.race([
+        this.exited.then(() => true),
+        new Promise<false>(resolve => { deadline = setTimeout(() => resolve(false), 2500); }),
+      ]);
+      if (!exited) {
+        this.fail(new Error('Agent process streams did not close'));
+        this.child.stdout.destroy();
+        this.child.stderr.destroy();
+        this.child.stdin.destroy();
+        if (this.child.exitCode === null && this.child.signalCode === null) {
+          throw new Error('Agent process failed to exit');
+        }
+      }
+    } finally {
+      clearTimeout(force);
+      if (deadline) clearTimeout(deadline);
+    }
   }
 }

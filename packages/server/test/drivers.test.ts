@@ -101,7 +101,9 @@ class MockDriver implements AgentDriver {
   }
   async close() { this.turns.forEach(t => t.fail(new Error('closed'))); }
   readonly cancelled: string[] = [];
+  readonly released: string[] = [];
   async cancelTurn(sessionId: string) { this.cancelled.push(sessionId); }
+  async releaseSession(sessionId: string) { this.released.push(sessionId); }
 }
 
 async function fixture(t: TestContext) {
@@ -144,6 +146,55 @@ test('stopping during dispatch cancels the late worker and discards its result e
   await waitUntil(() => !host.hasActiveTurn(runId));
   assert.deepEqual(driver.cancelled, [driver.turns[0].request.sessionId]);
   assert.ok(!engine.store.listPosts(runId).some(post => post.body === 'stale worker result'));
+});
+
+test('concurrent stop callers wait for the same cancellation and observe its failure', async t => {
+  const { start, engine, driver, host, errors } = await fixture(t);
+  let rejectCancel!: (error: Error) => void;
+  const cancel = new Promise<void>((_resolve, reject) => { rejectCancel = reject; });
+  t.mock.method(driver, 'cancelTurn', async (sessionId: string) => {
+    driver.cancelled.push(sessionId);
+    await cancel;
+  });
+  const runId = start('cancel failure');
+  await waitUntil(() => driver.turns.length === 1 && engine.store.getMember(runId, 'backend')?.sessionState === 'working');
+  engine.updateRun(runId, { status: 'paused' });
+  const first = host.stopRun(runId);
+  const second = host.stopRun(runId);
+  const firstResult = assert.rejects(first, /process termination failed/);
+  const secondResult = assert.rejects(second, /process termination failed/);
+  let settled = false;
+  void first.then(() => { settled = true; }, () => { settled = true; });
+  await waitUntil(() => driver.cancelled.length === 1);
+  await delay(20);
+  assert.equal(settled, false);
+  rejectCancel(new Error('process termination failed'));
+  await Promise.all([firstResult, secondResult]);
+  await assert.rejects(host.stopRun(runId), /process termination failed/);
+  await waitUntil(() => errors.some(error => /process termination failed/.test(error.message)));
+  driver.turns[0].fail(new Error('cancelled'));
+});
+
+test('stopping while session starts releases the late unbound session without waiting for startup', async t => {
+  const { start, engine, driver, host } = await fixture(t);
+  let finishStart!: () => void;
+  const startGate = new Promise<void>(resolve => { finishStart = resolve; });
+  const originalStart = driver.startSession.bind(driver);
+  t.mock.method(driver, 'startSession', async (request: DriverSessionRequest) => {
+    const id = await originalStart(request);
+    await startGate;
+    return id;
+  });
+  const runId = start('stop during startup');
+  await waitUntil(() => driver.startedSessions.length === 1);
+  engine.updateRun(runId, { status: 'paused' });
+  await host.stopRun(runId);
+  assert.deepEqual(driver.released, []);
+  finishStart();
+  await waitUntil(() => driver.released.length === 1);
+  assert.deepEqual(driver.released, [driver.startedSessions[0].sessionId]);
+  assert.equal(driver.turns.length, 0);
+  await waitUntil(() => !host.hasActiveTurn(runId));
 });
 
 test('host releases the lease before inference, binds before point-read, reviews a new post once, then wakes read-only reviewer', async t => {
@@ -629,6 +680,7 @@ test('Capability Swarm initial prompts show model and strengths without role wor
   assert.match(neonPrompt, /团队成员按模型区分/);
   assert.match(neonPrompt, /点对点交接链/);
   assert.match(neonPrompt, /两轮返工/);
+  assert.match(neonPrompt, /第三次 changes-requested 只发给主导人裁决/);
   assert.match(neonPrompt, /@astra gpt-6\.2-astra · 擅长：严谨实现与重构[^]*（可写\/待命）· 在做：后端核心实现/);
   assert.match(neonPrompt, /@spark antigravity默认 · 擅长：快速草拟与验证/);
   assert.match(neonPrompt, /@sol gpt-6\.2-sol · 擅长：细致审查与事实核查/);
@@ -646,6 +698,7 @@ test('Capability Swarm initial prompts show model and strengths without role wor
   assert.match(astraTurn.request.prompt, /主导人 @neon/);
   assert.match(astraTurn.request.prompt, /把 @ 当作唤醒门铃/);
   assert.match(astraTurn.request.prompt, /最多两轮/);
+  assert.match(astraTurn.request.prompt, /第三次 changes-requested 只发给主导人裁决/);
   assert.match(astraTurn.request.prompt, /团队：[^\n]*@neon（gemini-4-neon）[^\n]*@astra（gpt-6\.2-astra）[^\n]*@spark（antigravity默认）/);
   assert.doesNotMatch(astraTurn.request.prompt, /你是只读成员/);
   assert.doesNotMatch(astraTurn.request.prompt, /岗位|@investigator|@advisor|@reviewer/);

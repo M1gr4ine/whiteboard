@@ -125,12 +125,13 @@ export function isMemberModelSource(value: unknown): value is MemberModelSource 
 }
 export type DoorbellOutboxStatus = 'pending' | 'leased' | 'awaiting_external' | 'delivered' | 'failed';
 
-export type IntegrationSupportTier = 'full' | 'skill_only' | 'roadmap' | 'unsupported';
+export type IntegrationSupportTier = 'full' | 'compact' | 'skill_only' | 'roadmap' | 'unsupported';
 export type IntegrationInstallStatus = 'not_installed' | 'installed' | 'outdated' | 'partial' | 'unsupported';
 
 export interface AgentIntegrationCapabilities {
   skill: boolean;
   sidePanel: boolean;
+  widget?: boolean;
   autoModelDetect: boolean;
   hooks: boolean;
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, link, mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,10 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { runInNewContext } from 'node:vm';
+import { boardIds, boardLines, compactBoard, maxMirrorBytes } from '../shared/compact-board.mjs';
+import { workspaceBoard } from '../shared/workspace-board.mjs';
+import workspaceGuard from '../pi/workspace-guard.mjs';
 import { dbPath, discoverInstance, ensureInstance, instancePath, withStartLock, writeJson } from '../shared/bridge-client.mjs';
 import { evaluateHook } from '../shared/hook.mjs';
 import { loadSession, recordHook, saveBinding } from '../shared/session-store.mjs';
@@ -48,6 +52,140 @@ async function fixture(t, handle) {
   return { entry, calls };
 }
 const healthy = () => ({ ok: true, app: 'whiteboard', dbPath: dbPath() });
+
+const mirror = id => [
+  '# 联调 (' + id + ')', 'Mode: swarm · Coordinator: @neon · epoch 1 · waiting_decision', 'Team: @sol(idle)',
+  '## Swarm 当前任务组 · 发布\nexpectedPlanSeq: 5\n- {"title":"接口","ownerRoleIds":["astra"],"status":"in_progress"}\n- {"title":"旧组","mergedInto":"api"}',
+  '## #2 · @neon · note\ntaskId: api\n@astra\n实现登录\nAttachments:\n- [snippet] secret code',
+  '## #3 · @sol · status [changes-requested]\n@astra @neon\n修复\u001b[31m并发\u202e',
+  '## 活跃拍板卡 #4\n选择上线时间\n原因\n- 明天',
+].join('\n\n');
+
+test('compact boards show only the selected run, omit attachments and neutralize terminal control sequences', async t => {
+  const cwd = await isolate(t);
+  const dir = path.join(cwd, '.whiteboard');
+  assert.deepEqual(await workspaceBoard(cwd), { ids: [] });
+  await mkdir(dir);
+  const first = path.join(dir, 'run-run_one.md');
+  await writeFile(first, mirror('run_one').replaceAll('\n', '\r\n'));
+  const { board } = await workspaceBoard(cwd);
+  assert.deepEqual(board.tasks, ['进行中 · 接口 @astra']);
+  assert.deepEqual(board.decisions, ['待拍板 #4 选择上线时间']);
+  assert.deepEqual(boardLines(board, 1), ['联调 · 等待拍板', ...board.decisions, ...board.tasks, board.posts[0]]);
+  assert.match(board.posts[0], /^#3 @sol · 请求修改/);
+  assert.doesNotMatch(board.posts.join(''), /[\u001b\u202e]|taskId|secret code/);
+  assert.throws(() => compactBoard('run_other', mirror('run_one')), /不符/);
+  assert.deepEqual(boardIds(['../run-run_one.md', 'run-run_one.md.bak', 'run-run_!.md', 'run-run_one.md'].map(
+    name => ({ name, kind: 'file', isLink: name === 'run-run_one.md' }))), []);
+  await writeFile(path.join(dir, 'run-run_two.md'), '# 流程 (run_two)\n\nStage: build · epoch 1 · paused\n');
+  assert.deepEqual(await workspaceBoard(cwd, '../../target'), { ids: ['run_one', 'run_two'] });
+  assert.equal((await workspaceBoard(cwd)).board, undefined);
+  assert.equal((await workspaceBoard(cwd, 'run_two')).board.status, '暂停');
+  await truncate(first, maxMirrorBytes + 1);
+  await assert.rejects(workspaceBoard(cwd, 'run_one'), /8 MiB/);
+  const nested = path.join(cwd, 'project');
+  await mkdir(nested);
+  await symlink(dir, path.join(nested, '.whiteboard'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(workspaceBoard(nested), /实体目录/);
+});
+
+test('compact posts hide mirror routing rows but keep authored mentions, questions and replies', () => {
+  const text = [
+    '# 离线阅读 (run_demo)', 'Mode: swarm · Coordinator: @neon · epoch 1 · waiting_decision',
+    '## #1 · @user · spec\nat-all\n支持断点续读',
+    '## #2 · @neon · note\ntaskId: cache\n@astra @sol\n@astra 做离线存储，@sol 验证',
+    '## #3 · @astra · note\n@sol 请复核',
+    '## #4 · @neon · decision\n@user\n缓存保留多久？',
+    '## #5 · @sol · note\n@astra\n@astra\n请补交复测结果',
+    '## #6 · @user · note\n@neon',
+  ].join('\n\n');
+  assert.deepEqual(compactBoard('run_demo', text).posts, [
+    '#6 @user @neon', '#5 @sol @astra 请补交复测结果', '#4 @neon 缓存保留多久？',
+    '#3 @astra @sol 请复核', '#2 @neon @astra 做离线存储，@sol 验证', '#1 @user 支持断点续读',
+  ]);
+});
+
+test('DSH registers a session-scoped tab and rejects stale pages and cross-workspace reads', async () => {
+  const read = file => readFile(path.join(root, file), 'utf8');
+  const reader = (await read('shared/compact-board.mjs')).replace(/^export /gm, '');
+  const script = (await read('deepseek/panel/client.js')).replace('/* @whiteboard/compact-board */', () => reader);
+  let module, slot, tab;
+  runInNewContext(script, { window: { __ModuleLoader__: { load: value => { module = value; } } } });
+  const plugin = module.factory(name => { assert.equal(name, 'react'); return {}; });
+  const cwd = 'C:\\我的项目';
+  const absolutePath = cwd + '\\.whiteboard\\run-run_one.md';
+  const metadata = { absolutePath, version: 'same', bytes: 1024 };
+  const lines = mirror('run_one').split('\n');
+  const offsets = [];
+  const files = {
+    async list(session, folder) {
+      assert.equal(session, 'active');
+      assert.equal(folder, '.whiteboard');
+      return { ok: true, value: { entries: [{ name: 'run-run_one.md', type: 'file' }] } };
+    },
+    async stat(session, file) {
+      assert.equal(session, 'active');
+      assert.equal(file, '.whiteboard/run-run_one.md');
+      return { ok: true, value: metadata };
+    },
+    async read(session, file, { offset }, signal) {
+      assert.equal(session, 'active');
+      assert.equal(file, '.whiteboard/run-run_one.md');
+      assert.equal(signal.aborted, false);
+      offsets.push(offset);
+      const data = lines.slice(offset - 1, offset + 4);
+      return { ok: true, value: { ...metadata, lines: data.length, eof: offset + data.length > lines.length, text: data.join('\n') } };
+    },
+  };
+  plugin.apply({
+    remote: { workspaceFiles: files }, effect: setup => setup(),
+    sidebarRightTabs: { register: value => { tab = value; } },
+    slots: { inject: (name, fn) => { assert.equal(name, 'sidebar.right.pane.tab'); return fn(); },
+      register: (value, component) => { slot = value; assert.equal(typeof component, 'function'); } },
+  });
+  assert.equal(tab.id, 'whiteboard-dsh');
+  assert.equal(slot.key, tab.id);
+  const { readBoard } = slot.inject('active');
+  const { signal } = new AbortController();
+  const result = await readBoard(cwd, undefined, signal);
+  assert.deepEqual(Array.from(result.board.posts), compactBoard('run_one', mirror('run_one')).posts);
+  assert.deepEqual(offsets.slice(0, 3), [1, 6, 11]);
+  await assert.rejects(readBoard('C:\\other', undefined, signal), /Whiteboard/);
+  assert.equal((await readBoard(cwd, 'run_other', signal)).board, undefined);
+  await assert.rejects(readBoard(cwd, undefined, AbortSignal.abort()), /abort/i);
+  files.read = async () => ({ ok: true, value: { ...metadata, version: 'changed', text: '', eof: true } });
+  await assert.rejects(readBoard(cwd, undefined, signal), /变化/);
+});
+
+test('managed Pi restricts tool calls by role, workspace, protected paths and links', async t => {
+  const cwd = await isolate(t);
+  const previous = process.env.WHITEBOARD_PI_ACCESS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.WHITEBOARD_PI_ACCESS;
+    else process.env.WHITEBOARD_PI_ACCESS = previous;
+  });
+  let check;
+  workspaceGuard({ registerCommand: name => assert.equal(name, 'whiteboard-scope'), on: (type, fn) => {
+    assert.equal(type, 'tool_call');
+    check = (toolName, target) => fn({ toolName, input: { path: target } }, { cwd });
+  } });
+  const real = path.join(cwd, 'actual');
+  await mkdir(real);
+  await symlink(real, path.join(cwd, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
+  await writeFile(path.join(real, 'file'), 'original');
+  await link(path.join(real, 'file'), path.join(cwd, 'hardlink'));
+  process.env.WHITEBOARD_PI_ACCESS = 'read-only';
+  assert.equal(await check('grep'), undefined);
+  assert.equal(await check('read', '.whiteboard/run-run_one.md'), undefined);
+  assert.ok((await check('write', 'inside.txt')).block);
+  process.env.WHITEBOARD_PI_ACCESS = 'workspace-write';
+  assert.equal(await check('edit', 'src/inside.ts'), undefined);
+  for (const target of ['../outside', '~/.config', '@/profile', '.git/config', '.whiteboard/run-run_one.md', 'alias/item', 'hardlink']) {
+    assert.ok((await check('write', target)).block, target);
+  }
+  assert.ok((await check('bash', 'inside.txt')).block);
+  assert.ok((await check('read', '../outside.txt')).block);
+});
 
 test('the DB and its uncreated descendants have one discovery key through a directory junction', async t => {
   const dir = await isolate(t);

@@ -10,6 +10,7 @@
     "core:default",
     "core:window:allow-start-dragging",
     "allow-export-plan",
+    "allow-plan-archive",
     "allow-set-hud-mode",
     "allow-start-hud-drag",
     "allow-get-close-to-tray",

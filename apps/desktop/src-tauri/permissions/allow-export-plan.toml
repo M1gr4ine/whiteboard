@@ -2,3 +2,8 @@
 identifier = "allow-export-plan"
 description = "Export a new Markdown file to app-local Plans from the active sidecar main window."
 commands.allow = ["export_plan"]
+
+[[permission]]
+identifier = "allow-plan-archive"
+description = "Manage local Markdown archives from the active sidecar main window."
+commands.allow = ["get_plan_archive_settings", "set_plan_archive_settings", "archive_plan", "cleanup_plan_archive"]

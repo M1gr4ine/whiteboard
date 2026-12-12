@@ -38,7 +38,7 @@ export interface SyncHudModeOptions {
   preserveAxis?: boolean;
 }
 
-function getInvoke() {
+export function getInvoke() {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as TauriInvokeHolder;
   return w.__TAURI__?.core?.invoke ?? w.__TAURI_INTERNALS__?.invoke ?? null;

@@ -129,7 +129,7 @@ impl HudModeState {
 }
 
 struct DesktopPrefsState {
-    close_to_tray: AtomicBool,
+    settings: Mutex<DesktopPrefs>,
     quitting: AtomicBool,
     tray_toggle_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
@@ -137,14 +137,27 @@ struct DesktopPrefsState {
 impl DesktopPrefsState {
     fn new(initial: DesktopPrefs) -> Self {
         Self {
-            close_to_tray: AtomicBool::new(initial.close_to_tray),
+            settings: Mutex::new(initial),
             quitting: AtomicBool::new(false),
             tray_toggle_item: Mutex::new(None),
         }
     }
 
     fn close_to_tray(&self) -> bool {
-        self.close_to_tray.load(Ordering::SeqCst)
+        self.settings().close_to_tray
+    }
+
+    fn settings(&self) -> DesktopPrefs {
+        self.settings.lock().map(|prefs| *prefs).unwrap_or_default()
+    }
+
+    fn update(&self, change: impl FnOnce(&mut DesktopPrefs)) -> Result<(), String> {
+        let mut prefs = self.settings.lock().map_err(|_| "桌面配置不可用")?;
+        let mut next = *prefs;
+        change(&mut next);
+        save_desktop_prefs(next)?;
+        *prefs = next;
+        Ok(())
     }
 
     fn is_quitting(&self) -> bool {
@@ -992,14 +1005,11 @@ fn set_close_to_tray_inner(
     prefs: &DesktopPrefsState,
     enabled: bool,
 ) -> Result<bool, String> {
-    if let Err(err) = save_desktop_prefs(DesktopPrefs {
-        close_to_tray: enabled,
-    }) {
+    if let Err(err) = prefs.update(|settings| settings.close_to_tray = enabled) {
         prefs.sync_tray_checked(prefs.close_to_tray());
         return Err(err);
     }
 
-    prefs.close_to_tray.store(enabled, Ordering::SeqCst);
     prefs.sync_tray_checked(enabled);
 
     let enabled_js = if enabled { "true" } else { "false" };
@@ -1192,6 +1202,10 @@ fn main() {
         .manage(HudModeState::new())
         .invoke_handler(tauri::generate_handler![
             plans::export_plan,
+            plans::get_plan_archive_settings,
+            plans::set_plan_archive_settings,
+            plans::archive_plan,
+            plans::cleanup_plan_archive,
             set_hud_mode,
             start_hud_drag,
             get_close_to_tray,

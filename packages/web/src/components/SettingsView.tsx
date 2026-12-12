@@ -39,6 +39,7 @@ import {
   formatRelativeTime,
   formatResetCountdown,
   getClientMeta,
+  getDefaultModelLabel,
   getRoleDisplayName,
   quotaColor,
   resolveModelReasoningCapability,
@@ -48,6 +49,14 @@ import {
   type HudPrefs,
   type HudScale,
 } from '../api/hudPrefs';
+import {
+  cleanupPlanArchive,
+  getPlanArchiveSettings,
+  isPlanArchiveWindow,
+  setPlanArchiveSettings,
+  type PlanArchiveOptions,
+  type PlanArchiveSettings,
+} from '../api/planArchive';
 import { safeCopyToClipboard } from '../api/safeStorage';
 import {
   CLOSE_TO_TRAY_STORAGE_KEY,
@@ -489,7 +498,7 @@ export function SettingsView({
       : undefined;
     const selectedModelTitle = role.model
       ? `${selectedModelInfo?.label ?? role.model}${selectedModelInfo?.quota ? ` (${Math.round(selectedModelInfo.quota.left)}%)` : ''}`
-      : `默认 · ${provider?.defaultModel ?? 'default'}`;
+      : getDefaultModelLabel(provider);
 
     return (
       <div
@@ -627,7 +636,7 @@ export function SettingsView({
                 const nextProv = providers.find((p) => p.client === nextClient);
                 const nextModel = nextProv?.requiresHoldConfirmForCustomModel
                   ? null
-                  : (nextProv?.defaultModel ?? null);
+                  : (nextProv?.defaultModel || null);
                 const nextCap = resolveModelReasoningCapability(
                   nextClient,
                   nextModel,
@@ -697,7 +706,7 @@ export function SettingsView({
               title={selectedModelTitle}
             >
               <option value="__default__">
-                默认 · {provider?.defaultModel ?? 'default'}
+                {getDefaultModelLabel(provider)}
               </option>
               {(provider?.models ?? []).map((m) => (
                 <option key={m.id} value={m.id}>
@@ -806,7 +815,7 @@ export function SettingsView({
               }}
               title={
                 forbidsReadOnly
-                  ? 'Antigravity / DeepSeek ACP 通道当前仅支持工作区读写权限；如需强只读隔离请选 Codex 或 Claude Code'
+                  ? 'Antigravity 和 DeepSeek 仅支持工作区读写。只读角色可选 Codex、Claude Code、Pi 或 OpenCode。'
                   : '沙箱权限：只读适合调研与审查，工作区读写适合开发实现'
               }
             >
@@ -1454,14 +1463,14 @@ export function SettingsView({
                         }}
                         title={
                           newModel === '__default__'
-                            ? `默认 · ${selectedNewClientProvider?.defaultModel ?? 'default'}`
+                            ? getDefaultModelLabel(selectedNewClientProvider)
                             : (selectedNewClientProvider?.models.find(
                                 (m) => m.id === newModel,
                               )?.label ?? newModel)
                         }
                       >
                         <option value="__default__">
-                          默认 · {selectedNewClientProvider?.defaultModel ?? 'default'}
+                          {getDefaultModelLabel(selectedNewClientProvider)}
                         </option>
                         {(selectedNewClientProvider?.models ?? []).map((m) => (
                           <option key={m.id} value={m.id}>
@@ -1551,7 +1560,7 @@ export function SettingsView({
                         }}
                         title={
                           newRoleForbidsReadOnly
-                            ? 'Antigravity / DeepSeek ACP 通道当前仅支持工作区读写权限；如需强只读沙箱请选 Codex 或 Claude Code'
+                            ? 'Antigravity 和 DeepSeek 仅支持工作区读写。只读角色可选 Codex、Claude Code、Pi 或 OpenCode。'
                             : '沙箱权限'
                         }
                       >
@@ -2386,6 +2395,8 @@ export function SettingsView({
                 </div>
               </section>
 
+              {isPlanArchiveWindow() && <PlanArchiveSettingsPanel />}
+
               {/* 后台常驻与系统托盘（默认开启：关闭窗口隐藏至托盘不断连） */}
               <section
                 className="space-y-4 border p-5"
@@ -2581,7 +2592,7 @@ export function SettingsView({
                           style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                         >
                           {prov.available
-                            ? `${prov.models.length} 个模型 · 默认 ${prov.defaultModel || 'client'}`
+                            ? `${prov.models.length} 个模型 · ${getDefaultModelLabel(prov)}`
                             : prov.availabilityReason || '未就绪'}
                         </div>
                       </div>
@@ -2660,6 +2671,179 @@ export function SettingsView({
         </div>
       </div>
     </div>
+  );
+}
+
+function PlanArchiveSettingsPanel() {
+  const [saved, setSaved] = useState<PlanArchiveSettings | null>(null);
+  const [draft, setDraft] = useState<PlanArchiveOptions | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    setMessage(null);
+    try {
+      const settings = await getPlanArchiveSettings();
+      setSaved(settings);
+      setDraft({ enabled: settings.enabled, location: settings.location, retentionDays: settings.retentionDays });
+    } catch (error) {
+      setMessage({ text: `读取设置失败，${String(error)}`, error: true });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { void load(); }, []);
+
+  const dirty = Boolean(saved && draft && (
+    saved.enabled !== draft.enabled ||
+    saved.location !== draft.location ||
+    saved.retentionDays !== draft.retentionDays
+  ));
+  const changeDraft = (patch: Partial<PlanArchiveOptions>) => {
+    setDraft((current) => current ? { ...current, ...patch } : current);
+    setMessage(null);
+  };
+
+  const save = async () => {
+    if (!draft || busy) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const settings = await setPlanArchiveSettings(draft);
+      setSaved(settings);
+      setDraft({ enabled: settings.enabled, location: settings.location, retentionDays: settings.retentionDays });
+      setMessage({ text: '设置已保存', error: false });
+    } catch (error) {
+      setMessage({ text: `保存失败，${String(error)}`, error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cleanup = async () => {
+    if (busy || dirty || !saved || saved.retentionDays === 0) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const count = await cleanupPlanArchive();
+      setMessage({ text: `已清理 ${count} 份过期自动归档`, error: false });
+    } catch (error) {
+      setMessage({ text: `清理失败，${String(error)}`, error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section
+      className="space-y-4 border p-5"
+      style={{
+        borderRadius: '20px',
+        backgroundColor: 'var(--md-sys-color-surface-container-low)',
+        borderColor: 'var(--md-sys-color-outline-variant)',
+      }}
+      data-testid="plan-archive-settings"
+    >
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <div className="text-[14px] font-medium" style={{ color: 'var(--md-sys-color-on-surface)' }}>
+            长方案自动归档
+          </div>
+          <p className="mt-1 text-[12px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+            在线时，将各会话新收到或修订的决策卡和长篇交付保存为 Markdown。开启前的历史消息不会补存。
+          </p>
+        </div>
+        <M3Switch
+          checked={draft?.enabled ?? false}
+          disabled={loading || busy || !draft}
+          label="长方案自动归档"
+          testId="plan-archive-enabled"
+          onToggle={() => changeDraft({ enabled: !draft?.enabled })}
+        />
+      </div>
+
+      {loading ? (
+        <p className="text-[12px]" role="status">正在读取归档设置…</p>
+      ) : draft && saved ? (
+        <>
+          <div className="flex flex-wrap gap-x-5 gap-y-3">
+            <label className="flex flex-col gap-1 text-[12px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+              存储位置
+              <select
+                aria-label="自动归档存储位置"
+                data-testid="plan-archive-location"
+                disabled={busy}
+                value={draft.location}
+                onChange={(event) => changeDraft({ location: event.target.value as PlanArchiveOptions['location'] })}
+                className="h-9 min-w-36 rounded-[10px] border px-2.5 text-[12.5px]"
+                style={{ backgroundColor: 'var(--md-sys-color-surface-container)', borderColor: 'var(--md-sys-color-outline-variant)', color: 'var(--md-sys-color-on-surface)' }}
+              >
+                <option value="app">应用数据</option>
+                <option value="documents">文档</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[12px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+              保留时间
+              <select
+                aria-label="自动归档保留时间"
+                data-testid="plan-archive-retention"
+                disabled={busy}
+                value={draft.retentionDays}
+                onChange={(event) => changeDraft({ retentionDays: Number(event.target.value) as PlanArchiveOptions['retentionDays'] })}
+                className="h-9 min-w-36 rounded-[10px] border px-2.5 text-[12.5px]"
+                style={{ backgroundColor: 'var(--md-sys-color-surface-container)', borderColor: 'var(--md-sys-color-outline-variant)', color: 'var(--md-sys-color-on-surface)' }}
+              >
+                <option value={0}>永久保留</option>
+                <option value={7}>7 天</option>
+                <option value={30}>30 天</option>
+                <option value={90}>90 天</option>
+              </select>
+            </label>
+          </div>
+          <p className="break-all text-[12px]" data-testid="plan-archive-directory" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+            当前目录 <span className="wb-mono select-text">{saved.directory}</span>
+          </p>
+          <p className="text-[12px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+            开启归档后，启动应用或保存新归档时会清理当前目录中过期的副本。手动导出和修改过的文件会保留。
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              data-testid="plan-archive-save"
+              disabled={busy || !dirty}
+              onClick={() => void save()}
+              className="m3-interactive h-9 rounded-[18px] px-4 text-[12.5px] font-medium disabled:opacity-50"
+              style={{ backgroundColor: 'var(--md-sys-color-primary)', color: 'var(--md-sys-color-on-primary)' }}
+            >
+              保存设置
+            </button>
+            <button
+              type="button"
+              data-testid="plan-archive-cleanup"
+              disabled={busy || dirty || saved.retentionDays === 0}
+              onClick={() => void cleanup()}
+              className="m3-interactive h-9 rounded-[18px] border px-4 text-[12.5px] font-medium disabled:opacity-50"
+              style={{ borderColor: 'var(--md-sys-color-outline)', color: 'var(--md-sys-color-on-surface)' }}
+              title={dirty ? '请先保存设置' : saved.retentionDays === 0 ? '永久保留时没有过期归档' : undefined}
+            >
+              清理过期归档
+            </button>
+          </div>
+        </>
+      ) : (
+        <button type="button" onClick={() => void load()} className="text-[12px] underline" style={{ color: 'var(--md-sys-color-primary)' }}>
+          重试读取设置
+        </button>
+      )}
+      {message && (
+        <p role={message.error ? 'alert' : 'status'} className="text-[12px]" style={{ color: message.error ? 'var(--md-sys-color-error)' : 'var(--md-sys-color-on-surface-variant)' }}>
+          {message.text}
+        </p>
+      )}
+    </section>
   );
 }
 

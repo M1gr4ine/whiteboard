@@ -33,9 +33,10 @@ export interface IntegrationsSettingsPanelProps {
 
 const TIER_ORDER: Record<IntegrationSupportTier, number> = {
   full: 0,
-  skill_only: 1,
-  roadmap: 2,
-  unsupported: 3,
+  compact: 1,
+  skill_only: 2,
+  roadmap: 3,
+  unsupported: 4,
 };
 
 export function isHostDetected(item: AgentIntegrationStatus): boolean {
@@ -46,7 +47,7 @@ export function isHostDetected(item: AgentIntegrationStatus): boolean {
 
 export function isIntegrationInstallable(item: AgentIntegrationStatus): boolean {
   return (
-    (item.supportTier === 'full' || item.supportTier === 'skill_only') &&
+    (item.supportTier === 'full' || item.supportTier === 'compact' || item.supportTier === 'skill_only') &&
     item.installStatus !== 'unsupported' &&
     isHostDetected(item)
   );
@@ -63,6 +64,12 @@ function getTierMeta(tier: IntegrationSupportTier): {
         label: '完整插件 + 侧边看板',
         bg: 'var(--md-sys-color-primary-container)',
         fg: 'var(--md-sys-color-on-primary-container)',
+      };
+    case 'compact':
+      return {
+        label: '技能 + 只读看板',
+        bg: 'var(--md-sys-color-secondary-container)',
+        fg: 'var(--md-sys-color-on-secondary-container)',
       };
     case 'skill_only':
       return {
@@ -388,8 +395,7 @@ export function IntegrationsSettingsPanel({
               className="mt-1 text-[12.5px] leading-relaxed"
               style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              安装后可在主流智能体对话中直接调用白板技能：自动连接本机内核、默认以
-              Swarm 模式把当前会话模型设为负责人，并在会话侧边呈现同款实时看板。
+              完整插件可从对话发起 Swarm 并实时协作。只读看板显示当前项目的任务、帖子和待拍板事项，按需刷新。
             </p>
           </div>
 
@@ -550,8 +556,8 @@ export function IntegrationsSettingsPanel({
               [
                 { label: '技能 (Skill)', enabled: item.capabilities.skill },
                 {
-                  label: '侧边看板',
-                  enabled: item.capabilities.sidePanel,
+                  label: item.capabilities.widget ? '编辑器上方看板' : '侧边看板',
+                  enabled: item.capabilities.sidePanel || !!item.capabilities.widget,
                 },
                 {
                   label: '自动识别模型',
@@ -792,7 +798,7 @@ export function IntegrationsSettingsPanel({
                           }}
                         >
                           <ShieldAlert size={11} />
-                          <span>需在宿主审阅并信任 Hook</span>
+                          <span>{item.client === 'codex' ? '需在宿主审阅并信任 Hook' : '需在宿主确认启用'}</span>
                         </span>
                       )}
                     </div>
@@ -837,7 +843,6 @@ export function IntegrationsSettingsPanel({
                         </div>
                       )}
 
-                    {/* Honest Notice Line (Codex / Claude ROADMAP / DeepSeek skill_only / Pi & OpenCode) */}
                     {item.notice && (
                       <div
                         className="text-[12px] leading-relaxed"

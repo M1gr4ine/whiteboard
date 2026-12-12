@@ -8,13 +8,14 @@ import AcpDriver from './acp-driver.js';
 import { ClaudeStreamDriver } from './claude-stream-driver.js';
 import { CodexAppServerDriver } from './codex-app-server.js';
 import { HostAgentTransport, type HostTransportOptions } from './host-transport.js';
+import { PiDriver } from './pi-driver.js';
 
 export * from './types.js';
 export * from './mirror.js';
 export * from './receipt.js';
 export * from './live-activity.js';
 export * from './host-transport.js';
-export { AcpDriver, ClaudeStreamDriver, CodexAppServerDriver };
+export { AcpDriver, ClaudeStreamDriver, CodexAppServerDriver, PiDriver };
 
 export function mergeProviderCapabilities(
   discovered: ProviderCapability[],
@@ -45,16 +46,10 @@ export function mergeProviderCapabilities(
 
     return {
       ...fallback,
-      atStart: live.atStart,
-      perMessage: live.perMessage,
+      ...live,
       defaultModel,
       requiresHoldConfirmForCustomModel:
         live.requiresHoldConfirmForCustomModel ?? false,
-      available: live.available,
-      availabilityReason: live.availabilityReason,
-      ...(live.honestDefaultNotice
-        ? { honestDefaultNotice: live.honestDefaultNotice }
-        : {}),
       models,
     };
   });
@@ -73,6 +68,7 @@ export function createHostRuntime(engine: BoardEngine, options: Partial<HostTran
     onError: options.onError,
     drivers: options.drivers ?? [
       new CodexAppServerDriver(), new AcpDriver('antigravity'), new AcpDriver('deepseek'), new ClaudeStreamDriver(),
+      new AcpDriver('opencode'), new PiDriver(),
     ],
   });
 }

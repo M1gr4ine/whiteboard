@@ -123,6 +123,7 @@ import {
   mergePointPulledSeqs,
 } from './timeliness.js';
 import {
+  PEER_REWORK_LIMIT,
   SWARM_COORDINATOR_CC_TAGS,
   collectPresetRoleIds,
   computeJoinBarrierState,
@@ -131,10 +132,13 @@ import {
   findPreviousStatusPostInStage,
   findReentryStage,
   isSwarmCoordinatorGatedPost,
+  needsPeerArbitration,
   resolveSwarmCoordinatorRoleId,
 } from './workflow.js';
 import { runDemoDirectorAction, seedDemoData } from './seed.js';
 import { answerDecision } from './decision.js';
+
+type PostRoute = Pick<StoredBoardPost, 'mentions' | 'explicitMentions' | 'summary'>;
 
 export class BoardEngineError extends Error {
   readonly code: BoardErrorCode;
@@ -1393,13 +1397,15 @@ export class BoardEngine {
             ? 'user'
             : `${member?.effectiveClient ?? 'system'}:${authorRole}`));
 
-      const mentions = this.normalizePostMentions(
-        preset,
-        members,
-        authorRole,
-        req.statusTag,
-        extractMentions(req.text, req.mentions),
-      );
+      const previousStatus = req.kind === 'status' && req.supersedes === undefined
+        ? findPreviousStatusPostInStage(posts, authorRole, run.stageStartedSeq, run.stageEpoch)
+        : null;
+      const { mentions, explicitMentions, summary } = this.normalizePostRoute(preset, members, analysis, {
+        authorRole, stageEpoch: run.stageEpoch, taskId: req.taskId, statusTag: req.statusTag ?? null,
+        replyToSeq: req.replyTo ?? null, supersedesSeq: req.supersedes ?? previousStatus?.seq ?? null,
+        mentions: extractMentions(req.text, req.mentions), explicitMentions: req.mentions !== undefined,
+        summary: req.summary ?? null, body: req.text,
+      });
       const clones: StoredBoardMember[] = [];
       if (preset.mode === 'swarm') {
         const coordinator = resolveSwarmCoordinatorRoleId(preset, members);
@@ -1538,17 +1544,9 @@ export class BoardEngine {
         }
         supersedesSeq = target.seq;
         rootSeq = target.rootSeq;
-      } else if (kind === 'status') {
-        const prevStatus = findPreviousStatusPostInStage(
-          posts,
-          authorRole,
-          run.stageStartedSeq,
-          run.stageEpoch,
-        );
-        if (prevStatus) {
-          supersedesSeq = prevStatus.seq;
-          rootSeq = prevStatus.rootSeq;
-        }
+      } else if (previousStatus) {
+        supersedesSeq = previousStatus.seq;
+        rootSeq = previousStatus.rootSeq;
       }
 
       const seq = run.nextSeq;
@@ -1593,7 +1591,7 @@ export class BoardEngine {
         goal: run.swarmPlan?.goal ?? run.title, groups, changeReason: edit.reason, expectedPlanSeq: edit.expectedPlanSeq,
       } : req.swarmPlan;
       const assigned = authorRole === swarmCoordinator && this.computeDoorbellTargetsAfterPost({
-        run, preset, members, authorRole, statusTag: req.statusTag, mentions, explicitMentions: req.mentions !== undefined,
+        run, preset, members, authorRole, statusTag: req.statusTag, mentions, explicitMentions,
         replyToAuthorRole: req.replyTo == null ? null : analysis.bySeq.get(req.replyTo)?.authorRole,
       }).length > 0;
       const protectedDispatch = assigned && !!run.swarmPlan && !incoming;
@@ -1682,9 +1680,9 @@ export class BoardEngine {
         body: req.text.trim(),
         ...(req.taskId ? { taskId: req.taskId } : {}),
         ...(nextSwarmPlan ? { planSnapshot: nextSwarmPlan } : {}),
-        summary: req.summary ?? null,
+        summary,
         mentions,
-        explicitMentions: req.mentions !== undefined,
+        explicitMentions,
         kind,
         statusTag: req.statusTag ?? null,
         decision: null,
@@ -2064,7 +2062,7 @@ export class BoardEngine {
         authorRole,
         statusTag: req.statusTag,
         mentions,
-        explicitMentions: req.mentions !== undefined,
+        explicitMentions,
         replyToAuthorRole: req.replyTo == null ? null : analysis.bySeq.get(req.replyTo)?.authorRole,
         stageAdvanced,
       });
@@ -2385,12 +2383,11 @@ export class BoardEngine {
     paramsHash: string;
     nowMs: number;
     committedEvents: BoardDeltaEvent[];
-    newMentions?: string[];
-    explicitMentions?: boolean;
+    edit?: Pick<StoredBoardPost, 'mentions' | 'explicitMentions' | 'summary' | 'body'>;
   }):
     | { status: 'hit'; response: T }
     | { status: 'pulled'; response: AlreadyPulledError }
-    | { status: 'ready'; analysis: ReturnType<typeof analyzeSupersedeChains>; members: StoredBoardMember[]; post: StoredBoardPost; mentions?: string[] } {
+    | { status: 'ready'; analysis: ReturnType<typeof analyzeSupersedeChains>; members: StoredBoardMember[]; post: StoredBoardPost; route?: PostRoute } {
     const run = this.requireRun(params.runId);
     const members = this.store.listMembers(params.runId);
     const callerRole = this.resolveCallerRoleId(params.asRoleId, params.caller, members);
@@ -2438,19 +2435,13 @@ export class BoardEngine {
       );
     }
 
-    const normalizedNewMentions = params.newMentions
-      ? this.normalizePostMentions(
-          this.requirePreset(params.runId),
-          members,
-          post.authorRole,
-          post.statusTag,
-          params.newMentions,
-        )
+    const route = params.edit
+      ? this.normalizePostRoute(this.requirePreset(params.runId), members, analysis, { ...post, ...params.edit })
       : undefined;
 
-    if (normalizedNewMentions) {
+    if (route) {
       const disabledRoleIds = findDisabledMentionedRoles(
-        normalizedNewMentions,
+        route.mentions,
         this.store.listRoleProfiles(true),
         members,
       );
@@ -2464,12 +2455,12 @@ export class BoardEngine {
     }
 
     const custody = canEditOrRetractInPlace(post, members, analysis);
-    if (normalizedNewMentions) {
+    if (route) {
       custody.pulledByRoleIds = [
         ...new Set([
           ...custody.pulledByRoleIds,
           ...getPulledByTargetRoleIds(
-            { ...post, mentions: normalizedNewMentions, explicitMentions: params.explicitMentions },
+            { ...post, ...route },
             members,
             post.replyToSeq === null ? null : analysis.bySeq.get(post.replyToSeq)?.authorRole,
           ),
@@ -2500,7 +2491,7 @@ export class BoardEngine {
       );
     }
 
-    return { status: 'ready', analysis, members, post, ...(normalizedNewMentions ? { mentions: normalizedNewMentions } : {}) };
+    return { status: 'ready', analysis, members, post, route };
   }
 
   edit(req: BoardEditRequest, caller?: CallerContext): BoardEditResponse {
@@ -2531,7 +2522,6 @@ export class BoardEngine {
 
     const response = this.store.withWriteTransaction((): BoardEditResponse => {
       const prior = this.store.getPost(runId, req.seq);
-      const explicitMentions = req.mentions !== undefined || Boolean(prior?.explicitMentions);
       const newMentions = extractMentions(req.text, req.mentions ?? (prior?.explicitMentions ? prior.mentions : undefined));
       const prep = this.preparePostCustodyMutation<BoardEditResponse>({
         toolName: 'board_edit',
@@ -2544,15 +2534,16 @@ export class BoardEngine {
         paramsHash,
         nowMs,
         committedEvents,
-        newMentions, explicitMentions,
+        edit: { mentions: newMentions, explicitMentions: req.mentions !== undefined || Boolean(prior?.explicitMentions),
+          summary: req.summary ?? null, body: req.text },
       });
       if (prep.status !== 'ready') return prep.response;
 
-      const effectiveMentions = prep.mentions ?? newMentions;
+      const { mentions: effectiveMentions, explicitMentions, summary } = prep.route!;
       const globalRevision = this.store.nextGlobalRevision();
       const updatedStored = this.store.updatePost(runId, req.seq, {
         body: req.text.trim(),
-        summary: req.summary ?? null,
+        summary,
         mentions: effectiveMentions, explicitMentions,
         status: 'edited',
         globalRevision,
@@ -3763,16 +3754,18 @@ export class BoardEngine {
     return preset;
   }
 
-  private normalizePostMentions(
+  private normalizePostRoute(
     preset: WorkflowPreset,
     members: BoardRunMember[],
-    authorRole: string,
-    statusTag: StatusTag | null | undefined,
-    rawMentions: string[],
-  ): string[] {
-    if (preset.mode !== 'swarm') return rawMentions;
+    analysis: ReturnType<typeof analyzeSupersedeChains>,
+    input: PostRoute & Pick<StoredBoardPost, 'authorRole' | 'statusTag' | 'stageEpoch' | 'taskId' |
+      'replyToSeq' | 'supersedesSeq' | 'body'> & { seq?: number },
+  ): PostRoute {
+    const { authorRole, statusTag, mentions, explicitMentions, summary } = input;
+    const route = { mentions, explicitMentions, summary };
+    if (preset.mode !== 'swarm') return route;
     const coordinator = resolveSwarmCoordinatorRoleId(preset, members);
-    if (!coordinator || !members.some((m) => m.roleId === coordinator)) return rawMentions;
+    if (!coordinator || !members.some((m) => m.roleId === coordinator)) return route;
     const swarmStyle = resolveSwarmStyle(preset);
     const authorMember = members.find((m) => m.roleId === authorRole);
     if (
@@ -3784,7 +3777,7 @@ export class BoardEngine {
         swarmStyle,
       })
     ) {
-      return [`@${coordinator}`];
+      return { ...route, mentions: [`@${coordinator}`] };
     }
     if (
       swarmStyle === 'capability' &&
@@ -3795,11 +3788,26 @@ export class BoardEngine {
       SWARM_COORDINATOR_CC_TAGS.has(statusTag)
     ) {
       const coordinatorToken = `@${coordinator}`;
-      if (!rawMentions.includes(coordinatorToken)) {
-        return [...rawMentions, coordinatorToken];
+      // Resolve an implicit reply before CC would otherwise hide its recipient.
+      const reply = input.replyToSeq == null ? null : analysis.bySeq.get(input.replyToSeq)?.authorRole;
+      if (!explicitMentions && !mentions.length && reply && reply !== authorRole && members.some(m => m.roleId === reply)) {
+        route.mentions = ['@' + reply];
       }
+      if (statusTag === 'changes-requested') {
+        const prefix = '【已返工 ' + PEER_REWORK_LIMIT + ' 轮，转 ' + coordinatorToken + ' 裁决】';
+        // A body-only edit inherits the stored coordinator target. Keep the
+        // explanation, but recompute its text instead of reviving stale content.
+        const retained = input.seq != null && route.mentions.length === 1 && route.mentions[0] === coordinatorToken &&
+          analysis.bySeq.get(input.seq)?.summary?.startsWith(prefix);
+        if (retained || needsPeerArbitration({ ...input, mentions: route.mentions }, coordinator, members, analysis)) {
+          const text = summary?.trim() || input.body.trim();
+          return { mentions: [coordinatorToken], explicitMentions: true,
+            summary: (text.startsWith(prefix) ? text : prefix + text).slice(0, 280) };
+        }
+      }
+      if (!route.mentions.includes(coordinatorToken)) route.mentions = [...route.mentions, coordinatorToken];
     }
-    return rawMentions;
+    return route;
   }
 
   private computeDoorbellTargetsAfterPost(params: {

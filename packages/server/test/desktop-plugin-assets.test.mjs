@@ -19,6 +19,10 @@ test('staging and portable packaging discard retired plugin files', t => {
     bundlePluginAssets(source, embed, resources);
     assert.equal(fs.existsSync(path.join(target, 'shared/retired.mjs')), false);
     assert.ok(fs.existsSync(path.join(target, 'codex/.codex-plugin/plugin.json')));
+    for (const file of ['claude/hooks/register.js', 'deepseek/panel/client.js', 'pi/index.ts', 'pi/workspace-guard.mjs',
+      'opencode/tui.tsx', 'shared/compact-board.mjs', 'shared/workspace-board.mjs']) {
+      assert.ok(fs.existsSync(path.join(target, file)), file);
+    }
     source = target;
     embed = path.join(target, 'whiteboard-embed.html');
     assert.equal(fs.readFileSync(embed, 'utf8'), 'current board');

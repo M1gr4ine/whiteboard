@@ -7,27 +7,33 @@ import { promisify } from 'node:util';
 import { CLIENT_KINDS, type AgentIntegrationStatus, type ClientKind, type InstallIntegrationClientResult, type IntegrationSupportTier } from '@whiteboard/protocol';
 import { normalizedPath, resolveAppDataDir, resolveEmbedHtmlPath, resolvePluginAssetsDir } from '../config.js';
 import { findCodex } from '../drivers/codex-app-server.js';
-import { dshEntry, findAgy } from '../drivers/acp-driver.js';
+import { findAgy } from '../drivers/acp-driver.js';
+import { claudeCommand, dshCommand, opencodeCommand, piCommand, type HostCli } from '../drivers/host-cli.js';
 
 const names = { antigravity: 'Antigravity', codex: 'Codex', deepseek: 'DeepSeek Harness', claude: 'Claude Code', pi: 'Pi', opencode: 'OpenCode' };
-const tiers: Record<ClientKind, IntegrationSupportTier> = { antigravity: 'full', codex: 'full', deepseek: 'skill_only',
-  claude: 'roadmap', pi: 'unsupported', opencode: 'unsupported' };
+const tiers: Record<ClientKind, IntegrationSupportTier> = { antigravity: 'full', codex: 'full', deepseek: 'compact',
+  claude: 'compact', pi: 'compact', opencode: 'compact' };
 const exec = promisify(execFile);
 const marketName = 'whiteboard-local';
 const pluginId = 'whiteboard@' + marketName;
 const catalogPath = '.agents/plugins/marketplace.json';
 const marker = '.whiteboard-install.json';
 type Receipt = { version: string; files: Record<string, string>; pendingFiles?: Record<string, string>; marketAdded: boolean; registered: boolean };
-type Probe = { command: string; args: string[]; path: string; version: string | null; canAdd: boolean; error?: string };
+type Probe = HostCli & { version: string | null; canAdd: boolean; error?: string };
 
 function location(client: ClientKind) {
   const home = process.env.HOME || os.homedir();
   const config = { codex: process.env.CODEX_HOME || path.join(home, '.codex'), deepseek: process.env.DSH_HOME || path.join(home, '.dsh'),
     antigravity: path.join(home, '.gemini'), claude: process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'),
-    pi: path.join(home, '.pi'), opencode: path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode') }[client];
+    pi: process.env.PI_CODING_AGENT_DIR || path.join(home, '.pi/agent'),
+    opencode: path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode') }[client];
   const target = client === 'codex' ? path.join(config, 'whiteboard-marketplace') : client === 'antigravity' ?
-    path.join(config, 'config/plugins/whiteboard') : path.join(config, 'skills/whiteboard');
-  return { config, target };
+    path.join(config, 'config/plugins/whiteboard') : client === 'pi' ? path.join(config, 'extensions/whiteboard') :
+    client === 'opencode' ? path.join(config, 'plugins/whiteboard') : path.join(config, 'skills/whiteboard');
+  // Only this one additional file can live outside an extension's own directory.
+  const skill = client === 'pi' || client === 'opencode' ? 'skills/whiteboard/SKILL.md' : null;
+  const fileFor = (rel: string) => skill && rel === 'SKILL.md' ? ownedPath(config, skill) : ownedPath(target, rel);
+  return { config, target, fileFor, targetPaths: skill ? [target, path.join(config, skill)] : [target] };
 }
 
 function fromPath(name: string): string | undefined {
@@ -39,12 +45,13 @@ function fromPath(name: string): string | undefined {
     }
   }
 }
-async function cli(p: Pick<Probe, 'command' | 'args'>, args: string[]) {
+async function cli(p: Probe, args: string[]) {
   const options = { timeout: 12000, windowsHide: true, maxBuffer: 512 * 1024 };
   const argv = [...p.args, ...args];
   let command = p.command, commandArgs = argv;
-  let env: NodeJS.ProcessEnv | undefined;
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(p.command)) {
+  let env = p.env && { ...process.env, ...p.env };
+  const batch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(p.command);
+  if (batch) {
     const batchEnv = { ...process.env };
     const quoted = [p.command, ...argv].map((arg, i) => {
       if (/["\r\n]/.test(arg)) throw new Error('Invalid Windows batch argument');
@@ -57,7 +64,7 @@ async function cli(p: Pick<Probe, 'command' | 'args'>, args: string[]) {
     env = batchEnv;
   }
   try {
-    return await exec(command, commandArgs, { ...options, env, windowsVerbatimArguments: !!env });
+    return await exec(command, commandArgs, { ...options, env, windowsVerbatimArguments: batch });
   } catch (err) {
     const failure = err as Error & { killed?: boolean; code?: number | string; stderr?: string };
     const reason = failure.killed ? `超过 ${options.timeout} ms，进程已终止` : failure.stderr?.trim() || String(failure.code ?? failure.message);
@@ -66,17 +73,18 @@ async function cli(p: Pick<Probe, 'command' | 'args'>, args: string[]) {
 }
 async function probe(client: ClientKind): Promise<Probe | null> {
   let command: string | undefined;
-  let args: string[] = [];
+  let tool: HostCli | undefined;
   if (client === 'codex') {
     try { command = await findCodex(); } catch { command = fromPath('codex'); }
   } else if (client === 'antigravity') {
     try { command = findAgy(); } catch { command = fromPath('agy'); }
-  } else if (client === 'deepseek') {
-    try { args = [await dshEntry()]; command = process.execPath; } catch { command = fromPath('dsh'); }
-  } else command = fromPath(client);
-  if (!command) return null;
-  const detectedPath = args[0] ?? command;
-  const result: Probe = { command, args, path: detectedPath, version: null, canAdd: false };
+  } else if (client === 'deepseek' || client === 'pi' || client === 'opencode') {
+    try { tool = client === 'deepseek' ? await dshCommand() : client === 'pi' ? piCommand() : opencodeCommand(); }
+    catch { command = fromPath(client === 'deepseek' ? 'dsh' : client); }
+  } else command = claudeCommand();
+  if (!tool && command) tool = { command, args: [], path: command };
+  if (!tool) return null;
+  const result: Probe = { ...tool, version: null, canAdd: false };
   try { result.version = (await cli(result, ['--version'])).stdout.trim().split(/\r?\n/)[0] || null; }
   catch (err) { result.error = 'CLI 版本探测失败：' + String(err); return result; }
   if (client === 'codex') {
@@ -122,10 +130,25 @@ function packageFiles(client: ClientKind) {
       else throw new Error('插件资产不是实体文件：' + src);
     }
   };
-  if (client === 'deepseek') files.set('SKILL.md', fs.readFileSync(path.join(assets, 'deepseek/skills/whiteboard/SKILL.md')));
-  else {
+  if (client === 'deepseek') {
+    files.set('SKILL.md', fs.readFileSync(path.join(assets, 'deepseek/skills/whiteboard/SKILL.md')));
+    copy(path.join(assets, 'deepseek/panel'), 'panel/');
+    // DSH loads one browser factory. It has no filesystem or relative module imports.
+    const reader = fs.readFileSync(path.join(assets, 'shared/compact-board.mjs'), 'utf8').replace(/^export /gm, '');
+    const entry = files.get('panel/client.js')!.toString('utf8');
+    files.set('panel/client.js', Buffer.from(entry.replace('/* @whiteboard/compact-board */', () => reader)));
+  } else if (tiers[client] === 'compact') {
+    copy(path.join(assets, client), '');
+    if (client === 'pi') files.delete('workspace-guard.mjs');
+    files.set('shared/compact-board.mjs', fs.readFileSync(path.join(assets, 'shared/compact-board.mjs')));
+    if (client !== 'claude') {
+      files.set('shared/workspace-board.mjs', fs.readFileSync(path.join(assets, 'shared/workspace-board.mjs')));
+    }
+  } else {
     copy(path.join(assets, client), prefix);
     copy(path.join(assets, 'shared'), prefix + 'shared/');
+    files.delete(prefix + 'shared/compact-board.mjs');
+    files.delete(prefix + 'shared/workspace-board.mjs');
     files.set(prefix + 'shared/whiteboard-embed.html', fs.readFileSync(resolveEmbedHtmlPath()));
     if (client === 'codex') files.set(catalogPath, Buffer.from(JSON.stringify({
       name: marketName, interface: { displayName: 'Whiteboard 本地插件' }, plugins: [{ name: 'whiteboard',
@@ -149,11 +172,12 @@ export class AgentIntegrations {
     return found.sort((a, b) => Number(b.cliAvailable || b.configDirDetected) - Number(a.cliAvailable || a.configDirDetected));
   }
   private async status(client: ClientKind): Promise<AgentIntegrationStatus & { notice: string }> {
-    const { config, target } = location(client);
+    const { config, target, fileFor, targetPaths } = location(client);
     const p = await this.getProbe(client);
-    const tier = tiers[client], full = tier === 'full', supported = full || tier === 'skill_only';
+    const tier = tiers[client], full = tier === 'full', supported = full || tier === 'compact' || tier === 'skill_only';
     let record: Receipt | undefined;
     let incomplete = false;
+    let outdated = false;
     let inspectionError: string | undefined;
     if (supported) {
       try {
@@ -165,12 +189,16 @@ export class AgentIntegrations {
             if (!record.registered) inspectionError = '安装核对：所选 Codex CLI 没有列出本地市场或 Whiteboard 插件。';
           }
           incomplete = !!record.pendingFiles || !record.registered || Object.entries(record.files).some(([rel, expected]) => {
-            const file = ownedPath(target, rel);
+            const file = fileFor(rel);
             return !fs.existsSync(file) || hash(fs.readFileSync(file)) !== expected;
           });
+          if (tier === 'compact' && !incomplete) {
+            outdated = [...packageFiles(client)].some(([rel, data]) => record!.files[rel] !== hash(data));
+          }
         } else {
-          const entry = client === 'codex' ? 'plugins/whiteboard/.codex-plugin/plugin.json' : client === 'deepseek' ? 'SKILL.md' : 'plugin.json';
-          if (fs.existsSync(ownedPath(target, entry))) inspectionError = '发现未由本安装器管理的插件文件，不会覆盖或卸载。';
+          const entries = tier === 'compact' ? packageFiles(client).keys() :
+            [client === 'codex' ? 'plugins/whiteboard/.codex-plugin/plugin.json' : 'plugin.json'];
+          if ([...entries].some(entry => fs.existsSync(fileFor(entry)))) inspectionError = '发现未由本安装器管理的插件文件，不会覆盖或卸载。';
         }
       } catch (error) {
         inspectionError = '无法核对本地安装记录：' + String(error);
@@ -180,23 +208,36 @@ export class AgentIntegrations {
     const version = supported && fs.existsSync(versionFile) ? String(JSON.parse(fs.readFileSync(versionFile, 'utf8')).version) : null;
     const appExe = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs/antigravity/Antigravity.exe');
     let notice = { antigravity: '自动弹栏需要 Antigravity 桌面版 ≥ 2.34.0，agy CLI 单独计版本。', codex: '安装不代表当前会话已加载或已信任 Hook。',
-      deepseek: '首期仅提供技能；原生侧栏已纳入 ROADMAP。', claude: '已纳入 ROADMAP：原生 Pane 完整复用 React 侧边看板待验证。',
-      pi: '当前无默认宿主驱动。', opencode: '当前无默认宿主驱动。' }[client];
+      deepseek: '桌面版和 Web 版支持右侧标签页，需在 DSH 中启用本地插件包。终端版可使用技能。',
+      claude: '支持 Mods 的 Claude Code 可用 /whiteboard 打开原生窗格。',
+      pi: '用 /whiteboard 在输入框上方查看任务。', opencode: '在本机 OpenCode 终端右栏查看任务。' }[client];
+    if (tier === 'compact') notice += ' 只读镜像，手动刷新。不会自动入组或代替用户发帖。';
     if (client === 'antigravity' && appExe && fs.existsSync(appExe)) {
       const appVersion = await this.desktopVersion(appExe);
       if (appVersion) notice = '已检测桌面版 ' + appVersion + '。' + notice;
     }
     const manual = client === 'codex' && (!p?.canAdd || record && !record.registered);
+    const steps: Record<ClientKind, string[]> = {
+      codex: [...(manual ? ['使用支持 plugin add 的 Codex CLI：', 'codex plugin marketplace add "' + target + '"', 'codex plugin add ' + pluginId] : []),
+        '重开主会话并按提示信任 Hook；用 $whiteboard:whiteboard（或 @Whiteboard）发起协作，也可在右上角 Open -> Whiteboard 打开侧边看板。'],
+      antigravity: ['重启宿主，调用 /whiteboard 技能。'],
+      claude: ['在 Claude Code 中重载插件，按提示信任 Whiteboard Mod，运行 /whiteboard。', '也可单次加载：claude --plugin-dir "' + target + '"'],
+      deepseek: ['在 DSH 插件管理中从本地路径安装并启用 whiteboard-dsh，再从右侧栏新标签页打开 Whiteboard。', path.join(target, 'panel'),
+        '卸载前请先在 DSH 插件管理中移除该插件包。'],
+      pi: ['执行 /reload 后用 /whiteboard 选择或刷新任务，/whiteboard close 收起。'],
+      opencode: ['重新打开本地会话，在右栏点击 Whiteboard 刷新或切换任务，或用 /whiteboard <runId> 选择任务。'],
+    };
     return { client, displayName: names[client], cliAvailable: !!p?.version, configDirDetected: fs.existsSync(config),
       detectedPath: p?.path ?? (client === 'antigravity' && appExe && fs.existsSync(appExe) ? appExe : null),
       cliVersion: p?.version ?? null, supportTier: tier,
-      capabilities: { skill: supported, sidePanel: full, autoModelDetect: full, hooks: full },
-      installStatus: !supported ? 'unsupported' : inspectionError || incomplete || (record && client === 'codex' && p?.error) ? 'partial' : !record ? 'not_installed' : record.version !== version ? 'outdated' : 'installed',
-      installedVersion: record?.version ?? null, bundledVersion: version, targetPaths: supported ? [target] : [],
-      requiresHostRestart: full, requiresUserTrustConfirm: client === 'codex', loadedInSession: null, hooksTrusted: null,
+      capabilities: { skill: supported, sidePanel: full || (tier === 'compact' && client !== 'pi'),
+        ...(client === 'pi' ? { widget: true } : {}), autoModelDetect: full, hooks: full },
+      installStatus: !supported ? 'unsupported' : inspectionError || incomplete || (record && client === 'codex' && p?.error) ? 'partial' : !record ? 'not_installed' : record.version !== version || outdated ? 'outdated' : 'installed',
+      installedVersion: record?.version ?? null, bundledVersion: version, targetPaths: supported ? targetPaths : [],
+      requiresHostRestart: full || client === 'deepseek' || client === 'opencode',
+      requiresUserTrustConfirm: ['codex', 'claude', 'deepseek'].includes(client), loadedInSession: null, hooksTrusted: null,
       notice: [p?.error, inspectionError, notice].filter(Boolean).join(' '),
-      postInstallSteps: client === 'codex' ? [...(manual ? ['使用支持 plugin add 的 Codex CLI：', 'codex plugin marketplace add "' + target + '"', 'codex plugin add ' + pluginId] : []),
-        '重开主会话并按提示信任 Hook；用 $whiteboard:whiteboard（或 @Whiteboard）发起协作，也可在右上角 Open -> Whiteboard 打开侧边看板。'] : full ? ['重启宿主，调用 /whiteboard 技能。'] : [] };
+      postInstallSteps: steps[client] };
   }
   private desktopProbe?: Promise<string>;
   private desktopVersion(file: string) {
@@ -214,7 +255,7 @@ export class AgentIntegrations {
     let error: string | undefined;
     try {
       const status = await this.status(client);
-      const { config, target } = location(client);
+      const { config, target, fileFor } = location(client);
       if (!status.capabilities.skill) throw new Error(status.notice!);
       ownedPath(config, path.relative(config, target).split(path.sep).join('/'));
       const previous = receipt(target);
@@ -255,7 +296,7 @@ export class AgentIntegrations {
           const keepMarket = await unregister(previous, true);
           const owned = { ...previous.pendingFiles, ...previous.files };
           for (const [rel, digest] of Object.entries(owned)) {
-            const file = ownedPath(target, rel);
+            const file = fileFor(rel);
             if (!fs.existsSync(file)) continue;
             const current = fs.readFileSync(file);
             const currentHash = hash(current);
@@ -273,7 +314,9 @@ export class AgentIntegrations {
           fs.unlinkSync(ownedPath(target, marker));
           const dirs = new Set([target]);
           for (const rel of Object.keys(owned)) {
-            for (let dir = path.dirname(ownedPath(target, rel)); dir !== target; dir = path.dirname(dir)) dirs.add(dir);
+            const file = fileFor(rel);
+            if (rel === 'SKILL.md' && path.dirname(file) !== target) dirs.add(path.dirname(file));
+            else for (let dir = path.dirname(file); dir !== target; dir = path.dirname(dir)) dirs.add(dir);
           }
           for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
             if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
@@ -285,7 +328,7 @@ export class AgentIntegrations {
         const files = packageFiles(client);
         const baseline = { ...previous?.files };
         for (const rel of files.keys()) {
-          const file = ownedPath(target, rel);
+          const file = fileFor(rel);
           if (!fs.existsSync(file)) continue;
           const current = hash(fs.readFileSync(file));
           if (current !== previous?.files[rel] && current !== previous?.pendingFiles?.[rel]) {
@@ -304,7 +347,7 @@ export class AgentIntegrations {
         const replaced = new Map<string, Buffer | null>();
         try {
           for (const [rel, bytes] of files) {
-            const file = ownedPath(target, rel);
+            const file = fileFor(rel);
             const original = fs.existsSync(file) ? fs.readFileSync(file) : null;
             if (original?.equals(bytes)) continue;
             backup(file);

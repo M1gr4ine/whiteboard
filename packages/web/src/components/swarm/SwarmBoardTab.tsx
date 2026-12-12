@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { BoardPost, RoleProfile, RunDetail } from '@whiteboard/protocol';
 import { getRoleDisplayName } from '../../api/format';
+import { isLongBoardText } from '../../api/planText';
 import { isTauriDesktop } from '../../api/tauriHud';
 import { safeCopyToClipboard, safeStorage } from '../../api/safeStorage';
 import { AttachmentGallery } from '../chat/AttachmentGallery';
@@ -962,10 +963,7 @@ export function SwarmBoardTab({
                   render={() => {
                     const prefix = getStatusPrefix(post);
                     const cleaned = cleanHumanBriefText(post.body);
-                    const isLong =
-                      post.kind === 'decision' || cleaned.length > 180 ||
-                      cleaned.split('\n').length > 4 ||
-                      /(?:^|\n)\s*```|<details[\s>]/i.test(cleaned);
+                    const isLong = post.kind === 'decision' || isLongBoardText(cleaned);
                     const previewCopy = post.summary?.trim() ||
                       (isLong ? extractHumanBrief(cleaned, 4, 240) : cleaned);
                     return <article

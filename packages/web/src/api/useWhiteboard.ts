@@ -31,6 +31,9 @@ import type {
   WorkflowPreset,
 } from '@whiteboard/protocol';
 import { whiteboardApi } from './client';
+import {
+  archivePlanDelta, cleanupPlanArchive, getPlanArchiveSettings, isPlanArchiveWindow,
+} from './planArchive';
 import { safeStorage } from './safeStorage';
 import { applyHistoryDelta, decisionPins, mergeHistory, reconcileFull, reconcilePage, type HistoryWindow } from './history';
 import { applyBoardDelta, type DeltaSliceState } from './deltaReducer';
@@ -222,6 +225,17 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
   const dismissToast = useCallback(() => {
     setToast(null);
   }, []);
+
+  useEffect(() => {
+    if (transport.mode !== 'http' || !isPlanArchiveWindow()) return;
+    let active = true;
+    void getPlanArchiveSettings().then(async settings => {
+      if (active && settings.enabled && settings.retentionDays) await cleanupPlanArchive();
+    }).catch(error => {
+      if (active) showToast(`初始化方案归档失败，${String(error)}`, 'amber');
+    });
+    return () => { active = false; };
+  }, [showToast, transport]);
 
   const paged = safeStorage.getItem('whiteboard.history.paged') !== 'off' && Boolean(transport.getRunPage);
   const historyRef = useRef<HistoryWindow | null>(null);
@@ -905,6 +919,12 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         setConnectionState(next);
       },
       onDelta: event => {
+        // Reconnect refreshes can advance the view revision before replay lands.
+        // Archive directly from the stream, independently of the selected page.
+        if (transport.mode === 'http' && (event.type === 'PostCreated' || event.type === 'PostEdited')
+            && !isDemoRunTarget(event.runId, sliceRef.current.activeRunDetail)) {
+          void archivePlanDelta(event).catch(error => showToast(`自动归档失败，${String(error)}`, 'amber'));
+        }
         if (event.isReconnectCatchup || event.type === 'SnapshotReset') {
           flush();
           ingestDeltaEvent(event);
@@ -942,6 +962,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
     handleLiveActivity,
     ingestDeltaEvent,
     refreshAll,
+    showToast,
     transport,
   ]);
 

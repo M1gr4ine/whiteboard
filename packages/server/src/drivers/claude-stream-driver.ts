@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { LiveStepKind, ProviderCapability } from '@whiteboard/protocol';
+import { claudeCommand } from './host-cli.js';
 import { attachmentPrompt, selectReasoningEffort } from './types.js';
 import type { AgentDriver, DriverSessionRequest, DriverTurnCompletion, DriverTurnHandle, DriverTurnRequest } from './types.js';
 
@@ -59,7 +60,7 @@ export class ClaudeStreamDriver implements AgentDriver {
   private efforts: string[] = [];
   private supportsAutoMode = false;
 
-  constructor(private readonly command = 'claude', private readonly commandArgs: string[] = []) {}
+  constructor(private readonly command = claudeCommand() ?? 'claude', private readonly commandArgs: string[] = []) {}
 
   async detectCapabilities(): Promise<ProviderCapability> {
     this.capability ??= this.probeCapabilities();
@@ -71,7 +72,7 @@ export class ClaudeStreamDriver implements AgentDriver {
     let availabilityReason: string | undefined;
     try {
       const help = await new Promise<string>((resolve, reject) => {
-        const child = spawn(this.command, [...this.commandArgs, '--help'], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn(this.command, [...this.commandArgs, '--help'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
         let output = '';
         child.stdout.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
         child.stderr.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
@@ -142,7 +143,7 @@ export class ClaudeStreamDriver implements AgentDriver {
     }
 
     request.signal?.throwIfAborted();
-    const child = spawn(this.command, args, { cwd: request.workspaceCwd, stdio: 'pipe' });
+    const child = spawn(this.command, args, { cwd: request.workspaceCwd, stdio: 'pipe', windowsHide: true });
     this.processes.set(request.sessionId, child);
     const turnId = randomUUID();
     let stderr = '';

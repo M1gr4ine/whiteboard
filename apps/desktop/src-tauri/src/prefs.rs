@@ -1,17 +1,43 @@
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const PREFS_FILENAME: &str = "desktop-prefs.json";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArchiveLocation {
+    #[default]
+    App,
+    Documents,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArchiveOptions {
+    pub enabled: bool,
+    pub location: ArchiveLocation,
+    pub retention_days: u16,
+}
+
+impl ArchiveOptions {
+    pub fn valid(&self) -> bool {
+        matches!(self.retention_days, 0 | 7 | 30 | 90)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct DesktopPrefs {
     pub close_to_tray: bool,
+    pub plan_archive: ArchiveOptions,
 }
 
 impl Default for DesktopPrefs {
     fn default() -> Self {
         Self {
             close_to_tray: true,
+            plan_archive: ArchiveOptions::default(),
         }
     }
 }
@@ -48,9 +74,7 @@ pub fn resolve_prefs_path() -> PathBuf {
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg)
-                    .join("Whiteboard")
-                    .join(PREFS_FILENAME);
+                return PathBuf::from(xdg).join("Whiteboard").join(PREFS_FILENAME);
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
@@ -88,21 +112,16 @@ pub fn save_desktop_prefs(prefs: DesktopPrefs) -> Result<(), String> {
 pub fn save_desktop_prefs_to(path: &Path, prefs: DesktopPrefs) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!("无法创建配置目录 ({}): {}", parent.display(), err)
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("无法创建配置目录 ({}): {}", parent.display(), err))?;
         }
     }
 
-    let payload = format!(
-        "{{\n  \"closeToTray\": {}\n}}\n",
-        if prefs.close_to_tray { "true" } else { "false" }
-    );
+    let payload = serde_json::to_string_pretty(&prefs).map_err(|err| err.to_string())?;
 
     let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, payload.as_bytes()).map_err(|err| {
-        format!("写入桌面配置临时文件失败 ({}): {}", tmp_path.display(), err)
-    })?;
+    fs::write(&tmp_path, payload.as_bytes())
+        .map_err(|err| format!("写入桌面配置临时文件失败 ({}): {}", tmp_path.display(), err))?;
 
     if fs::rename(&tmp_path, path).is_err() {
         let write_res = fs::write(path, payload.as_bytes());
@@ -114,19 +133,9 @@ pub fn save_desktop_prefs_to(path: &Path, prefs: DesktopPrefs) -> Result<(), Str
 }
 
 fn parse_desktop_prefs(raw: &str) -> DesktopPrefs {
-    let mut prefs = DesktopPrefs::default();
-    let Some(key_pos) = raw.find("\"closeToTray\"") else {
-        return prefs;
-    };
-    let rest = &raw[key_pos + "\"closeToTray\"".len()..];
-    let Some(colon_pos) = rest.find(':') else {
-        return prefs;
-    };
-    let val = rest[colon_pos + 1..].trim_start();
-    if val.starts_with("false") {
-        prefs.close_to_tray = false;
-    } else if val.starts_with("true") {
-        prefs.close_to_tray = true;
+    let mut prefs = serde_json::from_str::<DesktopPrefs>(raw).unwrap_or_default();
+    if !prefs.plan_archive.valid() {
+        prefs.plan_archive = ArchiveOptions::default();
     }
     prefs
 }
@@ -137,16 +146,33 @@ mod tests {
 
     #[test]
     fn defaults_to_close_to_tray_true() {
-        assert_eq!(parse_desktop_prefs(""), DesktopPrefs { close_to_tray: true });
-        assert_eq!(parse_desktop_prefs("{}"), DesktopPrefs { close_to_tray: true });
+        assert_eq!(parse_desktop_prefs(""), DesktopPrefs::default());
+        assert_eq!(parse_desktop_prefs("{}"), DesktopPrefs::default());
         assert_eq!(
             parse_desktop_prefs(r#"{"closeToTray": true}"#),
-            DesktopPrefs { close_to_tray: true }
+            DesktopPrefs::default()
         );
         assert_eq!(
             parse_desktop_prefs(r#"{ "closeToTray" : false }"#),
-            DesktopPrefs { close_to_tray: false }
+            DesktopPrefs {
+                close_to_tray: false,
+                ..Default::default()
+            }
         );
+    }
+
+    #[test]
+    fn invalid_archive_settings_never_enable_automatic_writes_or_cleanup() {
+        for raw in [
+            r#"{"planArchive":{"enabled":true,"location":"app","retentionDays":1}}"#,
+            r#"{"planArchive":{"enabled":true,"location":"../other","retentionDays":7}}"#,
+            r#"{"planArchive":{"enabled":true,"location":"documents","retentionDays":7,"path":"/"}}"#,
+        ] {
+            assert_eq!(
+                parse_desktop_prefs(raw).plan_archive,
+                ArchiveOptions::default()
+            );
+        }
     }
 
     #[test]
@@ -156,10 +182,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         assert!(load_desktop_prefs_from(&path).close_to_tray);
-        save_desktop_prefs_to(&path, DesktopPrefs { close_to_tray: false }).unwrap();
-        assert!(!load_desktop_prefs_from(&path).close_to_tray);
-        save_desktop_prefs_to(&path, DesktopPrefs { close_to_tray: true }).unwrap();
-        assert!(load_desktop_prefs_from(&path).close_to_tray);
+        let mut prefs = DesktopPrefs {
+            close_to_tray: false,
+            plan_archive: ArchiveOptions {
+                enabled: true,
+                location: ArchiveLocation::Documents,
+                retention_days: 30,
+            },
+        };
+        save_desktop_prefs_to(&path, prefs).unwrap();
+        assert_eq!(load_desktop_prefs_from(&path), prefs);
+        prefs.close_to_tray = true;
+        save_desktop_prefs_to(&path, prefs).unwrap();
+        assert_eq!(load_desktop_prefs_from(&path), prefs);
 
         let _ = fs::remove_dir_all(&dir);
     }
