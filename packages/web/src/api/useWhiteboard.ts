@@ -24,13 +24,15 @@ import type {
   ProviderCapability,
   RoleProfile,
   RunDetail,
-  RunSummaryCard,
+  RunSummaryCard, RunPageOptions, SwarmPlanEdit,
   StandaloneSessionInfo,
   UpdateRoleProfileRequest,
   UpdateWorkflowPresetRequest,
   WorkflowPreset,
 } from '@whiteboard/protocol';
 import { whiteboardApi } from './client';
+import { safeStorage } from './safeStorage';
+import { applyHistoryDelta, decisionPins, mergeHistory, reconcileFull, reconcilePage, type HistoryWindow } from './history';
 import { applyBoardDelta, type DeltaSliceState } from './deltaReducer';
 import {
   defaultHttpTransport,
@@ -221,11 +223,106 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
     setToast(null);
   }, []);
 
+  const paged = safeStorage.getItem('whiteboard.history.paged') !== 'off' && Boolean(transport.getRunPage);
+  const historyRef = useRef<HistoryWindow | null>(null);
+  const generation = useRef(0);
+  const loadingPage = useRef(new Map<string, Promise<void>>());
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const buffers = useRef(new Set<BoardDeltaEvent[]>());
+
+  const readWindow = useCallback(async (id: string, options: RunPageOptions & { all?: boolean } = {}, extend = false) => {
+    const stamp = generation.current;
+    const events: BoardDeltaEvent[] = [];
+    buffers.current.add(events);
+    try {
+      const page = paged && transport.getRunPage ? await transport.getRunPage(id, options) : null;
+      let full = null;
+      if (!page) {
+        // Legacy detail is not an atomic snapshot. Two consecutive reads at the
+        // same global revision give a stable baseline for buffered-event replay.
+        let previous = await transport.getRunDetail(id);
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (stamp !== generation.current || id !== selectedRunIdRef.current) return;
+          const next = await transport.getRunDetail(id);
+          if (next.globalRevision === previous.globalRevision) { full = next; break; }
+          previous = next;
+        }
+        if (!full) throw new Error('会话更新频繁，暂时无法取得一致的完整记录，请重试');
+      }
+      if (stamp !== generation.current || id !== selectedRunIdRef.current) return;
+      if (page && page.detail.run.runId !== id) throw new Error('历史记录不属于当前会话');
+      const prev = sliceRef.current;
+      const history = historyRef.current;
+      if (page && history?.runId === id && page.revision < history.revision && !extend) return;
+      const result = page ? reconcilePage({ ...prev, selectedRunId: id }, page, events, extend,
+        history?.runId === id ? history.revision : 0) : null;
+      const detail = result?.activeRunDetail ?? reconcileFull({ ...prev, selectedRunId: id }, full!, events);
+      if (detail.run.runId !== id) return;
+      if (page && result) {
+        const previous = history?.runId === id ? history : null;
+        const beforeSeq = options.aroundSeq != null && previous ? previous.beforeSeq
+          : extend && previous && (previous.beforeSeq === null || (page.beforeSeq && page.beforeSeq > previous.beforeSeq))
+            ? previous.beforeSeq : page.beforeSeq;
+        historyRef.current = { runId: id, beforeSeq, revision: Math.max(previous?.revision ?? 0, result.revision),
+          pinnedDecisions: decisionPins(page, extend ? previous : null, extend ? prev.activeRunDetail : null),
+          expanded: Boolean(previous?.expanded || extend || options.all) };
+      } else historyRef.current = null;
+      updateBoardSlice((current) => ({ ...current, activeRunDetail: detail,
+        runs: current.runs.map(card => card.runId !== id ? card : { ...card, title: detail.run.title,
+          titleAuto: detail.run.titleAuto, status: detail.run.status, currentStageId: detail.run.currentStageId,
+          canRecover: detail.run.canRecover, interruptedReason: detail.run.interruptedReason,
+          updatedAtMs: Math.max(card.updatedAtMs, detail.run.updatedAtMs) }) }));
+    } finally {
+      buffers.current.delete(events);
+    }
+  }, [paged, transport, updateBoardSlice]);
+
+  const loadHistory = useCallback((options: RunPageOptions & { all?: boolean }) => {
+    const id = selectedRunIdRef.current;
+    if (!id || !historyRef.current?.beforeSeq || historyRef.current.runId !== id) return Promise.resolve();
+    const key = JSON.stringify([id, generation.current, options]);
+    const prior = loadingPage.current.get(key);
+    if (prior) return prior;
+    setLoadingOlder(true);
+    const task = readWindow(id, options, !options.all).catch(error => {
+      if (id === selectedRunIdRef.current) showToast('加载历史失败，请重试', 'rose');
+      throw error;
+    }).finally(() => {
+      loadingPage.current.delete(key);
+      setLoadingOlder(loadingPage.current.size > 0);
+    });
+    loadingPage.current.set(key, task);
+    return task;
+  }, [readWindow, showToast]);
+  const loadOlder = useCallback(() => loadHistory({ beforeSeq: historyRef.current?.beforeSeq ?? undefined }), [loadHistory]);
+  const loadSeq = useCallback((aroundSeq: number) => loadHistory({ aroundSeq }), [loadHistory]);
+  const requestHistory = useCallback(() => loadHistory({ all: true }), [loadHistory]);
+
+  const editPlan = useCallback(async (edit: SwarmPlanEdit) => {
+    const id = selectedRunIdRef.current;
+    if (!id || !transport.editPlan) throw new Error('当前连接无法调整规划');
+    const result = await transport.editPlan(id, edit);
+    if (!result.posted) throw new Error(result.message);
+    const post = result.post;
+    if (id === selectedRunIdRef.current) updateBoardSlice(prev => {
+      const detail = prev.activeRunDetail;
+      if (detail?.run.runId !== id || !post.planSnapshot || (detail.run.swarmPlan?.updatedBySeq ?? 0) >= post.seq) return prev;
+      return { ...prev, activeRunDetail: { ...detail, run: { ...detail.run, swarmPlan: post.planSnapshot } } };
+    });
+  }, [transport, updateBoardSlice]);
+
   const applyBootstrap = useCallback(
     (
       data: BootstrapResponse & { boundRunId?: string | null },
       preferredRunId?: string | null,
     ) => {
+      if (data.activeRunPage) {
+        const page = data.activeRunPage;
+        const runId = page.detail.run.runId;
+        if (data.boundRunId && data.boundRunId !== runId) throw new Error('绑定会话与加载记录不符');
+        historyRef.current = { runId, beforeSeq: page.beforeSeq, revision: page.revision, pinnedDecisions: decisionPins(page) };
+        data = { ...data, activeRunDetail: mergeHistory(page) };
+      } else historyRef.current = null;
       setRoles(data.roles);
       setDispatcher(data.dispatcher);
       setStandaloneSessions(data.standaloneSessions ?? []);
@@ -342,17 +439,38 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       try {
         const targetId =
           explicitRunId !== undefined ? explicitRunId : selectedRunIdRef.current;
-        const data = await transport.getBootstrap(targetId);
+        const stamp = ++generation.current;
+        const savedHistory = historyRef.current;
+        const savedDetail = sliceRef.current.activeRunDetail;
+        const events: BoardDeltaEvent[] = [];
+        buffers.current.add(events);
+        const data = await transport.getBootstrap(targetId, paged).finally(() => buffers.current.delete(events));
+        if (stamp !== generation.current) return;
+        if (data.boundRunId && transport.getBindingState?.()?.panel?.runId !== data.boundRunId) return;
         applyBootstrap(data, targetId);
-        if (
+        const preserveExpanded = Boolean(targetId && savedHistory?.expanded && savedHistory.runId === targetId
+          && savedDetail?.run.runId === targetId && data.activeRunPage?.detail.run.runId === targetId);
+        if (preserveExpanded && data.activeRunPage && savedDetail && savedHistory) {
+          const page = data.activeRunPage;
+          const merged = mergeHistory(page, savedDetail, savedHistory.revision > page.revision);
+          updateBoardSlice(prev => ({ ...prev, activeRunDetail: merged }));
+          historyRef.current = { runId: page.detail.run.runId, beforeSeq: page.beforeSeq,
+            revision: Math.max(savedHistory.revision, page.revision), expanded: true,
+            pinnedDecisions: decisionPins(page, savedHistory, savedDetail) };
+        }
+        for (const event of events) {
+          if (event.revision != null && event.revision <= (data.revision ?? 0)) continue;
+          updateBoardSlice(prev => applyBoardDelta({ ...prev, selectedRunId: selectedRunIdRef.current }, event).state);
+        }
+        if (preserveExpanded && targetId) {
+          await readWindow(targetId, { all: true });
+        } else if (
           targetId &&
+          data.activeRunPage?.detail.run.runId !== targetId &&
           data.activeRunDetail?.run.runId !== targetId &&
           data.runs.some((r) => r.runId === targetId)
         ) {
-          const detail = await transport.getRunDetail(targetId);
-          if (selectedRunIdRef.current === targetId) {
-            updateBoardSlice((prev) => ({ ...prev, activeRunDetail: detail }));
-          }
+          await readWindow(targetId);
         }
         setError(null);
       } catch (err) {
@@ -367,7 +485,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         }
       }
     },
-    [applyBootstrap, transport, updateBoardSlice],
+    [applyBootstrap, paged, readWindow, transport, updateBoardSlice],
   );
 
   const refreshRunDetail = useCallback(
@@ -386,27 +504,9 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       }
       detailRefreshInFlightRef.current = targetRunId;
       try {
-        const detail = await transport.getRunDetail(targetRunId);
-        if (selectedRunIdRef.current === targetRunId) {
-          updateBoardSlice((prev) => ({
-            ...prev,
-            activeRunDetail: detail,
-            runs: prev.runs.map((card) =>
-              card.runId === targetRunId
-                ? {
-                    ...card,
-                    title: detail.run.title,
-                    titleAuto: detail.run.titleAuto,
-                    status: detail.run.status,
-                    currentStageId: detail.run.currentStageId,
-                    canRecover: detail.run.canRecover,
-                    interruptedReason: detail.run.interruptedReason,
-                    updatedAtMs: Math.max(card.updatedAtMs, detail.run.updatedAtMs),
-                  }
-                : card,
-            ),
-          }));
-        }
+        const current = historyRef.current;
+        const complete = current?.runId === targetRunId && current.beforeSeq === null;
+        await readWindow(targetRunId, complete ? { all: true } : {}, !complete);
       } catch {
         // Ignore transient detail fetch failures; SSE / user retry will reconcile
       } finally {
@@ -420,7 +520,7 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         }
       }
     },
-    [transport, updateBoardSlice],
+    [readWindow, transport],
   );
 
   const scheduleRefresh = useCallback(
@@ -460,12 +560,10 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
 
   const applyIncrementalDelta = useCallback(
     (event: BoardDeltaEvent) => {
-      const result = applyBoardDelta(
-        {
-          ...sliceRef.current,
-          selectedRunId: selectedRunIdRef.current,
-        },
+      const result = applyHistoryDelta(
+        { ...sliceRef.current, selectedRunId: selectedRunIdRef.current },
         event,
+        historyRef.current,
       );
 
       const prev = sliceRef.current;
@@ -499,6 +597,13 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
 
   const ingestDeltaEvent = useCallback(
     (event: TransportDeltaEvent) => {
+      if (event.type === 'SnapshotReset') {
+        lastRevisionRef.current = event.revision ?? 0;
+        historyRef.current = null;
+        generation.current++;
+      }
+      if (event.type !== 'SnapshotReset' && event.revision != null && event.revision <= lastRevisionRef.current) return;
+      for (const events of buffers.current) events.push(event);
       const evRev = event.revision ?? event.globalRevision ?? 0;
       if (evRev > lastRevisionRef.current) {
         lastRevisionRef.current = evRev;
@@ -672,6 +777,8 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           return;
         }
         if (nextBinding.phase === 'unattached') {
+          generation.current++;
+          historyRef.current = null;
           setLoading(false);
           setBootstrapSettled(false);
           setError(null);
@@ -682,6 +789,12 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
           return;
         }
         if (nextBinding.phase === 'bound' && nextBinding.panel) {
+          if (selectedRunIdRef.current !== nextBinding.panel.runId) {
+            generation.current++;
+            historyRef.current = null;
+            lastRevisionRef.current = 0;
+            updateBoardSlice(() => INITIAL_BOARD_SLICE);
+          }
           selectedRunIdRef.current = nextBinding.panel.runId;
           setSelectedRunIdState(nextBinding.panel.runId);
           setLoading(true);
@@ -753,10 +866,29 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       return;
     }
 
-    return transport.subscribeDeltas({
+    const deltas: TransportDeltaEvent[] = [];
+    const activities = new Map<string, LiveActivitySseEvent>();
+    let frame: number | null = null;
+    let wake: number | null = null;
+    const flush = () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      if (wake !== null) window.clearTimeout(wake);
+      frame = wake = null;
+      for (const delta of deltas.splice(0)) ingestDeltaEvent(delta);
+      for (const item of activities.values()) handleLiveActivity(item);
+      activities.clear();
+    };
+    const schedule = () => {
+      if (frame !== null || wake !== null) return;
+      if (document.hidden) wake = window.setTimeout(flush, 180);
+      else frame = requestAnimationFrame(flush);
+    };
+    document.addEventListener('visibilitychange', flush);
+    const unsubscribe = transport.subscribeDeltas({
       getSinceRevision: () =>
         hasBootstrapRevisionRef.current ? lastRevisionRef.current : null,
       onCatchupStateChange: (catchingUp) => {
+        flush();
         isReconnectCatchupRef.current = catchingUp;
         setIsReconnectCatchup(catchingUp);
         if (catchingUp) {
@@ -772,16 +904,40 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         }
         setConnectionState(next);
       },
-      onDelta: ingestDeltaEvent,
-      onLiveActivity: handleLiveActivity,
-      onLiveActivitiesSnapshot: handleLiveActivitiesSnapshot,
+      onDelta: event => {
+        if (event.isReconnectCatchup || event.type === 'SnapshotReset') {
+          flush();
+          ingestDeltaEvent(event);
+        } else {
+          deltas.push(event);
+          if (deltas.length >= 128) flush();
+          else schedule();
+        }
+      },
+      onLiveActivity: event => {
+        const id = event.type === 'upsert' ? event.activity : event;
+        activities.set(JSON.stringify([id.runId, id.roleId]), event);
+        schedule();
+      },
+      onLiveActivitiesSnapshot: snapshot => {
+        activities.clear();
+        handleLiveActivitiesSnapshot(snapshot);
+      },
       onReconnect: () => {
+        flush();
         void refreshAll();
       },
     });
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', flush);
+      if (frame !== null) cancelAnimationFrame(frame);
+      if (wake !== null) window.clearTimeout(wake);
+    };
   }, [
     bootstrapSettled,
     embedBinding?.phase,
+    embedBinding?.panel?.runId,
     handleLiveActivitiesSnapshot,
     handleLiveActivity,
     ingestDeltaEvent,
@@ -835,8 +991,12 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
       ) {
         return;
       }
+      if (selectedRunIdRef.current === runId && sliceRef.current.activeRunDetail?.run.runId === runId) return;
+      generation.current++;
+      historyRef.current = null;
       selectedRunIdRef.current = runId;
       setSelectedRunIdState(runId);
+      updateBoardSlice(prev => ({ ...prev, activeRunDetail: null }));
       const matching = sliceRef.current.runs.find((r) => r.runId === runId);
       if (matching?.unread && transport.canSwitchRuns) {
         updateBoardSlice((prev) => ({
@@ -848,15 +1008,12 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
         void transport.updateRun(runId, { unread: false }).catch(() => {});
       }
       try {
-        const detail = await transport.getRunDetail(runId);
-        if (selectedRunIdRef.current === runId) {
-          updateBoardSlice((prev) => ({ ...prev, activeRunDetail: detail }));
-        }
+        await readWindow(runId);
       } catch (err) {
         showToast(err instanceof Error ? err.message : '加载需求详情失败', 'rose');
       }
     },
-    [showToast, transport, updateBoardSlice],
+    [readWindow, showToast, transport, updateBoardSlice],
   );
 
   const startRun = useCallback(
@@ -1618,6 +1775,8 @@ export function useWhiteboard(options?: UseWhiteboardOptions) {
 
   return {
     state,
+    hasOlder: historyRef.current?.runId === selectedRunId && Boolean(historyRef.current?.beforeSeq),
+    loadingOlder, loadOlder, loadSeq, requestHistory, editPlan,
     refreshAll,
     selectRun,
     startRun,

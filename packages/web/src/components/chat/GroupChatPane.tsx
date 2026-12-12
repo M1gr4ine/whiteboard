@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import {
   AnimatePresence,
@@ -17,13 +18,11 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
-  GitBranch,
   MoreHorizontal,
   PanelRight,
   Play,
   RefreshCw,
   RotateCcw,
-  Sparkles,
 } from 'lucide-react';
 import type {
   AnswerCardResponse,
@@ -40,18 +39,20 @@ import type {
   ProviderCapability,
   RoleProfile,
   RunDetail,
+  SwarmPlanEdit,
 } from '@whiteboard/protocol';
 import {
   SwarmSidePanel,
   type FlightDeltaEvent,
   type SwarmTabId,
 } from '../swarm';
-import { isCapabilityWorkflow } from '../../api/swarmUi';
-import { CapabilityBetaBadge } from '../CapabilityBetaBadge';
+import { safeStorage } from '../../api/safeStorage';
 import { AttachmentGallery } from './AttachmentGallery';
 import { BriefMessageRow } from './BriefMessageRow';
 import { ChatComposer } from './ChatComposer';
 import { LiveWorkingFolderStack } from './LiveWorkingFolderStack';
+import { createChatRowRegistry, firstVisibleRowIndex, placeholderHeight, visitVisibleRows, type ChatRowRegistry } from './rowWindow';
+import { updateRunDraft } from './draftStore';
 import { collectWorkingFolderEntries } from './liveFolderModel';
 import {
   ChatPullHorizonCell,
@@ -66,6 +67,43 @@ import {
   getRoleAvatarUrl,
   getSpeakerName,
 } from './chatUtils';
+
+/** A shared observer updates this row only, keeping off-screen siblings stable. */
+function VirtualChatRow({ rowKey, seq, enabled, registry, heights, pinned, outline, children }: {
+  rowKey: string;
+  seq: number;
+  enabled: boolean;
+  registry: ChatRowRegistry;
+  heights: Map<string, number>;
+  pinned: Set<string>;
+  outline: boolean;
+  children: ReactNode;
+}) {
+  const node = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!enabled || !node.current) return;
+    return registry.observe(node.current, rowKey, setVisible);
+  }, [enabled, registry, rowKey]);
+  const mounted = !enabled || visible || pinned.has(rowKey);
+  return <div ref={node} data-post-seq={seq} data-virtual-key={rowKey}
+    data-mounted={mounted ? 'true' : 'false'}
+    onFocusCapture={() => pinned.add(rowKey)}
+    onPointerDownCapture={(event) => { if ((event.target as Element).closest('button,input,textarea,select,[contenteditable]')) pinned.add(rowKey); }}
+    className="flex items-stretch"
+    style={{ ...(mounted ? {} : { height: placeholderHeight(heights, rowKey) }),
+      outline: outline ? '2px solid var(--md-sys-color-primary)' : undefined, outlineOffset: '-2px' }}>
+    {mounted ? children : null}
+  </div>;
+}
+
+function firstVisibleChatRow(host: HTMLElement | null, viewportTop: number): HTMLElement | null {
+  if (!host) return null;
+  const rows = host.children;
+  const index = firstVisibleRowIndex(rows.length, viewportTop, (i) => rows[i].getBoundingClientRect().bottom);
+  const row = rows.item(index);
+  return row instanceof HTMLElement && row.dataset.postSeq ? row : null;
+}
 
 export type MemberPulledDeltaEvent = Extract<
   BoardDeltaEvent,
@@ -107,7 +145,27 @@ export interface GroupChatPaneProps {
   ) => Promise<AnswerCardResponse | null | void>;
   onRetryMember?: (roleId: string) => Promise<unknown> | void;
   onRunDemoAction?: (action: DemoAction) => Promise<unknown> | void;
+  onLoadOlder?: () => Promise<void>;
+  hasOlder?: boolean;
+  loadingOlder?: boolean;
+  onLoadSeq?: (seq: number) => Promise<void>;
+  onToggleFocus?: () => void;
+  focusMode?: boolean;
+  onEditPlan?: (edit: SwarmPlanEdit) => Promise<void>;
+  onExportMarkdown?: (seq: number, open: boolean) => Promise<string>;
+  onRequestHistory?: () => Promise<void>;
+  jumpTarget?: { seq: number; nonce: number } | null;
+  optimizeVisibleRows?: boolean;
 }
+
+const readingPositions = new Map<string, { seq: number; offset: number }>();
+const returnPositions = new Map<string, { seq: number; offset: number }>();
+const supersedeByRun = new Map<string, BoardPost>();
+function savedSidePanelOpen(projectId: string, fallback: boolean): boolean {
+  const value = safeStorage.getItem(`wb.side-panel.open.${projectId}`);
+  return value === 'true' ? true : value === 'false' ? false : fallback;
+}
+const lastViewedSeqByRun = new Map<string, number>();
 
 const DEMO_MENU_ITEMS: { action: DemoAction; label: string }[] = [
   { action: 'pull', label: '模拟取阅' },
@@ -140,19 +198,33 @@ export function GroupChatPane({
   onAnswerDecision,
   onRetryMember,
   onRunDemoAction,
+  onLoadOlder,
+  hasOlder = false,
+  loadingOlder = false,
+  onLoadSeq,
+  onToggleFocus,
+  focusMode = false,
+  onEditPlan,
+  onExportMarkdown,
+  onRequestHistory,
+  jumpTarget,
+  optimizeVisibleRows = true,
 }: GroupChatPaneProps) {
   const osReducedMotion = useReducedMotion();
   const effectiveReducedMotion = Boolean(reducedMotion || osReducedMotion);
   const isLight = theme === 'light';
 
-  const { run, preset, members, posts, stages } = runDetail;
+  const { run, preset, members, posts } = runDetail;
   const isSwarm = preset?.mode === 'swarm';
-  const isCapabilityRun = isCapabilityWorkflow(preset);
 
   const [specExpanded, setSpecExpanded] = useState(false);
   const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(() =>
-    Boolean(preset?.mode === 'swarm'),
+    savedSidePanelOpen(run.projectId, Boolean(preset?.mode === 'swarm')),
   );
+  const setUserSidePanelOpen = useCallback((open: boolean) => {
+    safeStorage.setItem(`wb.side-panel.open.${run.projectId}`, String(open));
+    setSidePanelOpen(open);
+  }, [run.projectId]);
   const [boardFocusSeq, setBoardFocusSeq] = useState<{
     seq: number;
     nonce: number;
@@ -167,8 +239,16 @@ export function GroupChatPane({
     token: string;
     nonce: number;
   } | null>(null);
+  const [pendingDraft, setPendingDraft] = useState<{ runId: string; text: string; nonce: number; replyTo?: number } | null>(null);
+  const [selection, setSelection] = useState<{ seq: number; text: string } | null>(null);
+  const [selectionRole, setSelectionRole] = useState('');
+  const [newMessageCount, setNewMessageCount] = useState(0);
+  const [awayCount, setAwayCount] = useState(0);
+  const [returnPosition, setReturnPosition] = useState<{ seq: number; offset: number } | null>(() => returnPositions.get(run.runId) ?? null);
+  const [focusedMemberId, setFocusedMemberId] = useState('');
+  const [renderAllRows, setRenderAllRows] = useState(false);
   const [supersedeTarget, setSupersedeTarget] = useState<BoardPost | null>(
-    null,
+    () => supersedeByRun.get(run.runId) ?? null,
   );
   const [menuOpen, setMenuOpen] = useState(false);
   const [sweptSeqs, setSweptSeqs] = useState<Set<number>>(() => new Set());
@@ -178,14 +258,42 @@ export function GroupChatPane({
   >(() => new Set());
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const activeRunRef = useRef(run.runId);
+  activeRunRef.current = run.runId;
+  const streamContentRef = useRef<HTMLDivElement>(null);
+  const rowsHostRef = useRef<HTMLDivElement>(null);
+  const lineFrameRef = useRef(0);
+  const refreshLinesRef = useRef<() => void>(() => {});
+  const applyAnchorRef = useRef<() => void>(() => {});
+  const [relationshipLines, setRelationshipLines] = useState<Array<{ key: string; from: number; to: number }>>([]);
   const wasNearBottomRef = useRef<boolean>(true);
   const menuRef = useRef<HTMLDivElement>(null);
   const prevScrollRunIdRef = useRef<string | null>(null);
   const prevPullRunIdRef = useRef<string | null>(null);
   const prevLatestSeqRef = useRef<number>(0);
+  const pendingScrollSeqRef = useRef<number | null>(null);
+  const pendingAnchorRef = useRef<{ runId: string; seq: number; offset: number; knownSeqs?: Set<number>; beforeLatestSeq?: number; checkedPosts?: readonly BoardPost[]; hasNewRows?: boolean } | null>(null);
+  const handledJumpRef = useRef<{ runId: string; nonce: number } | null>(null);
+  const rowHeightsRef = useRef(new Map<string, number>());
+  const pinnedRowsRef = useRef(new Set<string>());
+  const rowRegistry = useMemo(() => createChatRowRegistry(
+    () => scrollRef.current,
+    (key, height) => rowHeightsRef.current.set(key, height),
+    () => { refreshLinesRef.current(); applyAnchorRef.current(); },
+    (key) => pinnedRowsRef.current.has(key),
+  ), []);
+  useEffect(() => () => rowRegistry.disconnect(), [rowRegistry]);
   const prevPulledByRoleRef = useRef<Map<string, number>>(new Map());
   const lastHandledPullRevRef = useRef<number>(-1);
   const timersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    const last = lastViewedSeqByRun.get(run.runId);
+    setAwayCount(last === undefined ? 0 : Math.max(0, run.nextSeq - 1 - last));
+  }, [run.runId]);
+  useEffect(() => {
+    lastViewedSeqByRun.set(run.runId, run.nextSeq - 1);
+  }, [run.runId, run.nextSeq]);
 
   const scheduleCleanup = useCallback((fn: () => void, ms: number) => {
     const id = window.setTimeout(() => {
@@ -239,8 +347,49 @@ export function GroupChatPane({
     [sortedPosts, specPost],
   );
 
+  const virtualRowsEnabled = optimizeVisibleRows && !renderAllRows && typeof IntersectionObserver !== 'undefined' && typeof ResizeObserver !== 'undefined';
+
+
   const latestSeq =
     sortedPosts.length > 0 ? sortedPosts[sortedPosts.length - 1].seq : 0;
+  const postBySeq = useMemo(() => new Map(streamPosts.map((post) => [post.seq, post])), [streamPosts]);
+
+  const refreshRelationshipLines = useCallback(() => {
+    if (lineFrameRef.current) return;
+    lineFrameRef.current = window.requestAnimationFrame(() => {
+      lineFrameRef.current = 0;
+      const container = scrollRef.current;
+      const content = streamContentRef.current;
+      if (!container || !content) return;
+      const viewport = container.getBoundingClientRect();
+      const contentTop = content.getBoundingClientRect().top;
+      const positions = new Map<number, number>();
+      const rows = rowsHostRef.current?.children;
+      if (rows) {
+        visitVisibleRows(rows.length, viewport.top, viewport.bottom,
+          (index) => rows[index].getBoundingClientRect(), (index, rect) => {
+            const row = rows[index] as HTMLElement;
+            if (row.dataset.mounted === 'true' && row.dataset.postSeq) positions.set(Number(row.dataset.postSeq), (rect.top + rect.bottom) / 2 - contentTop);
+          });
+      }
+      const next: Array<{ key: string; from: number; to: number }> = [];
+      for (const [seq, from] of positions) {
+        const post = postBySeq.get(seq);
+        if (!post) continue;
+        for (const target of [post.replyToSeq, post.supersedesSeq]) {
+          if (target === null) continue;
+          const to = positions.get(target);
+          if (to !== undefined) next.push({ key: `${post.seq}:${target}`, from, to });
+        }
+      }
+      setRelationshipLines((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+    });
+  }, [postBySeq]);
+  refreshLinesRef.current = refreshRelationshipLines;
+  useEffect(() => {
+    refreshRelationshipLines();
+    return () => { if (lineFrameRef.current) { window.cancelAnimationFrame(lineFrameRef.current); lineFrameRef.current = 0; } };
+  }, [refreshRelationshipLines]);
 
   // Map each author -> their latest seq so only their latest brief shows live working expression
   const latestSeqByAuthor = useMemo(() => {
@@ -288,7 +437,7 @@ export function GroupChatPane({
   // Strictly counts `host` members only so an external coordinator never locks the input composer.
   const isWorking = useMemo(
     () =>
-      run.status === 'running' &&
+      (run.status === 'running' || run.status === 'waiting_decision') &&
       members.some(
         (m) =>
           m.executionMode !== 'external' &&
@@ -308,8 +457,9 @@ export function GroupChatPane({
 
   const scrollToSeq = useCallback(
     (seq: number) => {
-      if (seq === 1 && specPost && !sidePanelOpen) {
-        setSpecExpanded(true);
+      if (specPost && seq === specPost.seq) {
+        if (sidePanelOpen) setBoardFocusSeq({ seq, nonce: Date.now() });
+        else setSpecExpanded(true);
         return;
       }
       const container = scrollRef.current;
@@ -322,24 +472,94 @@ export function GroupChatPane({
           behavior: effectiveReducedMotion ? 'auto' : 'smooth',
           block: 'center',
         });
+      } else if (onLoadSeq) {
+        pendingScrollSeqRef.current = seq;
+        void onLoadSeq(seq).catch(() => { if (prevScrollRunIdRef.current === run.runId) pendingScrollSeqRef.current = null; });
       }
     },
-    [effectiveReducedMotion, specPost, sidePanelOpen],
+    [effectiveReducedMotion, specPost, sidePanelOpen, onLoadSeq, run.runId],
   );
+
+  useEffect(() => {
+    if (!jumpTarget || (handledJumpRef.current?.runId === run.runId && handledJumpRef.current.nonce === jumpTarget.nonce)) return;
+    handledJumpRef.current = { runId: run.runId, nonce: jumpTarget.nonce };
+    scrollToSeq(jumpTarget.seq);
+  }, [jumpTarget, scrollToSeq, run.runId]);
+
+  useEffect(() => {
+    if (focusMode) setSidePanelOpen(false);
+    else setSidePanelOpen(savedSidePanelOpen(run.projectId, Boolean(isSwarm)));
+  }, [focusMode, run.projectId, isSwarm]);
+
+
+  const applyPendingAnchor = useCallback(() => {
+    const anchor = pendingAnchorRef.current;
+    if (anchor?.knownSeqs && anchor.checkedPosts !== streamPosts) {
+      anchor.checkedPosts = streamPosts;
+      anchor.hasNewRows = streamPosts.some((post) => post.seq <= (anchor.beforeLatestSeq ?? 0) && !anchor.knownSeqs!.has(post.seq));
+    }
+    if (anchor && anchor.runId === run.runId && (!anchor.knownSeqs || anchor.hasNewRows)) {
+      const container = scrollRef.current;
+      const row = container?.querySelector<HTMLElement>(`[data-post-seq="${anchor.seq}"]`);
+      if (container && row) {
+        container.scrollTop += row.getBoundingClientRect().top - container.getBoundingClientRect().top - anchor.offset;
+        pendingAnchorRef.current = null;
+        wasNearBottomRef.current = false;
+      }
+    }
+    const seq = pendingScrollSeqRef.current;
+    if (seq === null) return;
+    const target = scrollRef.current?.querySelector<HTMLElement>(`[data-post-seq="${seq}"]`);
+    if (target) {
+      pendingScrollSeqRef.current = null;
+      target.scrollIntoView({ behavior: 'auto', block: 'center' });
+    }
+  }, [run.runId, streamPosts]);
+  applyAnchorRef.current = applyPendingAnchor;
+  useLayoutEffect(() => { applyPendingAnchor(); }, [applyPendingAnchor, posts]);
+
+  const requestSupersede = useCallback((post: BoardPost, draft?: string) => {
+    supersedeByRun.set(run.runId, post);
+    setSupersedeTarget(post);
+    if (draft !== undefined) {
+      updateRunDraft(run.runId, (current) => ({ ...current, text: current.text ? `${current.text}\n\n${draft}` : draft }));
+      setPendingDraft({ runId: run.runId, text: '', nonce: Date.now() });
+    }
+  }, [run.runId]);
 
   const handleInsertRoleMention = useCallback((roleId: string) => {
     setPendingMention({ token: `@${roleId}`, nonce: Date.now() });
   }, []);
 
-  const handleOpenPostInBoard = useCallback((seq: number) => {
-    setSidePanelOpen(true);
-    setBoardFocusSeq({ seq, nonce: Date.now() });
+  const captureSelection = useCallback(() => {
+    const selected = window.getSelection();
+    const text = selected?.toString().trim();
+    const node = selected?.anchorNode;
+    const element = node instanceof Element ? node : node?.parentElement;
+    const row = element?.closest<HTMLElement>('[data-post-seq]');
+    if (text && row && scrollRef.current?.contains(row) && row.contains(selected?.focusNode ?? null)) {
+      if (row.dataset.virtualKey) pinnedRowsRef.current.add(row.dataset.virtualKey);
+      setSelection({ seq: Number(row.dataset.postSeq), text });
+    }
   }, []);
 
+  const insertSelectionDraft = useCallback((text: string, replyTo: number) => {
+    updateRunDraft(run.runId, (current) => ({ ...current, text: current.text ? `${current.text}\n\n${text}` : text, replyTo }));
+    setPendingDraft({ runId: run.runId, text: '', nonce: Date.now() });
+    setSelection(null);
+  }, [run.runId]);
+
+  const handleOpenPostInBoard = useCallback((seq: number) => {
+    setUserSidePanelOpen(true);
+    setRequestedSideTab(null);
+    setBoardFocusSeq({ seq, nonce: Date.now() });
+  }, [setUserSidePanelOpen]);
+
   const handleOpenMembersInPanel = useCallback(() => {
-    setSidePanelOpen(true);
+    setUserSidePanelOpen(true);
+    setBoardFocusSeq(null);
     setRequestedSideTab({ tab: 'members', nonce: Date.now() });
-  }, []);
+  }, [setUserSidePanelOpen]);
 
   const topAnchoredMembers = pullAnchors.get(0) ?? [];
 
@@ -376,10 +596,15 @@ export function GroupChatPane({
     const runId = run.runId;
     if (prevPullRunIdRef.current !== runId) {
       prevPullRunIdRef.current = runId;
-      setSupersedeTarget(null);
+      setSupersedeTarget(supersedeByRun.get(runId) ?? null);
+      setPendingDraft(null);
+      setPendingMention(null);
+      setSelection(null);
+      setFocusedMemberId('');
+      setReturnPosition(returnPositions.get(runId) ?? null);
       setSpecExpanded(false);
       setBoardFocusSeq(null);
-      setSidePanelOpen(Boolean(preset?.mode === 'swarm'));
+      setSidePanelOpen(focusMode ? false : savedSidePanelOpen(run.projectId, Boolean(preset?.mode === 'swarm')));
       setSweptSeqs(new Set());
       setRecentlyPulledRoleIds(new Set());
       prevPulledByRoleRef.current = new Map(
@@ -413,7 +638,7 @@ export function GroupChatPane({
     if (advancedRoles.length > 0) {
       triggerPullFeedback(advancedRoles, Array.from(newlySwept));
     }
-  }, [run.runId, preset?.mode, members, posts, triggerPullFeedback]);
+  }, [run.runId, run.projectId, focusMode, preset?.mode, members, posts, triggerPullFeedback]);
 
   // Honor explicit `lastPulledEvent` SSE deltas
   useEffect(() => {
@@ -432,18 +657,32 @@ export function GroupChatPane({
   useLayoutEffect(() => {
     if (prevScrollRunIdRef.current === run.runId) return;
     prevScrollRunIdRef.current = run.runId;
+    pendingScrollSeqRef.current = null;
+    pendingAnchorRef.current = null;
     prevLatestSeqRef.current = latestSeq;
     wasNearBottomRef.current = true;
+    setNewMessageCount(0);
 
     const snap = () => {
-      if (scrollRef.current) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      const container = scrollRef.current;
+      if (container) {
+        const saved = readingPositions.get(run.runId);
+        const row = saved && container.querySelector<HTMLElement>(`[data-post-seq="${saved.seq}"]`);
+        if (saved && row) {
+          container.scrollTop += row.getBoundingClientRect().top - container.getBoundingClientRect().top - saved.offset;
+          wasNearBottomRef.current = false;
+        } else if (!saved) container.scrollTop = container.scrollHeight;
       }
     };
+    const saved = readingPositions.get(run.runId);
+    if (saved && !scrollRef.current?.querySelector(`[data-post-seq="${saved.seq}"]`) && onLoadSeq) {
+      pendingAnchorRef.current = { runId: run.runId, ...saved };
+      void onLoadSeq(saved.seq).catch(() => { if (pendingAnchorRef.current?.runId === run.runId) pendingAnchorRef.current = null; });
+    }
     snap();
     const rafId = window.requestAnimationFrame(snap);
     return () => window.cancelAnimationFrame(rafId);
-  }, [run.runId, latestSeq]);
+  }, [run.runId, latestSeq, onLoadSeq]);
 
   // Keep latest message visible when bottom-docked LiveWorkingFolderStack / Composer resizes viewport
   useEffect(() => {
@@ -478,43 +717,17 @@ export function GroupChatPane({
     }
 
     if (latestSeq > prevLatestSeqRef.current && container) {
-      const distFromBottom =
-        container.scrollHeight - container.scrollTop - container.clientHeight;
-      if (distFromBottom < 480) {
+      if (wasNearBottomRef.current) {
         container.scrollTo({
           top: container.scrollHeight,
           behavior: effectiveReducedMotion ? 'auto' : 'smooth',
         });
+      } else {
+        setNewMessageCount((count) => count + streamPosts.filter((post) => post.seq > prevLatestSeqRef.current).length);
       }
     }
     prevLatestSeqRef.current = latestSeq;
-  }, [latestSeq, effectiveReducedMotion]);
-
-  // Scroll swept brief into view when Pull-Horizon advances
-  useEffect(() => {
-    if (sweepTick === 0) return;
-    const container = scrollRef.current;
-    if (!container) return;
-
-    const sweptSorted = Array.from(sweptSeqs).sort((a, b) => a - b);
-    const focusSeq = sweptSorted[sweptSorted.length - 1];
-    if (focusSeq !== undefined) {
-      const el = container.querySelector<HTMLElement>(
-        `[data-post-seq="${focusSeq}"]`,
-      );
-      if (el) {
-        el.scrollIntoView({
-          behavior: effectiveReducedMotion ? 'auto' : 'smooth',
-          block: 'center',
-        });
-        return;
-      }
-    }
-    container.scrollTo({
-      top: container.scrollHeight,
-      behavior: effectiveReducedMotion ? 'auto' : 'smooth',
-    });
-  }, [sweepTick, sweptSeqs, effectiveReducedMotion]);
+  }, [latestSeq, effectiveReducedMotion, streamPosts]);
 
   const specFirstLine = useMemo(() => {
     if (!specPost) return '';
@@ -537,95 +750,25 @@ export function GroupChatPane({
         <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {/* Minimal M3 Top App Bar (56px) */}
           <header
-            className="flex h-14 shrink-0 items-center justify-between gap-3 px-4"
+            className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
             style={{
               backgroundColor: 'var(--md-sys-color-surface)',
               borderBottom: '1px solid var(--md-sys-color-outline-variant)',
             }}
           >
-            {/* Left: Clean Session Title + Clickable Workflow/Swarm Chip */}
-            <div className="flex min-w-0 items-center gap-2.5">
-              <h1
-                className="min-w-0 truncate text-[16px] font-medium tracking-tight"
-                style={{ color: 'var(--md-sys-color-on-surface)' }}
-                title={run.title}
-              >
-                {run.title}
-              </h1>
-              {preset && (
-                <button
-                  type="button"
-                  data-testid="chat-workflow-toggle"
-                  aria-expanded={sidePanelOpen}
-                  onClick={() => setSidePanelOpen((v) => !v)}
-                  className="m3-interactive inline-flex h-7 shrink-0 items-center gap-1.5 border px-2.5 text-[11.5px] font-medium"
-                  style={{
-                    borderRadius: '14px',
-                    backgroundColor: sidePanelOpen
-                      ? 'var(--md-sys-color-secondary-container)'
-                      : 'var(--md-sys-color-surface-container)',
-                    borderColor: sidePanelOpen
-                      ? 'var(--md-sys-color-primary)'
-                      : 'var(--md-sys-color-outline-variant)',
-                    color: sidePanelOpen
-                      ? 'var(--md-sys-color-on-secondary-container)'
-                      : 'var(--md-sys-color-on-surface-variant)',
-                  }}
-                  title={
-                    isCapabilityRun
-                      ? '能力编排（Beta 测试功能）· 打开或收起右侧协作侧边栏'
-                      : '打开或收起右侧协作侧边栏'
-                  }
-                >
-                  {isSwarm ? <Sparkles size={12} /> : <GitBranch size={12} />}
-                  <span className="max-w-[140px] truncate">{preset.name}</span>
-                  {isCapabilityRun && (
-                    <CapabilityBetaBadge
-                      size="xs"
-                      testId="chat-header-capability-beta"
-                    />
-                  )}
-                  {(() => {
-                    if (run.status === 'completed') {
-                      return <span className="opacity-75">· 已交付</span>;
-                    }
-                    if (run.status === 'paused') {
-                      return <span className="opacity-75">· 已停止</span>;
-                    }
-                    if (workingCount > 0) {
-                      return (
-                        <span className="wb-tnum opacity-85">
-                          · {workingCount} 位执行中
-                        </span>
-                      );
-                    }
-                    if (isSwarm) {
-                      const coord =
-                        preset.coordinatorRoleId ?? members[0]?.roleId;
-                      return coord ? (
-                        <span className="opacity-75">
-                          · 主导 {getSpeakerName(coord, roles)}
-                        </span>
-                      ) : null;
-                    }
-                    const activeStage = stages.find(
-                      (s) => s.status === 'active',
-                    );
-                    if (activeStage) {
-                      return (
-                        <span className="wb-tnum opacity-75">
-                          · {activeStage.index + 1}/{stages.length}
-                        </span>
-                      );
-                    }
-                    return null;
-                  })()}
-                </button>
-              )}
-            </div>
+            <h1
+              className="min-w-0 flex-[1_1_20rem] truncate text-[16px] font-medium tracking-tight"
+              style={{ color: 'var(--md-sys-color-on-surface)' }}
+              title={run.title}
+              tabIndex={0}
+            >
+              {run.title}
+            </h1>
 
-            {/* Right: Participating Avatars + Side Panel Toggle + HUD + Demo Menu */}
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+              {onToggleFocus && <button type="button" onClick={onToggleFocus} aria-pressed={focusMode} className="m3-interactive rounded px-2 py-1 text-[12px]" style={{ color: 'var(--md-sys-color-primary)' }}>{focusMode ? '退出专注' : '专注'}</button>}
+              <select aria-label="聚焦成员消息" value={focusedMemberId} onChange={(event) => setFocusedMemberId(event.target.value)} className="max-w-[120px] rounded px-1 py-1 text-[11px]" style={{ backgroundColor: 'var(--md-sys-color-surface-container)', color: 'var(--md-sys-color-on-surface)' }}><option value="">全部成员</option>{members.map((member) => <option key={member.roleId} value={member.roleId}>{getSpeakerName(member.roleId, roles, member.templateRoleId)}</option>)}</select>
+              {optimizeVisibleRows && <button type="button" onClick={() => setRenderAllRows((value) => !value)} aria-pressed={renderAllRows} title="显示全部消息可逐条使用键盘访问" className="m3-interactive rounded px-2 py-1 text-[11px]" style={{ color: 'var(--md-sys-color-primary)' }}>{renderAllRows ? '按需显示' : '显示全部'}</button>}
               {awaitingExternalTarget && (
                 <button
                   type="button"
@@ -737,7 +880,7 @@ export function GroupChatPane({
                 type="button"
                 data-testid="toggle-swarm-sidebar"
                 aria-expanded={sidePanelOpen}
-                onClick={() => setSidePanelOpen((v) => !v)}
+                onClick={() => setUserSidePanelOpen(!sidePanelOpen)}
                 className="m3-interactive inline-flex h-8 items-center gap-1.5 rounded-[16px] border px-2.5 text-[12.5px] font-medium"
                 style={{
                   backgroundColor: sidePanelOpen
@@ -1057,17 +1200,39 @@ export function GroupChatPane({
           })()}
 
           {/* Scrollable Group Chat Stream + Right-Gutter Pull-Horizon Rail */}
+          {awayCount > 0 && <div role="status" className="mx-4 mb-1 flex items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-[12px]" style={{ backgroundColor: 'var(--md-sys-color-secondary-container)', color: 'var(--md-sys-color-on-secondary-container)' }}><span>离开期间新增 {awayCount} 条记录</span><button type="button" onClick={() => setAwayCount(0)} aria-label="关闭离开期间进展">×</button></div>}
           <div
             ref={scrollRef}
+            onMouseUp={captureSelection}
+            onKeyUp={captureSelection}
             onScroll={(e) => {
+              refreshRelationshipLines();
               const el = e.currentTarget;
               wasNearBottomRef.current =
                 el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+              if (wasNearBottomRef.current) {
+                readingPositions.delete(run.runId);
+                setNewMessageCount(0);
+              } else {
+                const top = el.getBoundingClientRect().top;
+                const row = firstVisibleChatRow(rowsHostRef.current, top);
+                if (row?.dataset.postSeq) readingPositions.set(run.runId, { seq: Number(row.dataset.postSeq), offset: row.getBoundingClientRect().top - top });
+              }
             }}
-            className="flex-1 overflow-y-auto"
+            className="wb-chat-stream isolate min-h-0 flex-1 overflow-y-auto"
             style={{ backgroundColor: 'var(--md-sys-color-surface)' }}
           >
-            <div className="mx-auto w-full max-w-[920px] py-5 pl-4 pr-10">
+            <div ref={streamContentRef} className="relative mx-auto w-full max-w-[920px] py-5 pl-4 pr-10">
+              <svg aria-hidden="true" className="pointer-events-none absolute left-0 top-0 h-full w-4 overflow-visible" style={{ color: 'var(--md-sys-color-outline)' }}>{relationshipLines.map((line) => <path key={line.key} d={`M 15 ${line.from} H 5 V ${line.to} H 15`} fill="none" stroke="currentColor" strokeWidth="1.25" />)}</svg>
+              {hasOlder && onLoadOlder && <button type="button" disabled={loadingOlder} onClick={() => {
+                const container = scrollRef.current;
+                if (container) {
+                  const top = container.getBoundingClientRect().top;
+                  const row = firstVisibleChatRow(rowsHostRef.current, top);
+                  if (row?.dataset.postSeq) pendingAnchorRef.current = { runId: run.runId, seq: Number(row.dataset.postSeq), offset: row.getBoundingClientRect().top - top, knownSeqs: new Set(streamPosts.map((post) => post.seq)), beforeLatestSeq: latestSeq };
+                }
+                void onLoadOlder().catch(() => { if (pendingAnchorRef.current?.runId === run.runId) pendingAnchorRef.current = null; });
+              }} className="m3-interactive mb-3 rounded px-2 py-1 text-[12px] disabled:opacity-50" style={{ color: 'var(--md-sys-color-primary)' }}>{loadingOlder ? '加载中…' : '加载更早消息'}</button>}
               <LayoutGroup id={`pull:${run.runId}`}>
                 <div className="flex flex-col">
                   {/* Top horizon slot for active agents still at #1 / spec */}
@@ -1088,6 +1253,7 @@ export function GroupChatPane({
                     </div>
                   )}
 
+                  <div ref={rowsHostRef} className="flex flex-col">
                   {streamPosts.length === 0 ? (
                     hasWorkingFolder ? null : (
                       <div
@@ -1119,6 +1285,7 @@ export function GroupChatPane({
                     )
                   ) : (
                     streamPosts.map((post, idx) => {
+                      const virtualKey = `${run.runId}:${post.seq}`;
                       const anchoredHere = pullAnchors.get(post.seq) ?? [];
                       const isFirstRow =
                         topAnchoredMembers.length === 0 && idx === 0;
@@ -1126,12 +1293,15 @@ export function GroupChatPane({
                       const isRowSwept = sweptSeqs.has(post.seq);
 
                       return (
-                        <div
-                          key={post.seq}
-                          data-post-seq={post.seq}
-                          className="flex items-stretch"
-                        >
+                        <VirtualChatRow key={virtualKey} rowKey={virtualKey} seq={post.seq}
+                          enabled={virtualRowsEnabled} registry={rowRegistry} heights={rowHeightsRef.current}
+                          pinned={pinnedRowsRef.current}
+                          outline={Boolean(focusedMemberId && (post.authorRole === focusedMemberId || post.mentions.includes(`@${focusedMemberId}`)))}>
                           <div className="min-w-0 flex-1 pb-4">
+                            {(post.replyToSeq !== null || post.supersedesSeq !== null) && <div className="mb-1 ml-11 flex flex-wrap gap-2 border-l-2 pl-2 text-[11px]" style={{ borderColor: 'var(--md-sys-color-outline-variant)', color: 'var(--md-sys-color-on-surface-variant)' }}>
+                              {post.replyToSeq !== null && <button type="button" className="underline" onClick={() => scrollToSeq(post.replyToSeq!)}>回复 #{post.replyToSeq}</button>}
+                              {post.supersedesSeq !== null && <button type="button" className="underline" onClick={() => scrollToSeq(post.supersedesSeq!)}>更新 #{post.supersedesSeq}</button>}
+                            </div>}
                             <BriefMessageRow
                               post={post}
                               runDetail={runDetail}
@@ -1149,7 +1319,7 @@ export function GroupChatPane({
                               onEditPost={onEditPost}
                               onRetractPost={onRetractPost}
                               onUndoRetract={onUndoRetract}
-                              onRequestSupersede={setSupersedeTarget}
+                              onRequestSupersede={requestSupersede}
                               onAnswerDecision={onAnswerDecision}
                               onOpenInBoard={handleOpenPostInBoard}
                             />
@@ -1166,28 +1336,74 @@ export function GroupChatPane({
                             recentlyPulledRoleIds={recentlyPulledRoleIds}
                             reducedMotion={effectiveReducedMotion}
                           />
-                        </div>
+                        </VirtualChatRow>
                       );
                     })
                   )}
+                  </div>
                 </div>
               </LayoutGroup>
             </div>
           </div>
 
+          {selection && <div className="mx-auto mb-2 flex max-w-[920px] flex-wrap items-center gap-2 rounded-xl px-3 py-2 text-[12px]" style={{ backgroundColor: 'var(--md-sys-color-surface-container-high)', color: 'var(--md-sys-color-on-surface)' }}>
+            <span>已选中 #{selection.seq} 的文字</span>
+            <button type="button" onClick={() => insertSelectionDraft(selection.text.split('\n').map((line) => `> ${line}`).join('\n') + '\n\n', selection.seq)} className="underline">引用</button>
+            <button type="button" onClick={() => insertSelectionDraft(selection.text.split('\n').map((line) => `> ${line}`).join('\n') + '\n\n请进一步说明：', selection.seq)} className="underline">追问</button>
+            <select aria-label="选择要交给的成员" value={selectionRole} onChange={(event) => setSelectionRole(event.target.value)} className="rounded px-1" style={{ backgroundColor: 'var(--md-sys-color-surface)', color: 'var(--md-sys-color-on-surface)' }}><option value="">选择成员</option>{members.map((member) => <option key={member.roleId} value={member.roleId}>{getSpeakerName(member.roleId, roles, member.templateRoleId)}</option>)}</select>
+            <button type="button" disabled={!selectionRole} onClick={() => insertSelectionDraft(`@${selectionRole}\n\n` + selection.text.split('\n').map((line) => `> ${line}`).join('\n') + '\n\n', selection.seq)} className="underline disabled:opacity-40">交给成员</button>
+            <button type="button" onClick={() => setSelection(null)} aria-label="关闭划词操作">×</button>
+          </div>}
+
+          {newMessageCount > 0 && <button type="button" onClick={() => {
+            const container = scrollRef.current;
+            const saved = readingPositions.get(run.runId);
+            if (saved) { returnPositions.set(run.runId, saved); setReturnPosition(saved); }
+            if (container) container.scrollTo({ top: container.scrollHeight, behavior: effectiveReducedMotion ? 'auto' : 'smooth' });
+            setNewMessageCount(0);
+            readingPositions.delete(run.runId);
+          }} className="m3-interactive mx-auto mb-2 rounded-full px-3 py-1 text-[12px]" style={{ backgroundColor: 'var(--md-sys-color-primary-container)', color: 'var(--md-sys-color-on-primary-container)' }}>{newMessageCount} 条新消息 · 查看最新</button>}
+          {returnPosition && <button type="button" onClick={() => {
+            const container = scrollRef.current;
+            const row = container?.querySelector<HTMLElement>(`[data-post-seq="${returnPosition.seq}"]`);
+            if (container && row) {
+              const key = `${run.runId}:${returnPosition.seq}`;
+              pinnedRowsRef.current.add(key);
+              pendingAnchorRef.current = { runId: run.runId, ...returnPosition };
+              applyAnchorRef.current();
+            } else if (onLoadSeq) {
+              pendingAnchorRef.current = { runId: run.runId, ...returnPosition };
+              const saved = returnPosition;
+              void onLoadSeq(returnPosition.seq).catch(() => { if (pendingAnchorRef.current?.runId === run.runId) pendingAnchorRef.current = null; returnPositions.set(run.runId, saved); if (prevScrollRunIdRef.current === run.runId) setReturnPosition(saved); });
+            } else {
+              return;
+            }
+            returnPositions.delete(run.runId);
+            setReturnPosition(null);
+          }} className="m3-interactive mx-auto mb-2 rounded px-2 py-1 text-[12px]" style={{ color: 'var(--md-sys-color-primary)' }}>返回上次阅读位置</button>}
+
           {/* Unified M3 Bottom Dock: LiveWorkingFolderStack flush on top of ChatComposer */}
           <div
             data-testid="chat-bottom-dock"
-            className="mx-auto w-full max-w-[920px] shrink-0"
+            className="wb-chat-dock mx-auto w-full max-w-[920px] shrink-0"
           >
             <ChatComposer
               runId={run.runId}
+              pendingDraft={pendingDraft}
               isSwarm={isSwarm}
               isEmptySession={sortedPosts.length === 0}
+              postBySeq={postBySeq}
+              defaultRecipients={isSwarm
+                ? [preset.coordinatorRoleId ?? preset.stages[0]?.roleIds.find(id => members.some(m => m.roleId === id)) ?? members[0]?.roleId ?? '']
+                : preset.stages.find(stage => stage.id === run.currentStageId)?.roleIds}
               members={members}
               roles={roles}
               supersedeTarget={supersedeTarget}
-              onClearSupersede={() => setSupersedeTarget(null)}
+              onClearSupersede={(expectedSeq) => {
+                if (expectedSeq !== undefined && supersedeByRun.get(run.runId)?.seq !== expectedSeq) return;
+                supersedeByRun.delete(run.runId);
+                if (activeRunRef.current === run.runId) setSupersedeTarget(null);
+              }}
               pendingMention={pendingMention}
               isWorking={isWorking}
               canRecover={canRecover}
@@ -1197,8 +1413,8 @@ export function GroupChatPane({
               isLight={isLight}
               reducedMotion={effectiveReducedMotion}
               topDockSlot={
-                hasWorkingFolder ? (
                   <LiveWorkingFolderStack
+                    key={run.runId}
                     runDetail={runDetail}
                     roles={roles}
                     providers={providers}
@@ -1207,7 +1423,6 @@ export function GroupChatPane({
                     reducedMotion={effectiveReducedMotion}
                     onOpenMembersTab={handleOpenMembersInPanel}
                   />
-                ) : null
               }
               onSubmitPost={onPostMessage}
             />
@@ -1216,6 +1431,7 @@ export function GroupChatPane({
 
         {/* Right AGY-Style Swarm Side Panel */}
         {sidePanelOpen && (
+          <>
           <SwarmSidePanel
             runDetail={runDetail}
             roles={roles}
@@ -1228,8 +1444,16 @@ export function GroupChatPane({
             requestedTab={requestedSideTab}
             theme={theme}
             reducedMotion={effectiveReducedMotion}
-            onClose={() => setSidePanelOpen(false)}
-            onSelectSeq={scrollToSeq}
+            onClose={() => setUserSidePanelOpen(false)}
+            onEditPlan={onEditPlan}
+            onExportMarkdown={onExportMarkdown}
+            hasOlder={hasOlder}
+            onRequestHistory={onRequestHistory}
+            onSelectSeq={seq => {
+              if (window.innerWidth < 980) setSidePanelOpen(false);
+              if (specPost?.seq === seq) setSpecExpanded(true);
+              else scrollToSeq(seq);
+            }}
             onMentionRole={handleInsertRoleMention}
             onRetryMember={
               onRetryMember
@@ -1239,6 +1463,7 @@ export function GroupChatPane({
                 : undefined
             }
           />
+          </>
         )}
       </div>
     </MotionConfig>

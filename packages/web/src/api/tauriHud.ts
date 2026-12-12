@@ -1,5 +1,5 @@
 import type { HudEdge } from './hudPrefs';
-import { safeStorage } from './safeStorage';
+import { safeStorage } from './safeStorage.ts';
 
 /**
  * Native Tauri v2 window bridge for transparent HUD window morphing & edge docking.
@@ -42,6 +42,12 @@ function getInvoke() {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as TauriInvokeHolder;
   return w.__TAURI__?.core?.invoke ?? w.__TAURI_INTERNALS__?.invoke ?? null;
+}
+
+export function exportDesktopPlan(seq: number, markdown: string, open: boolean): Promise<string> {
+  const invoke = getInvoke();
+  if (!invoke) return Promise.reject(new Error('未连接桌面窗口'));
+  return invoke<string>('export_plan', { seq, markdown, open }).catch(error => { throw new Error(String(error)); });
 }
 
 export function isTauriDesktop(): boolean {

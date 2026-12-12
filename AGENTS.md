@@ -35,9 +35,9 @@ pnpm.cmd run build:exe                           # Bundle server/web/plugins and
 
 Every change to `packages/engine` or `packages/protocol` must preserve these tested invariants:
 
-1. **Short `<10ms` Transactions, `user_version = 5` Fast Reopen & Zero Idle Timers**:
+1. **Short `<10ms` Transactions, `user_version = 6` Fast Reopen & Zero Idle Timers**:
    - SQLite runs with `journal_mode = WAL`, `journal_size_limit = 16777216`, `foreign_keys = ON`, `busy_timeout = 3000`, `synchronous = NORMAL`, `temp_store = MEMORY`, and `cache_size = -16000`.
-   - `initDatabase` skips full DDL/migration checks when `PRAGMA user_version >= 5`; bump `SCHEMA_USER_VERSION` whenever adding tables, columns, indexes, or one-time built-in catalog migrations so existing databases migrate once cleanly.
+   - `initDatabase` skips full DDL/migration checks when `PRAGMA user_version >= 6`; bump `SCHEMA_USER_VERSION` whenever adding tables, columns, indexes, or one-time built-in catalog migrations so existing databases migrate once cleanly.
    - Mutating operations execute inside short `BEGIN IMMEDIATE` transactions (`<10ms`). **Never** implement long-polling `board_wait` tools or hold DB locks across network/process spawns. `DoorbellManager` is deadline-driven with zero idle polling timers.
 2. **Strict Opt-In Run Isolation**:
    - Standalone local coding sessions never enter `board_runs` automatically. A run exists only when created via `startRun` (`board_start_run` or UI `+ 新建`).

@@ -98,11 +98,23 @@ export interface SwarmWorkGroup {
   ownerRoleIds: string[];
   status: SwarmGroupStatus;
   summary?: string;
+  children?: SwarmWorkGroup[];
+  priority?: 'high' | 'normal' | 'low';
+  locked?: boolean;
+  mergedInto?: string;
+}
+
+export interface SwarmPlanEdit {
+  expectedPlanSeq: number;
+  reason: string;
+  /** Omit groups to ask the coordinator to replan. */
+  groups?: SwarmWorkGroup[];
 }
 
 export interface SwarmPlan {
   goal: string;
   groups: SwarmWorkGroup[];
+  changeReason?: string;
   updatedAtMs: number;
   updatedBySeq?: number;
 }
@@ -339,6 +351,10 @@ export interface BoardRun {
 }
 
 export interface BoardPost {
+  taskId?: string;
+  planSnapshot?: SwarmPlan;
+  /** Original assignment remains readable as history, but no longer triggers these recipients. */
+  withdrawnRoleIds?: string[];
   runId: string;
   seq: number;
   globalRevision: number;
@@ -463,6 +479,25 @@ export interface RunDetail {
   joinBarrierState: JoinBarrierState | null;
   activeDecisions: ActiveDecision[];
   globalRevision: number;
+}
+
+/** A partial history window, distinct from the full RunDetail contract. */
+export interface RunPage {
+  detail: RunDetail;
+  /** Requirement and unresolved decision posts outside the loaded window. */
+  pinnedPosts: BoardPost[];
+  /** Exclusive upper bound for the next older page; null means no older posts. */
+  beforeSeq: number | null;
+  /** Highest stored sequence in the run, including posts outside this window. */
+  latestSeq: number;
+  /** Atomic board_changes watermark for merging later events. */
+  revision: number;
+}
+
+export interface RunPageOptions {
+  beforeSeq?: number;
+  aroundSeq?: number;
+  limit?: number;
 }
 
 export interface RunSummaryCard {

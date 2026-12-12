@@ -43,7 +43,9 @@ function initialPrompt(p: Delivery, snapshot: MirrorSnapshot, roleProfiles: Role
     '引用 #帖号，末尾 whiteboard-receipt 围栏：{"action":"post","kind":"deliverable","statusTag":"done"}。完成才 done，审查通过 approved；交接 kind=note，mentions 只列接手人。长帖 summary≤280字，可带 replyTo。',
     '等待用 {"action":"no_op"}，不轮询。用户拍板用 action=ask_user，附 question、whyAsking、options:[{id,label}]。',
   ];
+  if (swarm && !lead) rules.push('单任务交付在回执带原派工的 taskId 和 replyTo，无法确认归属时省略 taskId。');
   if (lead) {
+    rules.push('按交付目标维护稳定任务树，一级建议 2–6 组、标题 4–10 汉字，按实际规模调整。跨轮沿用 id，子任务 children 只嵌套一层，返工、复测和并行实例留在原组。保留已完成项及用户锁定项，合并用 mergedInto 指向保留组。更新 swarmPlan 时填 expectedPlanSeq（当前 updatedBySeq，首次 0），新增、调整、返工写 changeReason 并引用依据。旧版本先重读，别重复派工。不改树时派工也要在回执顶层写 expectedPlanSeq。单任务消息带 taskId，多组不确定时省略。');
     if (capability) {
       rules.push(
         '主导人：团队成员按模型区分。按任务性质匹配成员的模型与擅长派工；只读成员用于调研与审查。小而明确的改动可亲自完成，或克隆自己的实例去做；实质或高风险改动交付前须指派一位非作者成员独立审查。自行裁决审查与测试意见：只派修真实缺陷、契约/安全问题、核心回归；两轮返工后仅余次要问题就收口或请用户拍板。',
@@ -269,6 +271,7 @@ export class HostAgentTransport implements DoorbellTransport {
     // A coordinator may subscribe to wave results whose original recipients are peers.
     const triggerSeqs = new Set(p.triggerSeqs);
     const sentPosts = snapshot.livePosts.filter(post => {
+      if (post.withdrawnRoleIds?.includes(p.roleId)) return false;
       if (post.seq <= member.lastPulledSeq || pointReads.has(post.seq)) return false;
       // Pipeline handoffs can wake the next role without an explicit mention, including parallel deliverables.
       const stageHandoff = takesHandoff && post.authorRole !== p.roleId && post.stageEpoch === run.stageEpoch - 1
@@ -276,6 +279,9 @@ export class HostAgentTransport implements DoorbellTransport {
       return stageHandoff || triggerSeqs.has(post.seq) || isPostAddressedToRole(post, p.roleId, coordinator, post.replyToSeq === null ? null : authors.get(post.replyToSeq), enrolled, templateByRoleId.get(post.authorRole) ?? null, swarmStyle);
     });
     const intro = p.isLazySpawn ? [initialPrompt(p, snapshot, this.engine.store.listRoleProfiles(true))] : [];
+    if (preset.mode === 'swarm' && coordinator === p.roleId) {
+      intro.push('当前规划版本 expectedPlanSeq=' + (run.swarmPlan?.updatedBySeq ?? 0) + '，以只读镜像中的任务树为准。');
+    }
     if (run.titleAuto) intro.push('回执附 sessionTitle：4–16 字概括需求。');
     const input = await turnInput(p, [...intro, `${p.isLazySpawn ? stage?.title ?? run.status : run.currentStageId ?? run.status} · epoch ${run.stageEpoch}`,
       ...(sentPosts.length ? [] : ['无新帖，接续当前任务。'])], sentPosts);
@@ -345,6 +351,7 @@ export class HostAgentTransport implements DoorbellTransport {
       }
       if (turn.status === 'rejected') throw turn.reason;
       const tokens = await this.publish(p, request, snapshot.detail.run.stageEpoch, turn.value, send, caller,
+        p.roleId === coordinator ? run.swarmPlan?.updatedBySeq ?? 0 : undefined,
         effort => {
           if (signal.aborted) return;
           this.liveActivity.setReviewing(p.runId, p.roleId);
@@ -381,6 +388,7 @@ export class HostAgentTransport implements DoorbellTransport {
   private async publish(p: Delivery, request: DriverTurnRequest, epoch: number,
     turn: DriverTurnCompletion, send: AgentDriver['sendTurn'],
     caller: { participantKey: string; client: ClientKind; roleId: string },
+    planVersion: number | undefined,
     onReviewStarted: (appliedEffort?: string | null) => void) {
     let reviewedToken: string | undefined;
     let previousBody: string | undefined;
@@ -400,11 +408,11 @@ export class HostAgentTransport implements DoorbellTransport {
       }
       if (receipt.action === 'ask_user') {
         const whyAsking = [body, receipt.whyAsking].filter(Boolean).join('\n\n');
-        this.engine.askUser({ ...identity, question: receipt.question, whyAsking, options: receipt.options,
+        this.engine.askUser({ ...identity, question: receipt.question, whyAsking, options: receipt.options, taskId: receipt.taskId,
           ...(receipt.sessionTitle ? { sessionTitle: receipt.sessionTitle } : {}) }, caller);
         return turn.tokensTotal;
       }
-      const { kind, statusTag, mentions, replyTo, summary, swarmPlan, sessionTitle, waitFor } = receipt;
+      const { kind, statusTag, mentions, replyTo, summary, swarmPlan, taskId, sessionTitle, waitFor } = receipt;
       if (receipt.reuseBody && (!previousBody || !reviewedToken || reviewedToken !== receipt.pullAckToken || body.trim())) {
         throw new Error('reuseBody requires an acknowledged review and no replacement body');
       }
@@ -412,6 +420,8 @@ export class HostAgentTransport implements DoorbellTransport {
       const ackedPrevious = Boolean(reviewedToken && reviewedToken === receipt.pullAckToken);
       const result = this.engine.post({ ...identity, text, kind, statusTag, mentions, replyTo, summary, waitFor,
         ...(swarmPlan ? { swarmPlan } : {}),
+        expectedPlanSeq: receipt.expectedPlanSeq ?? (swarmPlan ? undefined : planVersion),
+        ...(taskId ? { taskId } : {}),
         ...(sessionTitle ? { sessionTitle } : {}),
         expectedStageEpoch: epoch, pullAckToken: ackedPrevious ? reviewedToken : undefined }, caller);
       if (result.posted) return turn.tokensTotal;
@@ -421,8 +431,10 @@ export class HostAgentTransport implements DoorbellTransport {
       if (!canRetryNewUnread) throw new Error(`${result.code}: ${result.message}`);
       previousBody = text;
       reviewedToken = result.pullAckToken;
+      if (planVersion !== undefined) planVersion = this.engine.store.getRun(p.runId)?.swarmPlan?.updatedBySeq ?? 0;
       const input = await turnInput(p, [
         '审阅新帖后重发回执，pullAckToken 仅写在回执里。正文不变就留空并附 reuseBody:true（若已覆盖新派工/补充，replyTo 改指最新帖号）；有改动就写新正文并引用新 #帖号。',
+        ...(planVersion !== undefined ? ['重新核对规划版本与用户调整，当前 expectedPlanSeq=' + planVersion] : []),
         JSON.stringify({ pullAckToken: reviewedToken }),
       ], result.unreadPosts);
       const review = await send({ ...request, ...input });

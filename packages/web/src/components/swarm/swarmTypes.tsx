@@ -8,6 +8,7 @@ import type {
   SwarmGroupStatus,
 } from '@whiteboard/protocol';
 import { AgentBotAvatar, type AgentBotActivity } from '../../hud-bots';
+import { resolvePlanSnapshot } from './hiveCluster';
 import {
   getClientMeta,
   getRoleDisplayName,
@@ -32,6 +33,10 @@ export interface BoardFilterState {
   roleIds: string[];
   label: string | null;
   status: 'all' | 'done' | 'attention' | 'decision';
+  cutoffSeq?: number;
+  pair?: [string, string];
+  taskIds?: string[];
+  fallbackRoleIds?: string[];
 }
 
 export interface DerivedThreadGroup {
@@ -44,6 +49,8 @@ export interface DerivedThreadGroup {
   totalCount: number;
   /** Optional explicit board filter chip label (e.g. when multiple tasks share the same member) */
   filterLabel?: string;
+  /** A member summary rather than a confirmed workgroup. */
+  source?: 'member';
 }
 
 export interface SquareBotAvatarProps {
@@ -265,14 +272,14 @@ export function deriveThreadGroups(
   const visiblePosts =
     maxSeq !== undefined ? posts.filter((p) => p.seq <= maxSeq) : posts;
 
-  const doneRoles = new Set<string>();
+  const latestByAuthor = new Map<string, BoardPost>();
   const activeDispatchedRoles = new Set<string>();
 
   for (const p of visiblePosts) {
-    if (p.seq <= 1 || p.isDeadChain || p.status === 'retracted') continue;
-    if (p.statusTag === 'done' || p.statusTag === 'approved') {
-      doneRoles.add(p.authorRole);
-    }
+    if (p.seq <= 1 || p.isDeadChain || p.status === 'retracted' ||
+        p.status === 'expired' || p.supersededBySeq != null) continue;
+    const previous = latestByAuthor.get(p.authorRole);
+    if (!previous || p.seq > previous.seq) latestByAuthor.set(p.authorRole, p);
     for (const m of p.mentions) {
       if (m.startsWith('@')) {
         const rid = m.slice(1).toLowerCase();
@@ -285,68 +292,28 @@ export function deriveThreadGroups(
 
   const memberMap = new Map(members.map((m) => [m.roleId, m]));
 
-  if (isSwarm && run.swarmPlan && run.swarmPlan.groups.length > 0) {
-    return run.swarmPlan.groups.map((g) => {
-      const owners = g.ownerRoleIds.length > 0 ? g.ownerRoleIds : [coordinatorRoleId];
-      const total = Math.max(1, owners.length);
-
-      let effectiveStatus: SwarmGroupStatus = g.status;
-      let doneCount = 0;
-
-      if (maxSeq !== undefined) {
-        const ownersDone = owners.filter((r) => doneRoles.has(r)).length;
-        const ownersTouched = owners.some(
-          (r) => activeDispatchedRoles.has(r) || doneRoles.has(r),
-        );
-        if (g.status === 'pending' && !ownersTouched) {
-          effectiveStatus = 'pending';
-          doneCount = 0;
-        } else if (ownersDone >= total && g.status === 'done') {
-          effectiveStatus = 'done';
-          doneCount = total;
-        } else if (ownersTouched) {
-          effectiveStatus =
-            ownersDone >= total && total === 1 && g.status !== 'done'
-              ? 'in_progress'
-              : ownersDone >= total
-                ? 'done'
-                : 'in_progress';
-          doneCount =
-            effectiveStatus === 'done'
-              ? total
-              : Math.min(Math.max(0, total - 1), ownersDone);
-        } else {
-          effectiveStatus = 'pending';
-          doneCount = 0;
-        }
-      } else if (g.status === 'done') {
-        doneCount = total;
-      } else if (g.status === 'pending') {
-        doneCount = 0;
-      } else {
-        doneCount = Math.min(
-          Math.max(0, total - 1),
-          owners.filter((r) => doneRoles.has(r)).length,
-        );
-      }
-
+  // A replay may use only a recorded plan snapshot. The current plan and a
+  // member's last completion cannot establish historical task state.
+  const plan = maxSeq === undefined
+    ? run.swarmPlan
+    : resolvePlanSnapshot(visiblePosts, maxSeq);
+  if (isSwarm && plan?.groups.length) {
+    return plan.groups.filter((g) => !g.mergedInto).map((g) => {
+      const owners = g.ownerRoleIds;
       return {
         id: g.id,
         title: g.title,
-        summary:
-          g.summary ||
-          `由 ${owners
-            .map((r) =>
-              getRoleDisplayName(r, roles, memberMap.get(r)?.templateRoleId),
-            )
-            .join('、')} 负责推进`,
-        status: effectiveStatus,
+        summary: g.summary || (owners.length
+          ? `由 ${owners.map((r) => getRoleDisplayName(r, roles, memberMap.get(r)?.templateRoleId)).join('、')} 负责推进`
+          : '尚未指定负责人'),
+        status: g.status,
         ownerRoleIds: owners,
-        doneCount,
-        totalCount: total,
+        doneCount: g.status === 'done' ? 1 : 0,
+        totalCount: 1,
       };
     });
   }
+  if (isSwarm && maxSeq !== undefined) return [];
 
   if (!isSwarm && stages.length > 0) {
     return stages.map((sp) => {
@@ -385,23 +352,29 @@ export function deriveThreadGroups(
 
   return wokenWorkers.map((m) => {
     const prof = resolveRoleProfile(m.roleId, roles, m.templateRoleId);
-    const isDone = doneRoles.has(m.roleId);
+    const latest = latestByAuthor.get(m.roleId);
     const act = getMemberBotActivity(m, runDetail);
-    const status: SwarmGroupStatus = m.statusReason
+    const working = act === 'working' || m.materialization === 'spawning';
+    const status: SwarmGroupStatus = m.statusReason?.trim() || latest?.statusTag === 'blocked'
       ? 'blocked'
-      : isDone
-        ? 'done'
-        : act === 'working' || m.materialization === 'spawning'
-          ? 'in_progress'
-          : 'pending';
+      : working
+        ? 'in_progress'
+        : act === 'waiting' || getAwaitingExternalSeq(m) !== null
+          ? 'pending'
+          : latest?.statusTag === 'done' || latest?.statusTag === 'approved'
+            ? 'done'
+            : 'pending';
     return {
       id: `worker-${m.roleId}`,
-      title: `${getRoleDisplayName(m.roleId, roles, m.templateRoleId)}任务`,
-      summary: m.currentActivity || prof?.responsibilities || '按需协作任务',
+      title: getRoleDisplayName(m.roleId, roles, m.templateRoleId),
+      summary: m.statusReason?.trim() || (latest ? summarizePostBody(latest, 110) : '')
+        || m.currentActivity || prof?.responsibilities || '暂无成员动态',
       status,
       ownerRoleIds: [m.roleId],
-      doneCount: isDone ? 1 : 0,
-      totalCount: 1,
+      // There is no evidence of a task count without a recorded plan.
+      doneCount: 0,
+      totalCount: 0,
+      source: 'member' as const,
     };
   });
 }

@@ -174,7 +174,7 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
     const migrated = new BoardEngine({ dbPath: defaultDb, autoSeedIfEmpty: false });
     openEngines.push(migrated);
 
-    assert.equal(Number((migrated.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), 5);
+    assert.equal(Number((migrated.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), 6);
     for (const deletedId of ['full-delivery', 'parallel-feature', 'quick-fix', 'codex-parallel-review', 'swarm-budget-12']) {
       assert.equal(migrated.store.getWorkflowPreset(deletedId), null, `${deletedId} must be deleted`);
     }
@@ -299,7 +299,7 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
 
     const upgraded = new BoardEngine({ dbPath: v4Db, autoSeedIfEmpty: false });
     openEngines.push(upgraded);
-    assert.equal(Number((upgraded.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), 5);
+    assert.equal(Number((upgraded.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), 6);
 
     const advisor = upgraded.store.getRoleProfile('advisor')!;
     assert.ok(advisor);

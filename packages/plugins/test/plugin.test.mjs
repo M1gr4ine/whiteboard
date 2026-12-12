@@ -209,6 +209,7 @@ test('MCP stdio handshakes, resource metadata, opt-in start and session/run isol
       assert.equal(tools.length, 9);
       const openTool = tools.find(tool => tool.name === 'whiteboard_open_board');
       const startTool = tools.find(tool => tool.name === 'whiteboard_start_swarm');
+      assert.deepEqual(startTool.inputSchema.properties.presetId.enum, ['swarm-auto', 'swarm-capability']);
       const meta = openTool._meta;
       assert.equal(openTool.title, 'Whiteboard');
       assert.equal(meta['openai/ui'].entrypoints[0].type, 'thread');
@@ -246,6 +247,12 @@ test('MCP stdio handshakes, resource metadata, opt-in start and session/run isol
       assert.equal(attach.data.workspaceCwd, cwd);
       assert.equal(attach.data.externalSessionId, 'a');
       assert.equal(attach.headers['x-whiteboard-bridge-token'], 'test-secret');
+      const capability = await call('start_swarm', { requirement: 'capability', presetId: 'swarm-capability', forceNew: true });
+      assert.equal(capability.isError, undefined);
+      assert.equal(calls.at(-1).data.presetId, 'swarm-capability');
+      assert.equal(calls.at(-1).data.runId, undefined);
+      assert.equal((await call('start_swarm', { requirement: 'capability', presetId: 'swarm-capability' })).isError, undefined);
+      assert.equal(calls.at(-1).data.runId, 'r1');
       const opened = await call('open_board');
       const { token } = opened._meta.whiteboardPanel;
       assert.match(token, /^[0-9a-f]{64}$/);
@@ -258,6 +265,11 @@ test('MCP stdio handshakes, resource metadata, opt-in start and session/run isol
       assert.equal((await call('ui_request', ui)).structuredContent.status, 200);
       assert.equal((await call('ui_request', ui, 'a', {})).structuredContent.status, 200);
       assert.deepEqual(calls.at(-1).data, { runId: 'r1', action: 'bootstrap', payload: { runId: 'r1' } });
+      for (const action of ['runPage', 'editPlan']) {
+        assert.equal((await call('ui_request', { ...ui, action, payload: { runId: 'other' } })).structuredContent.status, 400);
+        assert.equal((await call('ui_request', { ...ui, action, payload: { paged: true } })).structuredContent.status, 200);
+        assert.deepEqual(calls.at(-1).data, { runId: 'r1', action, payload: { paged: true, runId: 'r1' } });
+      }
       assert.ok((await call('post', { text: 'ok', participantKey: 'fake' })).isError);
       const brief = JSON.parse((await call('read', {summaryOnly:true})).content[0].text);
       assert.equal(calls.at(-1).data.params.relevantOnly, true);

@@ -62,13 +62,14 @@ import {
   type RoleProfile,
   type RoleProfileKind,
   type RunDetail,
+  type RunPage,
+  type RunPageOptions,
   type RunSummaryCard,
   type SessionRunState,
   type StandaloneSessionInfo,
   type StandingApprovalCard,
   type StatusTag,
-  type SwarmGroupStatus,
-  type SwarmPlan,
+  type SwarmPlanEdit,
   type SwarmStyle,
   type UnreadBoardUpdatesResult,
   type UpdateRoleProfileRequest,
@@ -89,6 +90,7 @@ import {
   type WorkspaceMutationResponse,
   type DeleteWorkspaceResponse,
 } from '@whiteboard/protocol';
+import { revisePlan, tasks } from './swarm-plan.js';
 import {
   DoorbellManager,
   formatDoorbellText,
@@ -278,6 +280,8 @@ function postParamsHash(req: BoardPostRequest, runId: string): string {
     supersedes: req.supersedes ?? null, ttlMs: req.ttlMs ?? null,
     expireAfterCurrentStage: req.expireAfterCurrentStage ?? false,
     expectedStageEpoch: req.expectedStageEpoch ?? null, pullAckToken: req.pullAckToken ?? null,
+    ...(req.taskId !== undefined ? { taskId: req.taskId } : {}),
+    ...(req.expectedPlanSeq !== undefined ? { expectedPlanSeq: req.expectedPlanSeq } : {}),
     swarmPlan: req.swarmPlan ?? null, asRoleId: req.asRoleId ?? null,
   });
 }
@@ -290,6 +294,8 @@ export interface BoardEngineOptions {
   offeredProjects?: OfferedProject[];
   providerCapabilities?: ProviderCapability[];
   autoSeedIfEmpty?: boolean;
+  /** Disable sparse point reads and use the full-history implementation. */
+  enablePointReadFastPath?: boolean;
 }
 
 export interface AtomicBoardSnapshot {
@@ -335,47 +341,6 @@ const VALID_AVATAR_DATA_URL_REGEX =
   /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 const VALID_AVATAR_HTTP_URL_REGEX = /^https?:\/\/\S+$/i;
 
-const VALID_SWARM_GROUP_STATUS = new Set<SwarmGroupStatus>([
-  'pending',
-  'in_progress',
-  'done',
-  'blocked',
-]);
-
-function normalizeSwarmPlanInput(
-  raw: BoardPostRequest['swarmPlan'],
-  enrolledRoles: Set<string>,
-  seq: number,
-  nowMs: number,
-): SwarmPlan | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const goal = typeof raw.goal === 'string' ? raw.goal.trim().slice(0, 300) : '';
-  if (!goal || !Array.isArray(raw.groups) || raw.groups.length === 0) return null;
-  const seen = new Set<string>();
-  const groups: SwarmPlan['groups'] = [];
-  for (let i = 0; i < Math.min(raw.groups.length, 16); i++) {
-    const item = raw.groups[i];
-    if (!item || typeof item !== 'object') continue;
-    const title = typeof item.title === 'string' ? item.title.trim().slice(0, 120) : '';
-    if (!title) continue;
-    const baseId = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 48) : `group-${i + 1}`;
-    const id = seen.has(baseId) ? `${baseId}-${i + 1}` : baseId;
-    seen.add(id);
-    const status: SwarmGroupStatus = VALID_SWARM_GROUP_STATUS.has(item.status) ? item.status : 'pending';
-    const ownerRoleIds = Array.isArray(item.ownerRoleIds)
-      ? Array.from(new Set(item.ownerRoleIds
-          .filter((r): r is string => typeof r === 'string')
-          .map(r => r.trim().toLowerCase().replace(/^@/, ''))
-          .filter(r => enrolledRoles.has(r))))
-      : [];
-    const summary = typeof item.summary === 'string' && item.summary.trim()
-      ? item.summary.trim().slice(0, 260)
-      : undefined;
-    groups.push({ id, title, ownerRoleIds, status, ...(summary ? { summary } : {}) });
-  }
-  if (!groups.length) return null;
-  return { goal, groups, updatedAtMs: nowMs, updatedBySeq: seq };
-}
 
 function normalizeAvatarUrl(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
@@ -411,6 +376,7 @@ export class BoardEngine {
   readonly store: BoardStore;
   readonly doorbell: DoorbellManager;
   private readonly now: () => number;
+  private readonly enablePointReadFastPath: boolean;
   private catalog?: { revision: number; projects: OfferedProject[]; providers: ProviderCapability[] };
   private readonly initialProviders: ProviderCapability[];
   private getCatalog() {
@@ -434,6 +400,7 @@ export class BoardEngine {
   constructor(options: BoardEngineOptions = {}) {
     this.dbPath = options.dbPath ?? ':memory:';
     this.now = options.now ?? (() => Date.now());
+    this.enablePointReadFastPath = options.enablePointReadFastPath ?? process.env.WHITEBOARD_POINT_READ !== 'off';
     this.initialProviders =
       options.providerCapabilities ?? DEFAULT_PROVIDER_CAPABILITIES;
 
@@ -531,11 +498,12 @@ export class BoardEngine {
   }
 
   /** A panel is a capability for one run, not a filtered view of the global dispatcher. */
-  getPanelSnapshot(runId: string | null): AtomicBoardSnapshot {
+  getPanelSnapshot(runId: string | null, paged = false): AtomicBoardSnapshot & { activeRunPage?: RunPage | null } {
     return this.store.withReadTransaction(() => {
-      const detail = runId ? this.getRunDetail(runId) : null;
+      const page = paged && runId ? this.getRunPage(runId) : null;
+      const detail = paged ? page?.detail : runId ? this.getRunDetail(runId) : null;
       const projects = detail ? this.offeredProjects.filter(p => p.projectId === detail.run.projectId) : [];
-      const { dispatcher, runs } = this.computeDispatcherData(detail ? [detail.run] : [], projects, detail ?? undefined);
+      const { dispatcher, runs } = this.computeDispatcherData(detail ? [detail.run] : [], projects, paged ? undefined : detail ?? undefined);
       const members = detail?.members ?? [];
       const roles = new Set(members.map(m => m.templateRoleId ?? m.roleId));
       const clients = new Set(members.map(m => m.effectiveClient));
@@ -544,7 +512,7 @@ export class BoardEngine {
         workflows: detail ? [detail.preset] : [], roles: this.store.listRoleProfiles(true).filter(r => roles.has(r.roleId)),
         providers: this.providerCapabilities.filter(p => clients.has(p.client)).map(({ usage, quota, ...capabilities }) => capabilities),
         offeredProjects: projects,
-        dispatcher, runs, activeRunDetail: detail, projection: this.buildProjection(dispatcher, members), standaloneSessions: [],
+        dispatcher, runs, activeRunDetail: paged ? null : detail ?? null, ...(paged ? { activeRunPage: page } : {}), projection: this.buildProjection(dispatcher, members), standaloneSessions: [],
       };
     });
   }
@@ -1133,14 +1101,42 @@ export class BoardEngine {
     const committedEvents: BoardDeltaEvent[] = [];
 
     const key = JSON.stringify([runId, caller?.participantKey, caller?.roleId, req.asRoleId, req.since, req.seqs, req.limit, req.relevantOnly]);
-    const read = (write: boolean): BoardReadResponse | null => {
+    let prepared: { stamp: string; resume: () => () => BoardReadResponse } | undefined;
+    const read = (write: boolean): BoardReadResponse | (() => BoardReadResponse) | null => {
+      if (write && prepared && this.store.readStamp().key === prepared.stamp) return prepared.resume();
       const stamp = write ? null : this.store.readStamp().key;
       const cached = this.emptyRead;
       if (cached && stamp === cached.stamp && key === cached.key && nowMs < cached.until) return structuredClone(cached.response);
       const run = this.requireRun(runId);
       const preset = this.requirePreset(run.runId);
       const members = this.store.listMembers(runId);
-      const rawPosts = this.store.listPosts(runId);
+      // Restrict the optimization to contexts whose full-history dependencies are
+      // proven absent. Re-evaluate inside the write transaction after a read miss.
+      const pointCandidates = this.enablePointReadFastPath && req.seqs?.length && preset.mode === 'swarm' &&
+        !members.some(m => m.pendingPullAckToken) && !this.store.hasDueExpiry(run, nowMs)
+        ? this.store.listPointReadCandidates(run, req.seqs) : null;
+      // A plain reply only needs its direct parent's author for recipient and
+      // custody calculation. Ambiguous, nested or changed chains stay on the
+      // full-history path; never infer a missing author.
+      let pointContext: StoredBoardPost[] | null = null;
+      if (pointCandidates) {
+        const context = new Map(pointCandidates.map(p => [p.seq, p]));
+        let simple = pointCandidates.every(p => p.rootSeq === p.seq &&
+          p.supersedesSeq === null && p.supersededBySeq === null);
+        for (const post of pointCandidates) {
+          if (!simple || post.replyToSeq === null) continue;
+          const parent = context.get(post.replyToSeq) ?? this.store.getPost(runId, post.replyToSeq);
+          if ((post.status !== 'active' && post.status !== 'edited') || !parent || parent.seq >= post.seq ||
+              (parent.status !== 'active' && parent.status !== 'edited') || parent.replyToSeq !== null ||
+              parent.rootSeq !== parent.seq || parent.supersedesSeq !== null || parent.supersededBySeq !== null) {
+            simple = false;
+            break;
+          }
+          context.set(parent.seq, parent);
+        }
+        if (simple) pointContext = [...context.values()].sort((a, b) => a.seq - b.seq);
+      }
+      const rawPosts = pointContext ?? this.store.listPosts(runId);
 
       const { posts, expiredSeqs } = evaluateLazyExpiry(
         this.store,
@@ -1201,27 +1197,77 @@ export class BoardEngine {
         matched.push(post);
       }
 
-      let updatedMember: StoredBoardMember | null = null;
-      if (member) {
-        const merged = mergePointPulledSeqs(prevLastPulledSeq, pointPulledSeqs, covered);
-        if (member.pendingPullAckToken && pending.length > 0 && pending.every(seq => covered.includes(seq))) {
-          returnedPullAckToken = member.pendingPullAckToken;
+      const merged = member ? mergePointPulledSeqs(prevLastPulledSeq, pointPulledSeqs, covered) : null;
+      if (member?.pendingPullAckToken && pending.length > 0 && pending.every(seq => covered.includes(seq))) {
+        returnedPullAckToken = member.pendingPullAckToken;
+      }
+      const needsUpdate = !!(merged && member && (merged.lastPulledSeq !== prevLastPulledSeq ||
+        merged.pointPulledSeqs.length !== pointPulledSeqs.length));
+
+      const finish = (updatedMember: StoredBoardMember | null): BoardReadResponse => {
+        const finalMembers = updatedMember
+          ? members.map((m) => (m.roleId === updatedMember!.roleId ? updatedMember! : m))
+          : members;
+        const latestSeq = posts.length > 0 ? posts[posts.length - 1].seq : 0;
+        const joinBarrierState = computeJoinBarrierState(
+          run,
+          preset,
+          posts,
+          finalMembers,
+          analysis,
+        );
+        const activeDecisions = this.collectActiveDecisions(
+          run,
+          posts,
+          finalMembers,
+          analysis,
+        );
+        const finalPosts = enrichPostsForView(matched, finalMembers, analysis, ancestors);
+        const finalLastPulledSeq = updatedMember?.lastPulledSeq ?? prevLastPulledSeq;
+
+        const response = {
+          ok: true as const,
+          runId,
+          runStatus: run.status,
+          currentStageId: run.currentStageId,
+          stageEpoch: run.stageEpoch,
+          roleId: resolvedRole,
+          ...(run.swarmPlan ? { swarmPlan: run.swarmPlan } : {}),
+          prevLastPulledSeq,
+          lastPulledSeq: finalLastPulledSeq,
+          latestSeq,
+          ...(returnedPullAckToken ? { pullAckToken: returnedPullAckToken } : {}),
+          posts: finalPosts,
+          membersStatus: finalMembers.map(({ roleId, sessionState, currentActivity, executionMode }) =>
+            ({ roleId, sessionState, currentActivity, executionMode })),
+          tombstones,
+          joinBarrierState,
+          activeDecisions,
+        };
+        if (stamp && !pointCandidates && !matched.length && !tombstones.length && !returnedPullAckToken) {
+          let until = Infinity;
+          for (const p of posts) if ((p.status === 'active' || p.status === 'edited') && p.expiresAtMs !== null) until = Math.min(until, p.expiresAtMs);
+          this.emptyRead = { key, stamp, until, response: structuredClone(response) };
         }
-        if (merged.lastPulledSeq !== prevLastPulledSeq || merged.pointPulledSeqs.length !== pointPulledSeqs.length) {
-          if (!write) return null;
+        return response;
+      };
+
+      // The prepared continuation owns only this call's immutable snapshot. A
+      // stamp mismatch after BEGIN IMMEDIATE discards it and recomputes in the
+      // write transaction, including expiry and all routing/custody decisions.
+      const commit = (): (() => BoardReadResponse) => {
+        let updatedMember: StoredBoardMember | null = null;
+        if (needsUpdate && member && merged) {
           const globalRevision = this.store.nextGlobalRevision();
           if (member.executionMode === 'external') {
             this.store.archiveExternalPull(runId, member.roleId, merged.lastPulledSeq, merged.pointPulledSeqs, nowMs);
           }
           updatedMember = this.store.updateMember(runId, member.roleId, {
-            lastPulledSeq: merged.lastPulledSeq,
-            pointPulledSeqs: merged.pointPulledSeqs,
-            updatedAtMs: nowMs,
+            lastPulledSeq: merged.lastPulledSeq, pointPulledSeqs: merged.pointPulledSeqs, updatedAtMs: nowMs,
           });
           committedEvents.push(this.store.appendChange(runId, {
             type: 'MemberPulled', globalRevision, timestampMs: nowMs, runId,
-            roleId: member.roleId, prevLastPulledSeq, lastPulledSeq: merged.lastPulledSeq,
-            sweptSeqs: merged.sweptSeqs,
+            roleId: member.roleId, prevLastPulledSeq, lastPulledSeq: merged.lastPulledSeq, sweptSeqs: merged.sweptSeqs,
           }, nowMs));
           if (member.executionMode === 'external' || merged.pointPulledSeqs.length || pointPulledSeqs.length) {
             committedEvents.push(this.store.appendChange(runId, {
@@ -1230,55 +1276,17 @@ export class BoardEngine {
             }, nowMs));
           }
         }
-      }
-
-      const finalMembers = updatedMember
-        ? members.map((m) => (m.roleId === updatedMember!.roleId ? updatedMember! : m))
-        : members;
-      const latestSeq = posts.length > 0 ? posts[posts.length - 1].seq : 0;
-      const joinBarrierState = computeJoinBarrierState(
-        run,
-        preset,
-        posts,
-        finalMembers,
-        analysis,
-      );
-      const activeDecisions = this.collectActiveDecisions(
-        run,
-        posts,
-        finalMembers,
-        analysis,
-      );
-      const finalPosts = enrichPostsForView(matched, finalMembers, analysis, ancestors);
-      const finalLastPulledSeq = updatedMember?.lastPulledSeq ?? prevLastPulledSeq;
-
-      const response = {
-        ok: true as const,
-        runId,
-        runStatus: run.status,
-        currentStageId: run.currentStageId,
-        stageEpoch: run.stageEpoch,
-        roleId: resolvedRole,
-        prevLastPulledSeq,
-        lastPulledSeq: finalLastPulledSeq,
-        latestSeq,
-        ...(returnedPullAckToken ? { pullAckToken: returnedPullAckToken } : {}),
-        posts: finalPosts,
-        membersStatus: finalMembers.map(({ roleId, sessionState, currentActivity, executionMode }) =>
-          ({ roleId, sessionState, currentActivity, executionMode })),
-        tombstones,
-        joinBarrierState,
-        activeDecisions,
+        return () => finish(updatedMember);
       };
-      if (stamp && !matched.length && !tombstones.length && !returnedPullAckToken) {
-        let until = Infinity;
-        for (const p of posts) if ((p.status === 'active' || p.status === 'edited') && p.expiresAtMs !== null) until = Math.min(until, p.expiresAtMs);
-        this.emptyRead = { key, stamp, until, response: structuredClone(response) };
+      if (needsUpdate && !write) {
+        prepared = { stamp: stamp!, resume: commit };
+        return null;
       }
-      return response;
+      return write ? commit() : finish(null);
     };
-    const response = this.store.withReadTransaction(() => read(false)) ??
+    const result = this.store.withReadTransaction(() => read(false)) ??
       this.store.withWriteTransaction(() => read(true)!);
+    const response = typeof result === 'function' ? result() : result;
 
     for (const ev of committedEvents) {
       this.emit(ev);
@@ -1309,12 +1317,31 @@ export class BoardEngine {
     return this.lookupPostReceipt(req, principal, postParamsHash(req, runId));
   }
 
+  editSwarmPlan(runId: string, edit: SwarmPlanEdit, callId: string): BoardPostResponse {
+    const preset = this.requirePreset(runId);
+    const lead = resolveSwarmCoordinatorRoleId(preset, this.store.listMembers(runId));
+    if (!lead || preset.mode !== 'swarm' || !Number.isSafeInteger(edit.expectedPlanSeq)
+        || typeof edit.reason !== 'string' || !edit.reason.trim() || !callId?.trim()) {
+      throw new BoardEngineError('INVALID_ARGUMENT', '需要 Swarm 任务、规划版本、变更依据和请求 ID');
+    }
+    const reason = edit.reason.trim();
+    return this.commitPost({ runId, kind: 'note', mentions: ['@' + lead], callId,
+      text: (edit.groups ? '用户已调整任务规划，请核对现有派工并按需调整，不要重复派工。' : '用户要求重新规划，请保留已完成历史和锁定项。') + '\n' + reason,
+    }, { participantKey: 'user' }, { ...edit, reason });
+  }
+
   post(req: BoardPostRequest, caller?: CallerContext): BoardPostResponse {
+    return this.commitPost(req, caller);
+  }
+
+  private commitPost(req: BoardPostRequest, caller?: CallerContext, edit?: SwarmPlanEdit): BoardPostResponse {
     validatePost(req);
     const principal = resolvePrincipal(caller, req.asRoleId);
     const runId = this.resolveMutationRun(req, caller, principal, 'board_post');
     const nowMs = this.now();
-    const paramsHash = postParamsHash(req, runId);
+    const paramsHash = edit
+      ? hashCallParams({ runId, action: 'editPlan', expectedPlanSeq: edit.expectedPlanSeq, reason: edit.reason, groups: edit.groups })
+      : postParamsHash(req, runId);
 
     const committedEvents: BoardDeltaEvent[] = [];
     let releasedCoordinator: string | null = null;
@@ -1560,17 +1587,50 @@ export class BoardEngine {
             : (preset.stages[preset.stages.length - 1]?.id ?? null))
         : run.currentStageId;
       const swarmCoordinator = resolveSwarmCoordinatorRoleId(preset, members);
-      const nextSwarmPlan =
-        preset.mode === 'swarm' &&
-        req.swarmPlan &&
-        (authorRole === swarmCoordinator || authorRole === 'user' || authorRole === 'system')
-          ? normalizeSwarmPlanInput(
-              req.swarmPlan,
-              new Set(members.map((m) => m.roleId)),
-              seq,
-              nowMs,
-            )
-          : null;
+      const version = run.swarmPlan?.updatedBySeq ?? 0;
+      const groups = edit?.groups === undefined ? run.swarmPlan?.groups : edit.groups;
+      const incoming = edit && groups !== undefined && (edit.groups !== undefined || groups.length) ? {
+        goal: run.swarmPlan?.goal ?? run.title, groups, changeReason: edit.reason, expectedPlanSeq: edit.expectedPlanSeq,
+      } : req.swarmPlan;
+      const assigned = authorRole === swarmCoordinator && this.computeDoorbellTargetsAfterPost({
+        run, preset, members, authorRole, statusTag: req.statusTag, mentions, explicitMentions: req.mentions !== undefined,
+        replyToAuthorRole: req.replyTo == null ? null : analysis.bySeq.get(req.replyTo)?.authorRole,
+      }).length > 0;
+      const protectedDispatch = assigned && !!run.swarmPlan && !incoming;
+      if ((edit && edit.expectedPlanSeq !== version) ||
+          (req.expectedPlanSeq !== undefined && req.expectedPlanSeq !== version) ||
+          (protectedDispatch && req.expectedPlanSeq === undefined)) {
+        throw new BoardEngineError('INVALID_ARGUMENT', '请读取最新规划并带上 expectedPlanSeq=' + version + ' 后再提交');
+      }
+      if (assigned && (run.swarmPlan || incoming) && !req.callId?.trim()) {
+        throw new BoardEngineError('INVALID_ARGUMENT', '规划派工需要唯一 callId，重试请沿用原请求 ID');
+      }
+      if ((edit || incoming !== undefined) && (run.status !== 'running' && run.status !== 'waiting_decision')) {
+        throw new BoardEngineError('INVALID_ARGUMENT', '请先恢复会话再修改规划');
+      }
+      // A replan request predating the first tree must also fence an in-flight coordinator.
+      // An empty snapshot reserves the version without inventing any work groups.
+      let nextSwarmPlan: BoardRun['swarmPlan'] = edit && edit.groups === undefined && !run.swarmPlan?.groups.length
+        ? { goal: run.swarmPlan?.goal ?? run.title, groups: [], changeReason: edit.reason,
+          updatedBySeq: seq, updatedAtMs: nowMs } : null;
+      if (incoming !== undefined) {
+        if (preset.mode !== 'swarm' || (!edit && authorRole !== swarmCoordinator)) {
+          throw new BoardEngineError('NOT_AUTHOR', '只有当前 Swarm 主导人或用户通过调整计划入口可以修改规划');
+        }
+        try {
+          nextSwarmPlan = revisePlan(incoming, run.swarmPlan, new Set(members.map(m => m.roleId)),
+            !!edit, seq, nowMs);
+        } catch (error) {
+          throw new BoardEngineError('INVALID_ARGUMENT', (error as Error).message);
+        }
+      }
+      if (req.taskId !== undefined && !tasks(nextSwarmPlan ?? run.swarmPlan).some(t => t.id === req.taskId)) {
+        throw new BoardEngineError('INVALID_ARGUMENT', '任务 ID 不属于当前规划');
+      }
+      if (nextSwarmPlan && swarmCoordinator &&
+          this.withdrawAssignments(run, nextSwarmPlan, swarmCoordinator, members, globalRevision, nowMs, committedEvents)) {
+        releasedCoordinator = this.releaseSwarmWait(run);
+      }
       const autoTitlePatch = (() => {
         if (!run.titleAuto) return null;
         if (authorRole === 'user' && run.nextSeq === 1) {
@@ -1620,6 +1680,8 @@ export class BoardEngine {
         authorRole,
         authorKey,
         body: req.text.trim(),
+        ...(req.taskId ? { taskId: req.taskId } : {}),
+        ...(nextSwarmPlan ? { planSnapshot: nextSwarmPlan } : {}),
         summary: req.summary ?? null,
         mentions,
         explicitMentions: req.mentions !== undefined,
@@ -2116,6 +2178,7 @@ export class BoardEngine {
     const paramsHash = hashCallParams({
       runId,
       question: req.question.trim(),
+      ...(req.taskId !== undefined ? { taskId: req.taskId } : {}),
       whyAsking,
       options: req.options,
       multiSelect: req.multiSelect ?? false,
@@ -2165,6 +2228,9 @@ export class BoardEngine {
       const seq = run.nextSeq;
       const globalRevision = this.store.nextGlobalRevision();
       const decisionId = formatDecisionId(runId, seq);
+      if (req.taskId !== undefined && !tasks(run.swarmPlan).some(t => t.id === req.taskId)) {
+        throw new BoardEngineError('INVALID_ARGUMENT', '任务 ID 不属于当前规划');
+      }
 
       if (run.status === 'completed' || run.status === 'archived' || run.status === 'paused') {
         throw new BoardEngineError('INVALID_ARGUMENT', 'A decision requires an active run');
@@ -2212,6 +2278,7 @@ export class BoardEngine {
         authorRole,
         authorKey,
         body: spec.question,
+        ...(req.taskId ? { taskId: req.taskId } : {}),
         mentions: ['@user'],
         kind: 'decision',
         statusTag: null,
@@ -2454,6 +2521,7 @@ export class BoardEngine {
     const paramsHash = hashCallParams({
       runId,
       seq: req.seq,
+      ...(req.expectedPlanSeq !== undefined ? { expectedPlanSeq: req.expectedPlanSeq } : {}),
       ...(req.mentions !== undefined ? { mentions: req.mentions } : {}),
       text: req.text.trim(),
       ...(req.summary != null ? { summary: req.summary } : {}),
@@ -2521,6 +2589,13 @@ export class BoardEngine {
       const previousTargets = this.computeDoorbellTargetsAfterPost({ run, preset, members: prep.members,
         authorRole: prep.post.authorRole, statusTag: prep.post.statusTag, mentions: prep.post.mentions, explicitMentions: prep.post.explicitMentions,
         replyToAuthorRole: prep.post.replyToSeq === null ? null : analysisAfter.bySeq.get(prep.post.replyToSeq)?.authorRole });
+      if (run.swarmPlan && updatedStored.authorRole === resolveSwarmCoordinatorRoleId(preset, prep.members)
+          && (targets.length || previousTargets.length)) {
+        const expected = run.swarmPlan.updatedBySeq ?? 0;
+        if (req.expectedPlanSeq !== expected || !req.callId?.trim()) {
+          throw new BoardEngineError('INVALID_ARGUMENT', '编辑派工需要 callId 和最新 expectedPlanSeq=' + expected);
+        }
+      }
       if (targets.length !== previousTargets.length || previousTargets.some(id => !targets.includes(id))) {
         // A decision resume may have explicit recipients beyond the author mentioned in its reply.
         const retired = this.store.prepare(`UPDATE board_doorbell_outbox SET status='delivered', lease_until_ms=NULL, lease_token=NULL, delivered_at_ms=?
@@ -2535,6 +2610,7 @@ export class BoardEngine {
         }
       }
       for (const roleId of targets) {
+        if (updatedStored.withdrawnRoleIds?.includes(roleId)) continue;
         const member = prep.members.find(m => m.roleId === roleId)!;
         if (member.lastPulledSeq >= req.seq || member.pointPulledSeqs.includes(req.seq)) continue;
         const pending = this.store.prepare("SELECT event_id FROM board_doorbell_outbox WHERE run_id=? AND role_id=? AND target_seq=? AND (status='awaiting_external' OR (kind='edit_redelivery' AND status='pending')) LIMIT 1")
@@ -2783,10 +2859,64 @@ export class BoardEngine {
     return run ? this.loadRunDetail(run, this.store.listMembers(runId)) : null;
   }
 
-  private loadRunDetail(run: BoardRun, members: StoredBoardMember[], now = this.now()): RunDetail {
+  /** Read one explicit history window and its event watermark in the same snapshot. */
+  getRunPage(runId: string, options: RunPageOptions = {}): RunPage | null {
+    return this.store.withReadTransaction(() => {
+      const run = this.store.getRun(runId);
+      if (!run) return null;
+      const limit = Number.isFinite(options.limit) ? Math.max(1, Math.min(200, Math.floor(options.limit!))) : 50;
+      const before = Number.isSafeInteger(options.beforeSeq) && options.beforeSeq! > 0 ? options.beforeSeq : undefined;
+      const around = Number.isSafeInteger(options.aroundSeq) && options.aroundSeq! > 0 ? options.aroundSeq : undefined;
+      const seqs = this.store.listPageSeqs(runId, limit, before, around);
+      const preset = this.requirePreset(runId);
+      const members = this.store.listMembers(runId);
+      const now = this.now();
+      const candidates = preset.mode === 'swarm' && !this.store.hasDueExpiry(run, now)
+        ? this.store.listPageCandidates(run, seqs) : null;
+      const simple = candidates && candidates.every(p => p.replyToSeq === null &&
+        p.supersedesSeq === null && p.supersededBySeq === null);
+      const detail = this.loadRunDetail(run, members, now, simple ? candidates : undefined);
+      const windowSeqs = new Set(seqs);
+      const pinnedSeqs = new Set([1, ...detail.activeDecisions.map(d => d.seq)]);
+      const window = detail.posts.filter(p => windowSeqs.has(p.seq));
+      const hasOlder = seqs.length > 0 && !!this.store.prepare(
+        'SELECT 1 FROM board_posts WHERE run_id=? AND seq<? LIMIT 1').get(runId, seqs[0]);
+      return {
+        detail: { ...detail, posts: window },
+        pinnedPosts: detail.posts.filter(p => pinnedSeqs.has(p.seq) && !windowSeqs.has(p.seq)),
+        beforeSeq: hasOlder ? seqs[0] : null,
+        latestSeq: Number(this.store.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM board_posts WHERE run_id=?').get(runId)!.seq),
+        revision: this.store.getLatestChangeRevision(),
+      };
+    });
+  }
+
+  /** Opt-in paged bootstrap; legacy bootstrap still returns a full RunDetail. */
+  getPagedBootstrap(activeRunId?: string): Omit<AtomicBoardSnapshot, 'activeRunDetail'> & { activeRunPage: RunPage | null } {
+    return this.store.withReadTransaction(() => {
+      const now = this.now();
+      const allRuns = this.store.listRuns();
+      const target = activeRunId ? allRuns.find(r => r.runId === activeRunId) : allRuns.find(r => r.status === 'running') ?? allRuns[0];
+      const grouped = this.store.listAllMembersGrouped(now);
+      const activeRunPage = target ? this.getRunPage(target.runId) : null;
+      // The summary query remains global and must not derive statistics from a page.
+      const { dispatcher, runs } = this.computeDispatcherData(allRuns, this.offeredProjects, undefined, grouped, now);
+      const bound = [...grouped.values()].flat().filter(m => m.materialization === 'bound' && m.participantKey);
+      const projection = this.buildProjection(dispatcher, bound);
+      return {
+        revision: this.store.getLatestChangeRevision(), globalRevision: this.store.getGlobalRevision(),
+        workflows: this.store.listWorkflowPresets(), roles: this.store.listRoleProfiles(true),
+        providers: structuredClone(this.providerCapabilities), offeredProjects: structuredClone(this.offeredProjects),
+        dispatcher, runs, activeRunPage, projection,
+        standaloneSessions: this.doorbell.getStandaloneSessions(projection.quietSessionIds),
+      };
+    });
+  }
+
+  private loadRunDetail(run: BoardRun, members: StoredBoardMember[], now = this.now(), selectedPosts?: StoredBoardPost[]): RunDetail {
     const runId = run.runId;
     const preset = this.requirePreset(runId);
-    const rawPosts = this.store.listPosts(runId);
+    const rawPosts = selectedPosts ?? this.store.listPosts(runId);
 
     const { posts } = evaluateLazyExpiry(
       this.store,
@@ -2990,7 +3120,7 @@ export class BoardEngine {
       : failedMember ? `@${failedMember.roleId}：${failedMember.statusReason}`
       : outbox.outstanding ? '存在待处理门铃'
       : hosted.some(member => targets.includes(member.roleId)) &&
-        run.swarmPlan?.groups.some(group => group.status === 'pending' || group.status === 'in_progress') ? '任务组尚未完成'
+        run.swarmPlan?.groups.some(group => !group.mergedInto && [group, ...group.children ?? []].some(t => t.status !== 'done')) ? '任务组尚未完成'
       : null;
     return { targets, fields: { canRecover: reason !== null, interruptedReason: reason }, blocker: reason ? null : 'Run is not interrupted' };
   }
@@ -3805,6 +3935,61 @@ export class BoardEngine {
     }
 
     return [];
+  }
+
+  /** Retire only unread, explicitly task-linked instructions from the coordinator.
+   * Keep the original body, recipients and pull horizon intact for history/custody. */
+  private withdrawAssignments(run: BoardRun, next: NonNullable<BoardRun['swarmPlan']>, lead: string,
+    members: StoredBoardMember[], globalRevision: number, now: number, events: BoardDeltaEvent[]): boolean {
+    const { runId, swarmPlan } = run;
+    if (!swarmPlan) return false;
+    const retained = new Map(next.groups.filter(g => !g.mergedInto)
+      .flatMap(g => [g, ...g.children ?? []]).map(t => [t.id, t.ownerRoleIds]));
+    let release = false;
+    const changed = new Map<number, StoredBoardPost>();
+    for (const task of tasks(swarmPlan)) {
+      const owners = retained.get(task.id) ?? [];
+      const removed = new Set(task.ownerRoleIds.filter(role => !owners.includes(role)));
+      if (!removed.size) continue;
+      for (const member of members) {
+        const role = member.roleId;
+        if (role === lead || owners.includes(role) ||
+            !(removed.has(role) || (member.templateRoleId && removed.has(member.templateRoleId)))) continue;
+        const candidates = this.store.prepare(`SELECT seq FROM board_posts
+          WHERE run_id=? AND task_id=? AND author_role=? AND seq>? AND status IN ('active','edited')
+            AND superseded_by_seq IS NULL AND ? NOT IN (SELECT value FROM json_each(withdrawn_roles_json))`)
+          .all(runId, task.id, lead, member.lastPulledSeq, role);
+        for (const row of candidates) {
+          const seq = Number(row.seq);
+          if (hasMemberPulledSeq(member, seq)) continue;
+          const post = changed.get(seq) ?? this.store.getPost(runId, seq)!;
+          const reply = post.replyToSeq === null ? null : this.store.getPost(runId, post.replyToSeq);
+          const targeted = post.mentions.some(m => m === '@' + role || m === '@all' || m === 'at-all') ||
+            (!post.explicitMentions && !post.mentions.length && reply?.authorRole === role);
+          if (!targeted) continue;
+          post.withdrawnRoleIds = [...post.withdrawnRoleIds ?? [], role];
+          post.globalRevision = globalRevision;
+          changed.set(seq, post);
+          // Sealed batches keep the original trigger set. Claim and pre-send filter it again.
+          const retired = this.store.prepare(`UPDATE board_doorbell_outbox SET status='delivered', delivered_at_ms=?
+            WHERE run_id=? AND role_id=? AND target_seq=? AND status IN ('pending','awaiting_external')
+              AND (trigger_seqs_json IS NULL OR json_array_length(trigger_seqs_json)=1)
+              AND kind IN ('spawn','doorbell','edit_redelivery')`).run(now, runId, role, seq);
+          if (retired.changes && member.executionMode === 'external') events.push(this.externalNoticeChange(runId, role, now));
+          if (this.store.prepare('SELECT 1 FROM board_swarm_wait WHERE run_id=? AND role_id=? AND dispatch_seq=?')
+            .get(runId, role, seq)) release = true;
+        }
+      }
+    }
+    for (const post of changed.values()) {
+      this.store.prepare('UPDATE board_posts SET withdrawn_roles_json=?,global_revision=? WHERE run_id=? AND seq=?')
+        .run(JSON.stringify(post.withdrawnRoleIds), globalRevision, runId, post.seq);
+      const parent = post.replyToSeq === null ? null : this.store.getPost(runId, post.replyToSeq);
+      const analysis = analyzeSupersedeChains(parent ? [parent, post] : [post]);
+      events.push(this.store.appendChange(runId, { type: 'PostEdited', runId, globalRevision, timestampMs: now,
+        post: enrichPostForView(post, members, analysis) }, now));
+    }
+    return release;
   }
 
   private applySwarmWait(run: BoardRun, coordinator: string | null, post: StoredBoardPost, member: StoredBoardMember | null, targets: string[], waitFor?: string[]): 'held' | 'released' | undefined {

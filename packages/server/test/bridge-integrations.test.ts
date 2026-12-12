@@ -9,6 +9,8 @@ import { startWhiteboardServer } from '../src/index.js';
 import { normalizedPath } from '../src/config.js';
 import { publishInstance } from '../src/instance.js';
 import { HostAgentTransport } from '../src/drivers/host-transport.js';
+import { LocalBridge } from '../src/bridge.js';
+import { BoardEngine } from '@whiteboard/engine';
 import type { AgentIntegrationStatus, BoardRun, BoardRunMember, BoardReadResponse, BoardPostSuccessResponse,
   BoardAskUserResponse, BoardDecisionResolution, BoardDeltaEvent, RunDetail, InstallIntegrationClientResult,
   InstallIntegrationsResponse } from '@whiteboard/protocol';
@@ -84,7 +86,7 @@ test('published instance, real HTTP model/human channels and durable restart bin
     swarmPlan: { goal: 'verify', groups: [{ id: 'g', title: 'work', ownerRoleIds: ['backend'], status: 'pending' }] } });
   assert.equal(posted.post.authorRole, 'tech-lead');
   assert.equal((await ui('bootstrap')).activeRunDetail.run.swarmPlan?.goal, 'verify');
-  const dispatch = await rpc('post', { text: 'two reviews', mentions: ['backend', 'frontend'], waitFor: ['backend', 'frontend'] });
+  const dispatch = await rpc('post', { text: 'two reviews', mentions: ['backend', 'frontend'], waitFor: ['backend', 'frontend'], expectedPlanSeq: posted.post.seq, callId: 'two-reviews' });
   for (const role of ['backend', 'frontend']) {
     server.engine.read({ runId, asRoleId: role });
     const report = server.engine.post({ runId, asRoleId: role, text: 'review complete', statusTag: 'done',
@@ -169,7 +171,7 @@ test('published instance, real HTTP model/human channels and durable restart bin
   assert.equal(nextPage.hasMore, false);
   server.engine.updateWorkflowPreset({ presetId: 'swarm-auto', coordinatorRoleId: 'backend' });
   assert.equal((await api('agent/attach', start)).run.runId, runId);
-  assert.equal((await api('agent/attach', { ...start, callId: undefined })).member.roleId, 'tech-lead');
+  assert.equal((await api('agent/attach', { ...start, runId, callId: undefined })).member.roleId, 'tech-lead');
   const customIdentity = { client: 'codex', externalSessionId: 'custom' };
   const customStart = { ...customIdentity, workspaceCwd: work, requirement: 'custom coordinator', callId: 'custom-start',
     model: 'coordinator-model', modelSource: 'host_hook' };
@@ -210,6 +212,62 @@ test('published instance, real HTTP model/human channels and durable restart bin
   const fresh = await api('agent/attach', { ...legacyStart, callId: 'replacement-swarm' });
   assert.notEqual(fresh.run.runId, legacy.run.runId);
   assert.equal(server.engine.store.getRunPreset(fresh.run.runId)!.mode, 'swarm');
+});
+
+test('external coordinators respect preset, session, workspace, run and panel scope', async t => {
+  const engine = new BoardEngine({ dbPath: ':memory:' });
+  t.after(() => engine.close());
+  const bridge = new LocalBridge(engine, async () => 'memory-mirror');
+  const workspaceCwd = process.cwd();
+  const identity = { client: 'codex', externalSessionId: 'scoped-thread', workspaceCwd };
+  const attach = async (extra: object = {}) => await bridge.agent('attach', { ...identity, requirement: 'isolation', ...extra }) as {
+    run: BoardRun; member: BoardRunMember; created: boolean;
+  };
+  const roles = await attach({ callId: 'role-attach' });
+  assert.equal(roles.run.presetId, 'swarm-auto');
+  assert.equal(roles.member.roleId, 'tech-lead');
+  await assert.rejects(attach({ runId: roles.run.runId, presetId: 'swarm-capability' }), /其他编排/);
+  assert.equal((await attach({ callId: 'role-attach' })).run.runId, roles.run.runId);
+  await assert.rejects(attach({ callId: 'role-attach', workspaceCwd: path.dirname(workspaceCwd) }), (error: { code?: string }) => error.code === 'IDEMPOTENCY_CONFLICT');
+  await assert.rejects(attach({ callId: 'role-attach', presetId: 'swarm-capability' }), (error: { code?: string }) => error.code === 'IDEMPOTENCY_CONFLICT');
+
+  engine.updateWorkflowPreset({ presetId: 'swarm-capability', coordinatorRoleId: 'carbon' });
+  const capability = await attach({ presetId: 'swarm-capability', forceNew: true, callId: 'cap-attach' });
+  assert.equal(capability.run.presetId, 'swarm-capability');
+  assert.equal(capability.member.roleId, 'carbon');
+  assert.equal(capability.member.executionMode, 'external');
+  assert.equal((await attach({ presetId: 'swarm-capability', forceNew: true, callId: 'cap-attach' })).run.runId, capability.run.runId);
+  await assert.rejects(attach(), /多个 Swarm/);
+  assert.equal((await attach({ runId: capability.run.runId })).run.runId, capability.run.runId);
+
+  for (const { run, member } of [roles, capability]) {
+    const status = await bridge.agent('pending', { ...identity, runId: run.runId }) as { attached: boolean; runId: string };
+    assert.equal(status.attached, true);
+    assert.equal(status.runId, run.runId);
+    const read = await bridge.agent('rpc', { ...identity, runId: run.runId, method: 'read', params: {} }) as BoardReadResponse;
+    assert.equal(read.roleId, member.roleId);
+    const owner = run.presetId === 'swarm-auto' ? 'backend' : 'terra';
+    const edit = { expectedPlanSeq: 0, reason: '用户核对', groups: [{ id: 'group', title: '目标', ownerRoleIds: [owner], status: 'pending' }], callId: `edit-${run.runId}` };
+    const result = await bridge.ui({ runId: run.runId, action: 'editPlan', payload: { runId: run.runId, ...edit } }) as BoardPostSuccessResponse;
+    assert.equal(result.post.authorRole, 'user');
+    assert.equal(result.post.planSnapshot?.groups[0].id, 'group');
+    assert.equal((await bridge.ui({ runId: run.runId, action: 'editPlan', payload: { runId: run.runId, ...edit } }) as BoardPostSuccessResponse).post.seq, result.post.seq);
+    await assert.rejects(bridge.ui({ runId: run.runId, action: 'editPlan', payload: { runId: run.runId, ...edit, callId: `stale-${run.runId}` } }), /最新规划/);
+    const snapshot = await bridge.ui({ runId: run.runId, action: 'bootstrap', payload: { runId: run.runId, paged: true } }) as { activeRunPage: { detail: RunDetail }; activeRunDetail: RunDetail | null };
+    assert.equal(snapshot.activeRunDetail, null);
+    assert.equal(snapshot.activeRunPage.detail.run.runId, run.runId);
+    const page = await bridge.ui({ runId: run.runId, action: 'runPage', payload: { runId: run.runId, limit: 2 } }) as { detail: RunDetail };
+    assert.equal(page.detail.run.runId, run.runId);
+    assert.doesNotMatch(JSON.stringify(snapshot), new RegExp(run.runId === roles.run.runId ? capability.run.runId : roles.run.runId));
+  }
+  const other = { ...identity, externalSessionId: 'other-thread', runId: capability.run.runId };
+  assert.equal((await bridge.agent('pending', other) as { attached: boolean }).attached, false);
+  await assert.rejects(bridge.agent('rpc', { ...other, method: 'read', params: {} }), /not bound/);
+  await assert.rejects(bridge.agent('attach', { ...other, requirement: 'not mine' }), /未绑定/);
+  assert.equal((await bridge.agent('pending', { ...identity, runId: capability.run.runId, workspaceCwd: path.dirname(workspaceCwd) }) as { attached: boolean }).attached, false);
+  for (const action of ['bootstrap', 'runPage', 'editPlan']) {
+    await assert.rejects(bridge.ui({ runId: roles.run.runId, action, payload: { runId: capability.run.runId, paged: true, callId: 'cross', expectedPlanSeq: 0, reason: 'x' } }), /mismatch/);
+  }
 });
 
 test('registration uses physical paths and closing old, foreign or damaged records never stops cleanup', async t => {

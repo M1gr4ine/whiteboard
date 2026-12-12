@@ -622,6 +622,32 @@ select:not(.wb-plain-input):focus {
   padding-left: 6px;
 }
 
+/* Let the stream extend to the card. Keep the last post and keyboard targets
+   above the tabs. If a selection or jump bar intervenes, keep tabs in flow. */
+@supports selector(:has(*)) {
+  .wb-chat-stream:has(+ .wb-chat-dock .wb-folder-ear-strip) {
+    --ear-clearance: calc(24px + 1rem);
+    padding-bottom: var(--ear-clearance);
+    scroll-padding-bottom: var(--ear-clearance);
+  }
+
+  .wb-chat-stream + .wb-chat-dock .wb-chat-composer:has(.wb-folder-ear-strip) {
+    padding-top: 0;
+  }
+
+  .wb-chat-stream + .wb-chat-dock .wb-folder-ear-strip {
+    position: absolute;
+    bottom: 100%;
+    left: 0;
+    z-index: 20;
+    pointer-events: none;
+  }
+
+  .wb-folder-ear {
+    pointer-events: auto;
+  }
+}
+
 /* Scrollable Ear Strip for narrow panes without visual scrollbar clutter */
 .wb-folder-ear-strip {
   scrollbar-width: none;

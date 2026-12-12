@@ -42,6 +42,8 @@ export interface LiveWorkingFolderStackProps {
   onOpenMembersTab?: () => void;
 }
 
+const collapsedByRun = new Map<string, boolean>();
+
 function phaseBadgeStyle(phase: MemberLivePhase): {
   bg: string;
   fg: string;
@@ -85,30 +87,31 @@ export function LiveWorkingFolderStack({
   );
 
   const [focusedRoleId, setFocusedRoleId] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const lockedEntryRef = useRef<(typeof entries)[number] | null>(null);
+  const [collapsed, setCollapsed] = useState(() => collapsedByRun.get(runDetail.run.runId) ?? false);
   const prevRunIdRef = useRef<string>(runDetail.run.runId);
-  const hadWorkingRef = useRef<boolean>(entries.length > 0);
+  const setUserCollapsed = (value: boolean) => {
+    collapsedByRun.set(runDetail.run.runId, value);
+    setCollapsed(value);
+  };
 
   // Reset collapse & focus cleanly when switching sessions or restarting after full idle
   useEffect(() => {
     if (prevRunIdRef.current !== runDetail.run.runId) {
       prevRunIdRef.current = runDetail.run.runId;
-      setCollapsed(false);
+      setCollapsed(collapsedByRun.get(runDetail.run.runId) ?? false);
       setFocusedRoleId(entries[0]?.member.roleId ?? null);
-      hadWorkingRef.current = entries.length > 0;
+      setLocked(false);
+      lockedEntryRef.current = null;
       return;
     }
-
-    if (!hadWorkingRef.current && entries.length > 0) {
-      setCollapsed(false);
-    }
-    hadWorkingRef.current = entries.length > 0;
   }, [runDetail.run.runId, entries]);
 
-  const effectiveFocusedRoleId = useMemo(
-    () => resolveNextFocusedRoleId(focusedRoleId, entries),
-    [focusedRoleId, entries],
-  );
+  const liveLockedEntry = locked ? entries.find((entry) => entry.member.roleId === focusedRoleId) : undefined;
+  if (liveLockedEntry) lockedEntryRef.current = liveLockedEntry;
+  const displayEntries = locked && lockedEntryRef.current && !liveLockedEntry ? [lockedEntryRef.current, ...entries] : entries;
+  const effectiveFocusedRoleId = resolveNextFocusedRoleId(focusedRoleId, displayEntries);
 
   useEffect(() => {
     if (effectiveFocusedRoleId !== focusedRoleId) {
@@ -118,15 +121,16 @@ export function LiveWorkingFolderStack({
 
   const now = useNowTick(entries.length > 0 && !collapsed, 1000);
 
-  if (entries.length === 0 || !effectiveFocusedRoleId) {
+  if (displayEntries.length === 0 || !effectiveFocusedRoleId) {
     return null;
   }
 
   const activeIndex = Math.max(
     0,
-    entries.findIndex((e) => e.member.roleId === effectiveFocusedRoleId),
+    displayEntries.findIndex((e) => e.member.roleId === effectiveFocusedRoleId),
   );
-  const activeEntry = entries[activeIndex] ?? entries[0];
+  const activeEntry = displayEntries[activeIndex] ?? displayEntries[0];
+  const activeIsLive = entries.some((entry) => entry.member.roleId === activeEntry.member.roleId);
   const { member, activity } = activeEntry;
   const activeMeta = getClientMeta(member.effectiveClient);
   const activeProfile = resolveRoleProfile(
@@ -143,22 +147,22 @@ export function LiveWorkingFolderStack({
     member.effectiveSandboxMode ?? activeProfile?.sandboxMode ?? 'workspace-write';
   const visibleSteps = activity.steps.slice(-3);
   const phaseColors = phaseBadgeStyle(activity.phase);
-  const stackCount = entries.length;
+  const stackCount = displayEntries.length;
 
   return (
     <section
       data-testid="live-working-folder-stack"
       data-collapsed={collapsed ? 'true' : 'false'}
       aria-label="成员实时工作动态"
-      className="ml-0 w-full pl-0 select-none"
+      className="relative w-full select-none"
     >
       {/* Top Folder Avatar Ears Row — collapses straight down onto composer top border, horizontally scrollable in narrow panes */}
       <div
         role="tablist"
         aria-label="当前执行成员切换"
-        className="wb-folder-ear-strip ml-0 -mt-1 flex max-w-full flex-nowrap items-end gap-1 overflow-x-auto pl-0 pt-1"
+        className="wb-folder-ear-strip -mt-1 flex w-max max-w-full flex-nowrap items-end gap-1 overflow-x-auto pt-1"
       >
-        {entries.map((entry) => {
+        {displayEntries.map((entry) => {
           const itemMember = entry.member;
           const itemActivity = entry.activity;
           const isActive = itemMember.roleId === activeEntry.member.roleId;
@@ -174,7 +178,8 @@ export function LiveWorkingFolderStack({
             roles,
             itemMember.templateRoleId,
           );
-          const phaseText = PHASE_LABELS[itemActivity.phase];
+          const entryIsLive = entries.some((live) => live.member.roleId === itemMember.roleId);
+          const phaseText = entryIsLive ? PHASE_LABELS[itemActivity.phase] : '已结束';
           const accentTone = `color-mix(in srgb, ${meta.color} ${
             isLight ? '74%' : '80%'
           }, var(--md-sys-color-primary))`;
@@ -199,11 +204,13 @@ export function LiveWorkingFolderStack({
                   });
                   if (collapsed) {
                     setFocusedRoleId(itemMember.roleId);
-                    setCollapsed(false);
+                    if (locked) lockedEntryRef.current = entry;
+                    setUserCollapsed(false);
                   } else if (isActive) {
-                    setCollapsed(true);
+                    setUserCollapsed(true);
                   } else {
                     setFocusedRoleId(itemMember.roleId);
+                    if (locked) lockedEntryRef.current = entry;
                   }
                 }}
                 className={`wb-folder-ear relative flex items-center rounded-t-[11px] rounded-b-none border border-b-0 px-2.5 pb-1.5 pt-2 text-left ${
@@ -242,7 +249,7 @@ export function LiveWorkingFolderStack({
                     name={roleName}
                     frameSize={24}
                     botSize={16}
-                    activity="working"
+                    activity={entryIsLive ? 'working' : 'idle'}
                     isLight={isLight}
                     reducedMotion={reducedMotion}
                     borderColor={`color-mix(in srgb, ${meta.color} 30%, var(--md-sys-color-outline-variant))`}
@@ -366,19 +373,20 @@ export function LiveWorkingFolderStack({
                       color: phaseColors.fg,
                     }}
                   >
-                    {PHASE_LABELS[activity.phase]}
+                    {activeIsLive ? PHASE_LABELS[activity.phase] : '已结束'}
                   </span>
+                  <button type="button" aria-pressed={locked} onClick={() => { if (!locked) lockedEntryRef.current = activeEntry; else lockedEntryRef.current = null; setLocked(!locked); }} className="m3-interactive rounded px-1 text-[11px]" title="锁定当前成员的活动视图">{locked ? '解除锁定' : '锁定'}</button>
                   <span
                     data-testid="live-folder-elapsed"
                     className="wb-mono wb-tnum text-[11px]"
                     style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                   >
-                    {formatElapsedClock(now - activity.startedAtMs)}
+                    {activeIsLive ? formatElapsedClock(now - activity.startedAtMs) : '已停止计时'}
                   </span>
                   <button
                     type="button"
                     data-testid="live-folder-collapse-btn"
-                    onClick={() => setCollapsed(true)}
+                    onClick={() => setUserCollapsed(true)}
                     className="m3-interactive flex h-6 w-6 items-center justify-center rounded-full"
                     style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                     title="向下收拢为输入栏顶边头像耳"
@@ -403,20 +411,21 @@ export function LiveWorkingFolderStack({
                 <span
                   aria-hidden="true"
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    reducedMotion ? '' : 'wb-animate-breathe'
+                    reducedMotion || !activeIsLive ? '' : 'wb-animate-breathe'
                   }`}
                   style={{ backgroundColor: activeMeta.color }}
                 />
                 <span className="min-w-0 flex-1 truncate">
-                  {activity.thoughtLine}
+                  {activeIsLive ? '' : '最后活动：'}{activity.thoughtLine}
                 </span>
               </div>
 
               {/* Row 3: Latest 3 Structured Tool Action Steps */}
-              <div
+              <details
                 data-testid="live-folder-steps"
                 className="space-y-1.5 px-0.5"
               >
+                <summary className="cursor-pointer text-[11.5px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>工具调用（最近 {visibleSteps.length} 条）</summary>
                 {visibleSteps.length === 0 ? (
                   <div
                     className="flex items-center gap-2 text-[11.5px]"
@@ -522,7 +531,7 @@ export function LiveWorkingFolderStack({
                     </div>
                   ))
                 )}
-              </div>
+              </details>
 
               {/* Row 4: Footer Step Count + Jump to Right Members Tab */}
               <div

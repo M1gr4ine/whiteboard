@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { AlertTriangle, Loader2, Plus, X } from 'lucide-react';
+import { AlertTriangle, Loader2, PanelLeftOpen, Plus, X } from 'lucide-react';
+import { QuickFind } from './components/QuickFind';
+import { exportMarkdown } from './api/exportMarkdown';
 import type { BoardPostRequest, BoardStartRunRequest, DemoAction } from '@whiteboard/protocol';
 import {
   useWhiteboard,
@@ -80,7 +82,9 @@ export function App() {
   const {
     state,
     refreshAll,
+    hasOlder, requestHistory, editPlan,
     selectRun,
+    loadOlder, loadingOlder, loadSeq,
     startRun,
     postMessage,
     editPost,
@@ -273,13 +277,52 @@ export function App() {
     writeUserAvatar(dataUrl);
   }, []);
 
-  const handleSelectRun = useCallback(
-    (runId: string) => {
-      setRoute({ kind: 'chat', runId });
-      void selectRun(runId);
-    },
-    [selectRun],
-  );
+  const [finding, setFinding] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [jump, setJump] = useState<{ seq: number; nonce: number; id: string } | null>(null);
+  const backStack = useRef<{ id: string; seq?: number }[]>([]);
+  const project = state.runs.find(run => run.runId === state.selectedRunId)?.projectId ?? '';
+  const sidebarKey = 'whiteboard.projects.collapsed.' + project;
+  const [folded, setFolded] = useState(() => safeStorage.getItem(sidebarKey) === 'true');
+  useEffect(() => setFolded(safeStorage.getItem(sidebarKey) === 'true'), [sidebarKey]);
+  const toggleProjects = () => {
+    safeStorage.setItem(sidebarKey, String(!folded));
+    setFolded(!folded);
+  };
+  const navigate = useCallback((id: string, seq?: number, record = true) => {
+    const previous = state.selectedRunId;
+    if (record && previous && (previous !== id || seq !== undefined)) {
+      const row = seq !== undefined && previous === id
+        ? [...document.querySelectorAll<HTMLElement>('main [data-post-seq]')].find(el => el.getBoundingClientRect().bottom > 90)
+        : null;
+      backStack.current = [...backStack.current.slice(-29), { id: previous, seq: row ? Number(row.dataset.postSeq) : undefined }];
+    }
+    setJump(seq !== undefined ? { seq, nonce: performance.now(), id } : null);
+    setRoute({ kind: 'chat', runId: id });
+    void selectRun(id);
+  }, [state.selectedRunId, selectRun]);
+
+  useEffect(() => {
+    if (dedicatedHud || embedMode || browserHudMode) return;
+    const key = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || newSessionOpen) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setFinding(true);
+      } else if (event.altKey && event.key === 'ArrowLeft' && !event.ctrlKey && !event.shiftKey) {
+        event.preventDefault();
+        if (finding) return setFinding(false);
+        if (route.kind === 'settings') return setRoute({ kind: 'chat', runId: state.selectedRunId });
+        while (backStack.current.length) {
+          const prev = backStack.current.pop()!;
+          if (state.runs.some(r => r.runId === prev.id)) return navigate(prev.id, prev.seq, false);
+        }
+      }
+    };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [dedicatedHud, embedMode, browserHudMode, finding, route.kind, state.selectedRunId, state.runs, navigate, newSessionOpen]);
+  const handleSelectRun = useCallback((runId: string) => navigate(runId), [navigate]);
 
   const handleOpenNewSession = useCallback((projectId?: string) => {
     setNewSessionProjectId(projectId);
@@ -500,6 +543,7 @@ export function App() {
         >
           {embedMode ? (
             <EmbeddedBoardView
+              hasOlder={hasOlder} onRequestHistory={requestHistory} onEditPlan={editPlan}
               transport={embedInit.transport}
               loading={state.loading}
               error={state.error}
@@ -560,7 +604,13 @@ export function App() {
             className="flex h-full w-full overflow-hidden"
           >
             {/* Left M3 Navigation Drawer (Projects + Nested Sessions + HUD & 设置) */}
+            {finding && <QuickFind runs={state.runs} detail={state.activeRunDetail} requestHistory={requestHistory}
+              hasOlder={hasOlder} select={navigate} close={() => setFinding(false)} />}
+            {(!focused || route.kind !== 'chat') && (folded ? <button type="button" onClick={toggleProjects}
+              aria-label="展开项目栏" title="展开项目栏" className="m3-interactive my-2 ml-1 self-start rounded-full p-2"><PanelLeftOpen size={16} /></button> :
             <Sidebar
+              onToggleProjects={toggleProjects}
+              onFind={() => setFinding(true)}
               route={route}
               offeredProjects={state.offeredProjects}
               runs={state.runs}
@@ -575,7 +625,7 @@ export function App() {
               onUpdateWorkspace={updateWorkspace}
               onDeleteWorkspace={deleteWorkspace}
               onCopyText={handleCopyText}
-            />
+            />)}
 
             {/* Right Main Surface: GroupChatPane OR SettingsView */}
             <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -643,6 +693,13 @@ export function App() {
                 </div>
               ) : state.activeRunDetail ? (
                 <GroupChatPane
+                  hasOlder={hasOlder} onLoadOlder={loadOlder} loadingOlder={loadingOlder}
+                  onLoadSeq={loadSeq} onRequestHistory={requestHistory}
+                  focusMode={focused} onToggleFocus={() => setFocused(value => !value)}
+                  jumpTarget={jump?.id === activeRunId ? jump : null}
+                  optimizeVisibleRows={safeStorage.getItem('whiteboard.history.virtual') !== 'off'}
+                  onEditPlan={editPlan}
+                  onExportMarkdown={(seq, open) => exportMarkdown(state.activeRunDetail?.posts.find(p => p.seq === seq), open)}
                   runDetail={state.activeRunDetail}
                   roles={state.roles}
                   providers={state.providers}

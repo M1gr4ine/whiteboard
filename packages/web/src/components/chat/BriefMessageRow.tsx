@@ -29,6 +29,7 @@ import {
   useNowTick,
 } from './chatUtils';
 import { InlineDecisionCard } from './InlineDecisionCard';
+import { clearEditDraft, getEditDraft, setEditDraftValue } from './ephemeralState';
 
 const M3_ENTER_EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -51,7 +52,7 @@ export interface BriefMessageRowProps {
   onUndoRetract: (
     seq: number,
   ) => Promise<BoardUndoRetractResponse | null | void>;
-  onRequestSupersede: (post: BoardPost) => void;
+  onRequestSupersede: (post: BoardPost, draft?: string) => void;
   onAnswerDecision: (
     seq: number,
     selectedOptionIds: string[],
@@ -78,8 +79,9 @@ function BriefMessageRowInner({
   onAnswerDecision,
   onOpenInBoard,
 }: BriefMessageRowProps) {
-  const [isEditing, setIsEditing] = useState(false);
-  const [editDraft, setEditDraft] = useState(post.body);
+  const editKey = `${runDetail.run.runId}:${post.seq}`;
+  const [isEditing, setIsEditing] = useState(() => getEditDraft(editKey) !== undefined);
+  const [editDraft, setEditDraft] = useState(() => getEditDraft(editKey) ?? post.body);
   const [editFocused, setEditFocused] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editNotice, setEditNotice] = useState<string | null>(null);
@@ -184,15 +186,16 @@ function BriefMessageRowInner({
     setEditNotice(null);
     try {
       const res = await onEditPost(post.seq, trimmed);
+      if (res === null) { setEditNotice('保存失败，修改仍保留'); return; }
       if (res && typeof res === 'object' && 'ok' in res && res.ok === false) {
         if (res.code === 'ALREADY_PULLED') {
           setEditNotice('成员已读取此简报，可改为发送更新');
-          setIsEditing(false);
           return;
         }
         setEditNotice(res.message || '保存失败');
         return;
       }
+      clearEditDraft(editKey);
       setIsEditing(false);
     } finally {
       setSavingEdit(false);
@@ -355,6 +358,7 @@ function BriefMessageRowInner({
                 {showDecisionCard && post.decision ? (
                   <div className="max-w-[92%]">
                     <InlineDecisionCard
+                      runId={runDetail.run.runId}
                       seq={post.seq}
                       decision={post.decision}
                       speakerName={speakerName}
@@ -364,6 +368,7 @@ function BriefMessageRowInner({
                       isLight={isLight}
                       reducedMotion={reducedMotion}
                       onAnswerDecision={onAnswerDecision}
+                      onOpenInBoard={onOpenInBoard}
                     />
                     {hasAttachments && (
                       <div className="pl-2">
@@ -554,10 +559,10 @@ function BriefMessageRowInner({
                         )}
 
                         {isEditing ? (
-                          <div className="min-w-[260px] space-y-2">
+                          <div className="w-full min-w-0 space-y-2">
                             <textarea
                               value={editDraft}
-                              onChange={(e) => setEditDraft(e.target.value)}
+                              onChange={(e) => { setEditDraft(e.target.value); setEditDraftValue(editKey, e.target.value); }}
                               onFocus={() => setEditFocused(true)}
                               onBlur={() => setEditFocused(false)}
                               rows={3}
@@ -587,6 +592,7 @@ function BriefMessageRowInner({
                                 if (e.key === 'Escape') {
                                   setIsEditing(false);
                                   setEditDraft(post.body);
+                                  clearEditDraft(editKey);
                                 }
                               }}
                             />
@@ -596,6 +602,7 @@ function BriefMessageRowInner({
                                 onClick={() => {
                                   setIsEditing(false);
                                   setEditDraft(post.body);
+                                  clearEditDraft(editKey);
                                   setEditNotice(null);
                                 }}
                                 className="rounded-[12px] px-2.5 py-1 text-[12px] font-medium"
@@ -704,7 +711,9 @@ function BriefMessageRowInner({
                             type="button"
                             onClick={() => {
                               setEditNotice(null);
-                              onRequestSupersede(post);
+                              onRequestSupersede(post, isEditing ? editDraft : undefined);
+                              clearEditDraft(editKey);
+                              setIsEditing(false);
                             }}
                             className="font-medium underline"
                           >
@@ -726,6 +735,7 @@ function BriefMessageRowInner({
                                 type="button"
                                 onClick={() => {
                                   setEditDraft(post.body);
+                                  setEditDraftValue(editKey, post.body);
                                   setEditNotice(null);
                                   setIsEditing(true);
                                 }}

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod plans;
 mod prefs;
 mod sidecar;
 mod single_instance;
@@ -1190,6 +1191,7 @@ fn main() {
         .manage(sidecar)
         .manage(HudModeState::new())
         .invoke_handler(tauri::generate_handler![
+            plans::export_plan,
             set_hud_mode,
             start_hud_drag,
             get_close_to_tray,

@@ -5,13 +5,15 @@ import type {
   ProviderCapability,
   RoleProfile,
   RunDetail,
+  SwarmPlanEdit,
 } from '@whiteboard/protocol';
 import { safeStorage } from '../../api/safeStorage';
 import { isCapabilityWorkflow } from '../../api/swarmUi';
 import { CapabilityBetaBadge } from '../CapabilityBetaBadge';
 import { getMemberBotActivity } from '../chat/chatUtils';
-import { SwarmBoardTab } from './SwarmBoardTab';
-import { SwarmGraphTab } from './SwarmGraphTab';
+import { SwarmBoardTab, type SwarmBoardViewState } from './SwarmBoardTab';
+import { resolvePlanSnapshot, resolvePostTaskIds } from './hiveCluster';
+import { SwarmGraphTab, type SwarmGraphViewState } from './SwarmGraphTab';
 import { SwarmMembersTab } from './SwarmMembersTab';
 import { SwarmOverviewTab } from './SwarmOverviewTab';
 import type {
@@ -26,9 +28,9 @@ const DEFAULT_SIDE_WIDTH = 440;
 const MIN_SIDE_WIDTH = 340;
 const MAX_SIDE_WIDTH = 620;
 
-function readInitialSideWidth(): number {
+function readInitialSideWidth(projectId: string): number {
   if (typeof window === 'undefined') return DEFAULT_SIDE_WIDTH;
-  const raw = Number(safeStorage.getItem(SIDE_WIDTH_STORAGE_KEY));
+  const raw = Number(safeStorage.getItem(`${SIDE_WIDTH_STORAGE_KEY}.${projectId}`) ?? safeStorage.getItem(SIDE_WIDTH_STORAGE_KEY));
   if (Number.isFinite(raw) && raw >= MIN_SIDE_WIDTH && raw <= MAX_SIDE_WIDTH) {
     return Math.round(raw);
   }
@@ -44,6 +46,8 @@ export interface SwarmSidePanelProps {
   flightEvents: FlightDeltaEvent[];
   liveActivities?: Record<string, MemberLiveActivity>;
   isReconnecting?: boolean;
+  hasOlder?: boolean;
+  onRequestHistory?: () => Promise<void>;
   focusSeq?: { seq: number; nonce: number } | null;
   requestedTab?: { tab: SwarmTabId; nonce: number } | null;
   theme: 'dark' | 'light';
@@ -52,6 +56,8 @@ export interface SwarmSidePanelProps {
   onSelectSeq?: (seq: number) => void;
   onMentionRole?: (roleId: string) => void;
   onRetryMember?: (roleId: string) => void;
+  onEditPlan?: (edit: SwarmPlanEdit) => Promise<void>;
+  onExportMarkdown?: (seq: number, open: boolean) => Promise<string>;
 }
 
 const DEFAULT_BOARD_FILTER: BoardFilterState = {
@@ -70,6 +76,8 @@ export function SwarmSidePanel({
   flightEvents,
   liveActivities,
   isReconnecting = false,
+  hasOlder = false,
+  onRequestHistory,
   focusSeq,
   requestedTab,
   theme,
@@ -78,15 +86,51 @@ export function SwarmSidePanel({
   onSelectSeq,
   onMentionRole,
   onRetryMember,
+  onEditPlan,
+  onExportMarkdown,
 }: SwarmSidePanelProps) {
   const isEmbedded = layout === 'embedded';
   const { run, preset, members, posts } = runDetail;
   const isCapabilityRun = isCapabilityWorkflow(preset);
   const [activeTab, setActiveTab] = useState<SwarmTabId>('overview');
+  const [expandedGraph, setExpandedGraph] = useState(false);
+  const [internalFocusSeq, setInternalFocusSeq] = useState<{ seq: number; nonce: number } | null>(null);
+  const localReader = activeTab === 'board' && !!internalFocusSeq && posts.some(post => post.seq === internalFocusSeq.seq);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const currentRunIdRef = useRef(run.runId);
+  currentRunIdRef.current = run.runId;
+  const historyRequestRef = useRef<string | null>(null);
+  const requestHistory = useCallback(async () => {
+    if (!onRequestHistory || historyRequestRef.current === run.runId) return;
+    const requestedRun = run.runId;
+    historyRequestRef.current = requestedRun;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try { await onRequestHistory(); }
+    catch (error) {
+      if (currentRunIdRef.current === requestedRun) setHistoryError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (historyRequestRef.current === requestedRun) historyRequestRef.current = null;
+      if (currentRunIdRef.current === requestedRun) setHistoryLoading(false);
+    }
+  }, [onRequestHistory, run.runId]);
+  const historyAutoAttemptRef = useRef('');
+  useEffect(() => {
+    if (activeTab === 'overview' || localReader || !hasOlder) {
+      historyAutoAttemptRef.current = '';
+      return;
+    }
+    const key = `${run.runId}:${activeTab}`;
+    if (onRequestHistory && historyAutoAttemptRef.current !== key) {
+      historyAutoAttemptRef.current = key;
+      void requestHistory();
+    }
+  }, [activeTab, localReader, run.runId, hasOlder, onRequestHistory, requestHistory]);
   const [boardFilter, setBoardFilter] =
     useState<BoardFilterState>(DEFAULT_BOARD_FILTER);
   const [panelWidth, setPanelWidth] = useState<number>(() =>
-    isEmbedded ? DEFAULT_SIDE_WIDTH : readInitialSideWidth(),
+    isEmbedded ? DEFAULT_SIDE_WIDTH : readInitialSideWidth(run.projectId),
   );
   const [isDragging, setIsDragging] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
@@ -95,6 +139,23 @@ export function SwarmSidePanel({
       : false,
   );
 
+  const previousBoardFilterRef = useRef<BoardFilterState | null>(null);
+  const previousBoardViewRef = useRef<SwarmBoardViewState | undefined>(undefined);
+  const [boardSource, setBoardSource] = useState<'graph' | 'overview' | 'members' | null>(null);
+  const boardViewsRef = useRef(new Map<string, SwarmBoardViewState>());
+  const rememberBoardView = useCallback((view: SwarmBoardViewState) => {
+    boardViewsRef.current.set(run.runId, view);
+  }, [run.runId]);
+  const graphViewsRef = useRef(new Map<string, SwarmGraphViewState>());
+  const rememberGraphView = useCallback((view: SwarmGraphViewState) => {
+    graphViewsRef.current.set(run.runId, view);
+  }, [run.runId]);
+  const openFrom = useCallback((source: 'graph' | 'overview' | 'members') => {
+    previousBoardFilterRef.current = boardFilter;
+    previousBoardViewRef.current = boardViewsRef.current.get(run.runId);
+    setInternalFocusSeq(null);
+    setBoardSource(source);
+  }, [boardFilter, run.runId]);
   const prevRunIdRef = useRef<string>(run.runId);
   const lastFocusNonceRef = useRef<number>(0);
   const lastTabNonceRef = useRef<number>(0);
@@ -102,21 +163,35 @@ export function SwarmSidePanel({
   useEffect(() => {
     if (prevRunIdRef.current !== run.runId) {
       prevRunIdRef.current = run.runId;
+      previousBoardViewRef.current = undefined;
+      setInternalFocusSeq(null);
+      setExpandedGraph(false);
       setBoardFilter(DEFAULT_BOARD_FILTER);
+      setBoardSource(null);
+      setHistoryError(null);
+      setHistoryLoading(false);
+      previousBoardFilterRef.current = null;
       setActiveTab('overview');
     }
   }, [run.runId]);
 
   useEffect(() => {
+    if (!isEmbedded) setPanelWidth(readInitialSideWidth(run.projectId));
+  }, [isEmbedded, run.projectId]);
+
+  useEffect(() => {
     if (!focusSeq || focusSeq.nonce === lastFocusNonceRef.current) return;
     lastFocusNonceRef.current = focusSeq.nonce;
-    setBoardFilter(DEFAULT_BOARD_FILTER);
+    setInternalFocusSeq(focusSeq);
+    setBoardSource(null);
     setActiveTab('board');
   }, [focusSeq]);
 
   useEffect(() => {
     if (!requestedTab || requestedTab.nonce === lastTabNonceRef.current) return;
     lastTabNonceRef.current = requestedTab.nonce;
+    setBoardSource(null);
+    setInternalFocusSeq(null);
     setActiveTab(requestedTab.tab);
   }, [requestedTab]);
 
@@ -165,7 +240,7 @@ export function SwarmSidePanel({
           maxAllowed,
           Math.max(MIN_SIDE_WIDTH, Math.round(startW + delta)),
         );
-        safeStorage.setItem(SIDE_WIDTH_STORAGE_KEY, String(finalW));
+        safeStorage.setItem(`${SIDE_WIDTH_STORAGE_KEY}.${run.projectId}`, String(finalW));
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
       };
@@ -173,7 +248,7 @@ export function SwarmSidePanel({
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
     },
-    [isEmbedded, panelWidth],
+    [isEmbedded, panelWidth, run.projectId],
   );
 
   const boardCount = useMemo(
@@ -229,23 +304,82 @@ export function SwarmSidePanel({
     };
   }, [run.status, workingCount]);
 
-  const handleOpenThreadInBoard = useCallback((group: DerivedThreadGroup) => {
+  const taskBySeq = useMemo(() => resolvePostTaskIds(posts), [posts]);
+
+  const openThread = useCallback((source: 'graph' | 'overview', group: DerivedThreadGroup, cutoffSeq?: number) => {
+    openFrom(source);
+    const planAtFrame = cutoffSeq === undefined ? run.swarmPlan : resolvePlanSnapshot(posts, cutoffSeq);
+    const planGroup = planAtFrame?.groups.find((g) => g.id === group.id);
+    const merged = planAtFrame?.groups.filter((item) => item.mergedInto === group.id) ?? [];
+    const taskIds = [group.id, ...(planGroup?.children ?? []).map((child) => child.id),
+      ...merged.flatMap((item) => [item.id, ...(item.children ?? []).map((child) => child.id)])];
+    const relatedRoles = [...new Set([...group.ownerRoleIds,
+      ...(planGroup?.children ?? []).flatMap((child) => child.ownerRoleIds),
+      ...merged.flatMap((item) => [...item.ownerRoleIds, ...(item.children ?? []).flatMap((child) => child.ownerRoleIds)])])];
+    const hasTaskRecords = !relatedRoles.length || (hasOlder && !!planGroup) ||
+      posts.some((post) => (cutoffSeq === undefined || post.seq <= cutoffSeq)
+      && taskBySeq.has(post.seq) && taskIds.includes(taskBySeq.get(post.seq)!));
     setBoardFilter({
       query: '',
-      roleIds: group.ownerRoleIds,
-      label: group.filterLabel ?? `工作组：${group.title}`,
+      roleIds: hasTaskRecords ? [] : relatedRoles,
+      taskIds: hasTaskRecords ? taskIds : undefined,
+      fallbackRoleIds: hasTaskRecords ? relatedRoles : undefined,
+      cutoffSeq,
+      label: hasTaskRecords ? `工作组：${group.title}` : `相关成员（非任务精确关联）：${group.title}`,
       status: 'all',
     });
     setActiveTab('board');
-  }, []);
+  }, [openFrom, hasOlder, posts, taskBySeq, run.swarmPlan]);
+
+  const handleOpenThreadInBoard = useCallback((group: DerivedThreadGroup, cutoffSeq?: number) =>
+    openThread('graph', group, cutoffSeq), [openThread]);
+  const handleOpenOverviewThread = useCallback((group: DerivedThreadGroup) =>
+    openThread('overview', group), [openThread]);
+
+  const handleOpenPairInBoard = useCallback((pair: [string, string], cutoffSeq?: number) => {
+    previousBoardFilterRef.current = boardFilter;
+    previousBoardViewRef.current = boardViewsRef.current.get(run.runId);
+    setBoardSource('graph');
+    setBoardFilter({ query: '', roleIds: [], pair, cutoffSeq,
+      label: `${pair[0]} ↔ ${pair[1]}`, status: 'all' });
+    setActiveTab('board');
+  }, [boardFilter, run.runId]);
+
+  const handleOpenOverviewPost = useCallback((seq: number) => {
+    openFrom('overview');
+    setInternalFocusSeq({ seq, nonce: Date.now() });
+    setActiveTab('board');
+  }, [openFrom]);
+
+  const handleOpenGraphPost = useCallback((seq: number) => {
+    previousBoardFilterRef.current = boardFilter;
+    previousBoardViewRef.current = boardViewsRef.current.get(run.runId);
+    setBoardSource('graph');
+    setBoardFilter(DEFAULT_BOARD_FILTER);
+    setInternalFocusSeq({ seq, nonce: Date.now() });
+    setActiveTab('board');
+  }, [boardFilter, run.runId]);
+
+  const handleReturnToGraph = useCallback(() => {
+    if (previousBoardFilterRef.current) setBoardFilter(previousBoardFilterRef.current);
+    previousBoardFilterRef.current = null;
+    if (previousBoardViewRef.current) boardViewsRef.current.set(run.runId, previousBoardViewRef.current);
+    else boardViewsRef.current.delete(run.runId);
+    previousBoardViewRef.current = undefined;
+    setBoardSource(null);
+    setInternalFocusSeq(null);
+    setActiveTab(boardSource ?? 'graph');
+  }, [run.runId, boardSource]);
 
   const handleOpenAllBoard = useCallback(() => {
+    openFrom('overview');
     setBoardFilter(DEFAULT_BOARD_FILTER);
     setActiveTab('board');
-  }, []);
+  }, [openFrom]);
 
   const handleFilterBoardByRole = useCallback(
     (roleId: string, label: string) => {
+      openFrom('members');
       setBoardFilter({
         query: '',
         roleIds: [roleId],
@@ -254,12 +388,48 @@ export function SwarmSidePanel({
       });
       setActiveTab('board');
     },
-    [],
+    [openFrom],
   );
+
+  const handleTrackRole = useCallback((roleId: string, label: string) => {
+    handleFilterBoardByRole(roleId, label);
+    const previous = boardViewsRef.current.get(run.runId);
+    boardViewsRef.current.set(run.runId, { scrollTop: 0, follow: true, seenSeq: previous?.seenSeq ?? 0 });
+  }, [handleFilterBoardByRole, run.runId]);
+
+  useEffect(() => {
+    if (!boardSource || activeTab !== 'board') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey && event.key === 'ArrowLeft' && !event.isComposing && !document.querySelector('dialog[open]')) {
+        event.preventDefault();
+        event.stopPropagation();
+        handleReturnToGraph();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [boardSource, activeTab, handleReturnToGraph]);
+
+  const chooseTab = (tab: SwarmTabId) => {
+    if (activeTab === tab) return;
+    if (boardSource) handleReturnToGraph();
+    setInternalFocusSeq(null);
+    setExpandedGraph(false);
+    setActiveTab(tab);
+  };
+  const fullCanvas = activeTab === 'graph' && expandedGraph;
+  useEffect(() => {
+    if (!fullCanvas) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.stopPropagation(); setExpandedGraph(false); }
+    };
+    window.addEventListener('keydown', escape, true);
+    return () => window.removeEventListener('keydown', escape, true);
+  }, [fullCanvas]);
 
   const tabs: Array<{ id: SwarmTabId; label: string; count?: number }> = [
     { id: 'overview', label: '总览' },
-    { id: 'board', label: '看板', count: boardCount },
+    { id: 'board', label: '看板', count: hasOlder ? undefined : boardCount },
     {
       id: 'members',
       label: '成员',
@@ -279,7 +449,8 @@ export function SwarmSidePanel({
     e.preventDefault();
     const dir = e.key === 'ArrowRight' ? 1 : -1;
     const nextIdx = (idx + dir + tabs.length) % tabs.length;
-    setActiveTab(tabs[nextIdx].id);
+    chooseTab(tabs[nextIdx].id);
+    e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role=tab]')[nextIdx]?.focus();
   };
 
   const asideBody = (
@@ -287,7 +458,8 @@ export function SwarmSidePanel({
       data-testid="swarm-overview-panel"
       aria-label="协作编排侧边栏"
       style={{
-        width: isEmbedded
+        ...(fullCanvas ? { position: 'fixed', inset: 0, height: '100%', zIndex: 50 } : {}),
+        width: isEmbedded || fullCanvas
           ? '100%'
           : isNarrowViewport
             ? 'min(440px, 92vw)'
@@ -302,12 +474,26 @@ export function SwarmSidePanel({
       }`}
     >
       {/* Left Edge Resize Handle (Desktop Docked Only) */}
-      {!isEmbedded && !isNarrowViewport && (
+      {!isEmbedded && !isNarrowViewport && !fullCanvas && (
         <div
           role="separator"
           aria-orientation="vertical"
           aria-label="调整侧边栏宽度"
+          tabIndex={0} aria-valuenow={panelWidth} aria-valuemin={MIN_SIDE_WIDTH} aria-valuemax={MAX_SIDE_WIDTH}
+          onKeyDown={e => {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home') return;
+            e.preventDefault();
+            const width = e.key === 'Home' ? DEFAULT_SIDE_WIDTH : Math.max(MIN_SIDE_WIDTH,
+              Math.min(MAX_SIDE_WIDTH, window.innerWidth - 520, panelWidth + (e.key === 'ArrowLeft' ? 20 : -20)));
+            setPanelWidth(width);
+            safeStorage.setItem(`${SIDE_WIDTH_STORAGE_KEY}.${run.projectId}`, String(width));
+          }}
           onMouseDown={handleResizeStart}
+          onDoubleClick={() => {
+            setPanelWidth(DEFAULT_SIDE_WIDTH);
+            safeStorage.setItem(`${SIDE_WIDTH_STORAGE_KEY}.${run.projectId}`, String(DEFAULT_SIDE_WIDTH));
+          }}
+          title="拖动调整宽度，双击复位"
           className="group absolute bottom-0 left-0 top-0 z-20 w-[5px] -translate-x-[2px] cursor-col-resize"
         >
           <span
@@ -396,7 +582,8 @@ export function SwarmSidePanel({
               role="tab"
               aria-selected={active}
               data-testid={`swarm-tab-${tab.id}`}
-              onClick={() => setActiveTab(tab.id)}
+              tabIndex={active ? 0 : -1}
+              onClick={() => chooseTab(tab.id)}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
               className="relative flex items-center gap-1.5 pb-2.5 pt-1.5 text-[12.5px] transition-colors"
               style={{
@@ -432,36 +619,64 @@ export function SwarmSidePanel({
         })}
       </div>
 
+      {activeTab === 'overview' && hasOlder && <div className="flex flex-wrap items-center gap-2 px-4 pt-2 text-xs">
+        <span>当前展示最近记录；任务树和待确认事项以当前会话数据为准。</span>
+        {onRequestHistory && <button type="button" disabled={historyLoading} onClick={() => void requestHistory()}>
+          {historyLoading ? '正在加载…' : '加载完整记录与成果'}
+        </button>}
+        {historyError && <span role="alert">加载失败：{historyError}</span>}
+      </div>}
+      {activeTab === 'graph' && <div className="flex justify-end px-4 pt-2">
+        <button type="button" className="rounded-lg px-2 py-1 text-xs" aria-pressed={fullCanvas}
+          onClick={() => setExpandedGraph(open => !open)}>{fullCanvas ? '还原侧栏 · Esc' : '放大画布'}</button>
+      </div>}
       {/* Tab Panel Body */}
-      {activeTab === 'overview' ? (
+      {activeTab !== 'overview' && !localReader && hasOlder ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-xs" role="status">
+          <p>{historyLoading ? '正在加载完整记录…' : historyError ? `加载失败：${historyError}` : '需要完整记录才能查看此视图。'}</p>
+          {!historyLoading && onRequestHistory && <button type="button" onClick={() => void requestHistory()}>重试加载</button>}
+        </div>
+      ) : activeTab === 'overview' ? (
         <SwarmOverviewTab
+          key={run.runId}
           runDetail={runDetail}
           roles={roles}
           providers={providers}
           flightEvents={flightEvents}
           theme={theme}
           reducedMotion={reducedMotion}
-          onOpenThreadInBoard={handleOpenThreadInBoard}
+          onOpenThreadInBoard={handleOpenOverviewThread}
           onOpenAllBoard={handleOpenAllBoard}
+          onOpenPostInBoard={handleOpenOverviewPost}
           onSelectSeq={onSelectSeq}
           onMentionRole={onMentionRole}
           onRetryMember={onRetryMember}
+          onEditPlan={onEditPlan}
         />
       ) : activeTab === 'board' ? (
         <SwarmBoardTab
+          key={run.runId}
+          initialView={boardViewsRef.current.get(run.runId)}
+          onViewChange={rememberBoardView}
           isEmbedded={isEmbedded}
           runDetail={runDetail}
           roles={roles}
           userAvatarUrl={userAvatarUrl}
-          focusSeq={focusSeq}
+          focusSeq={internalFocusSeq}
+          onExitReader={() => setInternalFocusSeq(null)}
+          onNeedHistory={hasOlder ? requestHistory : undefined}
+          returnLabel={tabs.find(tab => tab.id === boardSource)?.label}
           theme={theme}
           reducedMotion={reducedMotion}
           filter={boardFilter}
           onFilterChange={setBoardFilter}
+          onReturnToGraph={boardSource ? handleReturnToGraph : undefined}
+          onExportMarkdown={onExportMarkdown}
           onSelectSeq={onSelectSeq}
         />
       ) : activeTab === 'members' ? (
         <SwarmMembersTab
+          key={run.runId}
           runDetail={runDetail}
           roles={roles}
           providers={providers}
@@ -469,12 +684,16 @@ export function SwarmSidePanel({
           theme={theme}
           reducedMotion={reducedMotion}
           onFilterBoardByRole={handleFilterBoardByRole}
+          onTrackRole={handleTrackRole}
           onSelectSeq={onSelectSeq}
           onMentionRole={onMentionRole}
           onRetryMember={onRetryMember}
         />
       ) : (
         <SwarmGraphTab
+          key={run.runId}
+          initialView={graphViewsRef.current.get(run.runId)}
+          onViewChange={rememberGraphView}
           runDetail={runDetail}
           roles={roles}
           flightEvents={flightEvents}
@@ -482,6 +701,8 @@ export function SwarmSidePanel({
           theme={theme}
           reducedMotion={reducedMotion}
           onOpenThreadInBoard={handleOpenThreadInBoard}
+          onOpenPairInBoard={handleOpenPairInBoard}
+          onOpenPostInBoard={handleOpenGraphPost}
           onSelectSeq={onSelectSeq}
         />
       )}

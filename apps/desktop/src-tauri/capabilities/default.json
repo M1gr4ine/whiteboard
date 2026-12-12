@@ -9,6 +9,7 @@
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
+    "allow-export-plan",
     "allow-set-hud-mode",
     "allow-start-hud-drag",
     "allow-get-close-to-tray",

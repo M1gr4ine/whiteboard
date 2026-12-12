@@ -36,7 +36,7 @@ import type {
   ListModelsResponse,
   ListRunFilesResponse,
   RetryRunMemberResponse,
-  RunDetail,
+  RunDetail, RunPage, RunPageOptions, SwarmPlanEdit,
   UpdateRoleProfileRequest,
   UpdateRoleProfileResponse,
   UpdateRunRequest,
@@ -253,9 +253,23 @@ export const whiteboardApi = {
     return requestJson<HealthResponse>('/api/health');
   },
 
-  getBootstrap(runId?: string | null): Promise<BootstrapResponse> {
-    const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
-    return requestJson<BootstrapResponse>(`/api/bootstrap${query}`);
+  getBootstrap(runId?: string | null, paged = false): Promise<BootstrapResponse> {
+    const query = new URLSearchParams();
+    if (runId) query.set('runId', runId);
+    if (paged) query.set('paged', '1');
+    return requestJson<BootstrapResponse>('/api/bootstrap' + (query.size ? '?' + query : ''));
+  },
+
+  getRunPage(runId: string, options: RunPageOptions & { all?: boolean } = {}): Promise<RunPage> {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(options)) if (value !== undefined) query.set(key, String(value));
+    return requestJson<RunPage>('/api/runs/' + encodeURIComponent(runId) + '/page?' + query);
+  },
+
+  editPlan(runId: string, edit: SwarmPlanEdit): Promise<BoardPostResponse> {
+    return requestJson<BoardPostResponse>('/api/runs/' + encodeURIComponent(runId) + '/plan', {
+      method: 'POST', body: JSON.stringify({ ...edit, callId: makeCallId('plan') }),
+    });
   },
 
   listRuns(project?: string): Promise<BoardListRunsResponse> {

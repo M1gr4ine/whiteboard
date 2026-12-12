@@ -11,7 +11,7 @@ import type {
   LiveActivitySseEvent,
   MemberLiveActivity,
   RetryRunMemberResponse,
-  RunDetail,
+  RunDetail, RunPage, RunPageOptions, SwarmPlanEdit,
   UpdateRunRequest,
   UpdateRunResponse,
 } from '@whiteboard/protocol';
@@ -72,9 +72,9 @@ export interface BoardDataTransport {
   readonly mode: 'http' | 'mcp-app';
   readonly canSwitchRuns: boolean;
 
-  getBootstrap(
-    runId?: string | null,
-  ): Promise<BootstrapResponse & { boundRunId?: string | null }>;
+  getBootstrap(runId?: string | null, paged?: boolean): Promise<BootstrapResponse & { boundRunId?: string | null }>;
+  getRunPage?(runId: string, options?: RunPageOptions & { all?: boolean }): Promise<RunPage>;
+  editPlan?(runId: string, edit: SwarmPlanEdit): Promise<BoardPostResponse>;
   getRunDetail(runId: string): Promise<RunDetail>;
   subscribeDeltas(handlers: DeltaSubscriptionHandlers): () => void;
 
@@ -267,11 +267,12 @@ export class HttpSseTransport implements BoardDataTransport {
     this.timerHost = options?.timerHost ?? null;
   }
 
-  getBootstrap(
-    runId?: string | null,
-  ): Promise<BootstrapResponse & { boundRunId?: string | null }> {
-    return whiteboardApi.getBootstrap(runId);
+  getBootstrap(runId?: string | null, paged = false) {
+    return whiteboardApi.getBootstrap(runId, paged);
   }
+
+  getRunPage = whiteboardApi.getRunPage;
+  editPlan = whiteboardApi.editPlan;
 
   getRunDetail(runId: string): Promise<RunDetail> {
     return whiteboardApi.getRunDetail(runId);
@@ -932,6 +933,8 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
       | 'changes'
       | 'answerCard'
       | 'postNote'
+      | 'runPage'
+      | 'editPlan'
       | 'pauseRun'
       | 'recoverRun'
       | 'retryMember'
@@ -1014,6 +1017,7 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
     if (
       action !== 'bootstrap' &&
       action !== 'changes' &&
+      action !== 'runPage' &&
       action !== 'attachment'
     ) {
       this.wakePoll?.();
@@ -1022,15 +1026,24 @@ export class McpAppPostMessageTransport implements BoardDataTransport {
     return body as T;
   }
 
+  getRunPage(runId: string, options: RunPageOptions & { all?: boolean } = {}) {
+    return this.requestUiAction<RunPage>('runPage', { runId, ...options });
+  }
+
+  editPlan(runId: string, edit: SwarmPlanEdit) {
+    return this.requestUiAction<BoardPostResponse>('editPlan', { runId, ...edit, callId: makeCallId('plan') });
+  }
+
   async getBootstrap(
     runId?: string | null,
+    paged = false,
   ): Promise<BootstrapResponse & { boundRunId?: string | null }> {
     const panel = this.bindingState.panel;
     const effectiveRunId = panel?.runId ?? (runId || undefined);
     // Never pass `{ runId: null }` — whiteboard_ui_request validates `payload.runId === panel.runId` when defined.
     const raw = await this.requestUiAction<Record<string, unknown>>(
       'bootstrap',
-      effectiveRunId ? { runId: effectiveRunId } : {},
+      effectiveRunId ? { runId: effectiveRunId, ...(paged ? { paged: true } : {}) } : {},
     );
     const normalized = normalizeBootstrapPayload(raw, effectiveRunId ?? null);
     if (typeof normalized.revision === 'number') {

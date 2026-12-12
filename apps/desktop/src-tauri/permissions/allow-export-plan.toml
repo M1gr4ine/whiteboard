@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-export-plan"
+description = "Export a new Markdown file to app-local Plans from the active sidecar main window."
+commands.allow = ["export_plan"]

@@ -1,11 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { Check, Loader2 } from 'lucide-react';
 import type { BoardDecisionSpec, ClientKind } from '@whiteboard/protocol';
 import { ChatAvatar } from './chatUtils';
+import { clearDecisionDraft, getDecisionDraft, setDecisionDraft } from './ephemeralState';
 
 export interface InlineDecisionCardProps {
   seq: number;
+  runId?: string;
   decision: BoardDecisionSpec;
   speakerName: string;
   authorClient: ClientKind | string;
@@ -13,6 +15,7 @@ export interface InlineDecisionCardProps {
   timeLabel?: string;
   isLight: boolean;
   reducedMotion: boolean;
+  onOpenInBoard?: (seq: number) => void;
   onAnswerDecision: (
     seq: number,
     selectedOptionIds: string[],
@@ -22,6 +25,7 @@ export interface InlineDecisionCardProps {
 
 export function InlineDecisionCard({
   seq,
+  runId,
   decision,
   speakerName,
   authorClient,
@@ -29,13 +33,17 @@ export function InlineDecisionCard({
   timeLabel,
   isLight,
   reducedMotion,
+  onOpenInBoard,
   onAnswerDecision,
 }: InlineDecisionCardProps) {
+  const draftKey = runId ? `${runId}:${seq}` : null;
   const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    const cached = draftKey && getDecisionDraft(draftKey);
+    if (cached) return cached.selectedIds.filter((id) => decision.options.some((option) => option.id === id));
     const rec = decision.options.find((o) => o.recommended);
     return decision.multiSelect && rec ? [rec.id] : [];
   });
-  const [freeform, setFreeform] = useState('');
+  const [freeform, setFreeform] = useState(() => (draftKey && getDecisionDraft(draftKey)?.freeform) || '');
   const [inputFocused, setInputFocused] = useState(false);
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
   const [rippleState, setRippleState] = useState<{
@@ -44,6 +52,7 @@ export function InlineDecisionCard({
   } | null>(null);
 
   const resolution = decision.resolution;
+  useEffect(() => { if (draftKey && resolution) clearDecisionDraft(draftKey); }, [draftKey, resolution]);
   const isResolved = Boolean(resolution);
   const chosenSet = new Set(resolution?.selectedOptionIds ?? []);
   const allowsFreeformOnly =
@@ -87,11 +96,13 @@ export function InlineDecisionCard({
   const handleOptionClick = (optionId: string) => {
     if (isResolved || submittingKey) return;
     if (decision.multiSelect) {
-      setSelectedIds((prev) =>
-        prev.includes(optionId)
+      setSelectedIds((prev) => {
+        const next = prev.includes(optionId)
           ? prev.filter((id) => id !== optionId)
-          : [...prev, optionId],
-      );
+          : [...prev, optionId];
+        if (draftKey) setDecisionDraft(draftKey, { selectedIds: next, freeform });
+        return next;
+      });
     } else {
       void submitAnswer([optionId], optionId);
     }
@@ -160,18 +171,24 @@ export function InlineDecisionCard({
 
       {/* Question & short context */}
       <h4
-        className="mt-3 text-[14.5px] font-medium leading-snug"
+        className={`mt-3 break-words text-[14.5px] font-medium leading-snug ${onOpenInBoard ? "line-clamp-3" : ""}`}
         style={{ color: 'var(--md-sys-color-on-surface)' }}
       >
         {decision.question}
       </h4>
       {decision.whyAsking ? (
         <p
-          className="mt-1 text-[13px] leading-relaxed"
+          className={`mt-1 break-words text-[13px] leading-relaxed ${onOpenInBoard ? "line-clamp-2" : ""}`}
           style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
         >
           {decision.whyAsking}
         </p>
+      ) : null}
+
+      {onOpenInBoard ? (
+        <button type="button" onClick={() => onOpenInBoard(seq)} className="m3-interactive mt-2 rounded px-1 text-[12px] font-medium" style={{ color: 'var(--md-sys-color-primary)' }}>
+          查看完整方案 #{seq}
+        </button>
       ) : null}
 
       {/* Selectable option rows — unchosen options fold cleanly once resolved */}
@@ -266,7 +283,7 @@ export function InlineDecisionCard({
 
                     {opt.description ? (
                       <p
-                        className="mt-0.5 text-[12.5px] leading-snug"
+                        className={`mt-0.5 break-words text-[12.5px] leading-snug ${onOpenInBoard ? "line-clamp-2" : ""}`}
                         style={{
                           color: 'var(--md-sys-color-on-surface-variant)',
                         }}
@@ -325,7 +342,7 @@ export function InlineDecisionCard({
             <input
               type="text"
               value={freeform}
-              onChange={(e) => setFreeform(e.target.value)}
+              onChange={(e) => { const next = e.target.value; setFreeform(next); if (draftKey) setDecisionDraft(draftKey, { selectedIds, freeform: next }); }}
               onFocus={() => setInputFocused(true)}
               onBlur={() => setInputFocused(false)}
               onKeyDown={(e) => {
@@ -339,6 +356,7 @@ export function InlineDecisionCard({
                 }
               }}
               placeholder={freeformPlaceholder}
+              aria-label="补充说明或回复"
               className="wb-plain-input flex-1 rounded-[12px] px-3 py-2 text-[13px] outline-none focus:outline-none focus-visible:outline-none"
               style={{
                 backgroundColor: 'var(--md-sys-color-surface-container-lowest)',

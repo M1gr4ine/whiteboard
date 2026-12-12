@@ -78,6 +78,9 @@ CREATE TABLE IF NOT EXISTS board_posts (
     body TEXT NOT NULL,
     mentions_json TEXT NOT NULL,
     explicit_mentions INTEGER NOT NULL DEFAULT 0,
+    task_id TEXT,
+    plan_snapshot_json TEXT,
+    withdrawn_roles_json TEXT,
     kind TEXT NOT NULL DEFAULT 'deliverable',
     status_tag TEXT,
     decision_json TEXT,
@@ -234,7 +237,8 @@ CREATE INDEX IF NOT EXISTS idx_posts_barrier ON board_posts(run_id,stage_epoch,s
 CREATE INDEX IF NOT EXISTS idx_posts_run_kind_epoch ON board_posts(run_id, kind, stage_epoch);
 `;
 
-const SCHEMA_USER_VERSION = 5;
+const SCHEMA_USER_VERSION = 6;
+const taskIndex = 'CREATE INDEX IF NOT EXISTS idx_posts_task ON board_posts(run_id, task_id, author_role, seq) WHERE task_id IS NOT NULL';
 
 const LEGACY_TECH_LEAD_RESPONSIBILITIES = [
   '需求定界、源码摸底、模块与协议架构设计、统筹各阶段节奏与最终交付把关',
@@ -274,6 +278,17 @@ export function initDatabase(dbPath: string): DatabaseSync {
       db.exec('COMMIT');
       return db;
     }
+    // v5 already owns the complete catalog. Do not reapply older built-in migrations.
+    if (currentVersion === 5) {
+      const columns = new Set(db.prepare('PRAGMA table_info(board_posts)').all().map(c => c.name));
+      if (!columns.has('task_id')) db.exec('ALTER TABLE board_posts ADD COLUMN task_id TEXT');
+      if (!columns.has('plan_snapshot_json')) db.exec('ALTER TABLE board_posts ADD COLUMN plan_snapshot_json TEXT');
+      if (!columns.has('withdrawn_roles_json')) db.exec('ALTER TABLE board_posts ADD COLUMN withdrawn_roles_json TEXT');
+      db.exec(taskIndex);
+      db.exec(`PRAGMA user_version = ${SCHEMA_USER_VERSION}`);
+      db.exec('COMMIT');
+      return db;
+    }
     const existing = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'board_*' LIMIT 1").get();
     db.exec(SCHEMA_DDL);
 
@@ -309,6 +324,9 @@ export function initDatabase(dbPath: string): DatabaseSync {
           "template_role_id TEXT"
         ],
         "board_posts": [
+          "task_id TEXT",
+          "plan_snapshot_json TEXT",
+          "withdrawn_roles_json TEXT",
           "explicit_mentions INTEGER NOT NULL DEFAULT 0",
           "summary TEXT"
         ],
@@ -522,6 +540,7 @@ export function initDatabase(dbPath: string): DatabaseSync {
       }
     }
 
+    db.exec(taskIndex);
     db.exec(`PRAGMA user_version = ${SCHEMA_USER_VERSION}`);
     db.exec('COMMIT');
   } catch (err) {

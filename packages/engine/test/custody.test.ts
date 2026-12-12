@@ -341,7 +341,7 @@ test('user_version=3 migration narrows legacy tech-lead responsibilities while p
     assert.equal(migrated.store.getRoleProfile('tech-lead')?.responsibilities, expected);
     assert.equal(
       Number((migrated.store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version),
-      5,
+      6,
     );
 
     // 2) Legacy user_version=2 DB with user-customized tech-lead wording is preserved untouched

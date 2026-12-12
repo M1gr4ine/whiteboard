@@ -1,3 +1,5 @@
+import type { SwarmPlanEdit } from '@whiteboard/protocol';
+import { historyWindow } from './history.js';
 import fs from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http, {
@@ -839,7 +841,8 @@ export function createHttpServer(
         // GET /api/bootstrap (atomic snapshot + revision watermark in 1 SQLite read tx)
         if (method === 'GET' && pathname === '/api/bootstrap') {
           const requestedRunId = url.searchParams.get('runId') ?? undefined;
-          const snap = engine.getSnapshotWithRevision(requestedRunId);
+          const snap = url.searchParams.get('paged') === '1'
+            ? engine.getPagedBootstrap(requestedRunId) : engine.getSnapshotWithRevision(requestedRunId);
           const payload: BootstrapResponse = {
             revision: snap.revision,
             workflows: snap.workflows,
@@ -848,7 +851,8 @@ export function createHttpServer(
             offeredProjects: snap.offeredProjects,
             dispatcher: snap.dispatcher,
             runs: snap.runs,
-            activeRunDetail: snap.activeRunDetail,
+            activeRunDetail: 'activeRunDetail' in snap ? snap.activeRunDetail : null,
+            ...('activeRunPage' in snap ? { activeRunPage: snap.activeRunPage } : {}),
             projection: snap.projection,
             standaloneSessions: snap.standaloneSessions,
             liveActivities: options.liveActivity?.listSnapshot() ?? [],
@@ -1175,7 +1179,23 @@ export function createHttpServer(
           return;
         }
 
-        // GET /api/runs/:runId
+        const historyMatch = pathname.match(/^\/api\/runs\/([^/]+)\/page$/);
+        if (method === 'GET' && historyMatch) {
+          const number = (name: string) => url.searchParams.has(name) ? Number(url.searchParams.get(name)) : undefined;
+          sendJson(req, res, 200, historyWindow(engine, decodeURIComponent(historyMatch[1]), {
+            beforeSeq: number('beforeSeq'), aroundSeq: number('aroundSeq'), limit: number('limit'),
+            all: url.searchParams.get('all') === 'true',
+          }));
+          return;
+        }
+        const planMatch = pathname.match(/^\/api\/runs\/([^/]+)\/plan$/);
+        if (method === 'POST' && planMatch) {
+          const body = await readJsonBody(req);
+          resolveHttpCaller(req, body);
+          sendJson(req, res, 200, engine.editSwarmPlan(decodeURIComponent(planMatch[1]), body as unknown as SwarmPlanEdit,
+            resolveCallId(req, body) ?? ''));
+          return;
+        }
         const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
         if (runDetailMatch && method === 'PATCH') {
           const runId = decodeURIComponent(runDetailMatch[1]);

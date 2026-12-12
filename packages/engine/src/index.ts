@@ -1,3 +1,4 @@
+export { parsePlan } from './swarm-plan.js';
 export {
   BoardEngine,
   BoardEngineError,

@@ -16,8 +16,11 @@ import {
   type ProviderCapability,
   type RoleProfile,
   type RunDetail,
+  type SwarmPlanEdit,
 } from '@whiteboard/protocol';
 import { AgentBotAvatar } from '../../hud-bots';
+import { SwarmPlanEditor } from './SwarmPlanEditor';
+import { AttachmentGallery, isImageAttachment } from '../chat/AttachmentGallery';
 import {
   getMemberModelLabel,
   getRoleDisplayName,
@@ -52,9 +55,11 @@ export interface SwarmOverviewTabProps {
   reducedMotion: boolean;
   onOpenThreadInBoard: (group: DerivedThreadGroup) => void;
   onOpenAllBoard: () => void;
+  onOpenPostInBoard?: (seq: number) => void;
   onSelectSeq?: (seq: number) => void;
   onMentionRole?: (roleId: string) => void;
   onRetryMember?: (roleId: string) => void;
+  onEditPlan?: (edit: SwarmPlanEdit) => Promise<void>;
 }
 
 export function SwarmOverviewTab({
@@ -66,9 +71,11 @@ export function SwarmOverviewTab({
   reducedMotion,
   onOpenThreadInBoard,
   onOpenAllBoard,
+  onOpenPostInBoard,
   onSelectSeq,
   onMentionRole,
   onRetryMember,
+  onEditPlan,
 }: SwarmOverviewTabProps) {
   const isLight = theme === 'light';
   const { run, preset, members, posts } = runDetail;
@@ -76,6 +83,10 @@ export function SwarmOverviewTab({
   const isCapabilityRun = isCapabilityWorkflow(preset);
 
   const [goalExpanded, setGoalExpanded] = useState(false);
+  const [showCompleted, setShowCompleted] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareA, setCompareA] = useState('');
+  const [compareB, setCompareB] = useState('');
   const [tasksExpanded, setTasksExpanded] = useState(false);
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
 
@@ -114,7 +125,8 @@ export function SwarmOverviewTab({
         p.supersededBySeq === null &&
         (p.status === 'active' || p.status === 'edited')
       ) {
-        map.set(p.authorRole, p);
+        const previous = map.get(p.authorRole);
+        if (!previous || p.seq > previous.seq) map.set(p.authorRole, p);
       }
     }
     return map;
@@ -126,7 +138,7 @@ export function SwarmOverviewTab({
   );
 
   const doneThreadCount = useMemo(
-    () => threads.filter((t) => t.status === 'done').length,
+    () => threads.filter((t) => t.source !== 'member' && t.status === 'done').length,
     [threads],
   );
 
@@ -228,8 +240,15 @@ export function SwarmOverviewTab({
     Boolean(specText) && specText.trim() !== goalHeadline.trim();
   const isGoalExpandable = specText.length > 90 || specText.includes('\n');
 
+  const images = posts.flatMap((post) => (post.status === 'active' || post.status === 'edited') && !post.isDeadChain
+    ? post.attachments.filter(isImageAttachment).map((attachment) => ({ seq: post.seq, attachment, key: `${post.seq}:${attachment.id}` }))
+    : []);
+
+  const plannedThreads = threads.filter((thread) => thread.source !== 'member');
+  const blockedMembers = members.filter((member) =>
+    Boolean(member.statusReason?.trim()) || latestPostByRole.get(member.roleId)?.statusTag === 'blocked');
   const allDone =
-    (threads.length > 0 && doneThreadCount === threads.length) ||
+    (plannedThreads.length > 0 && doneThreadCount === plannedThreads.length) ||
     run.status === 'completed';
 
   return (
@@ -255,7 +274,8 @@ export function SwarmOverviewTab({
           目标
         </div>
         <div
-          className="mt-1 text-[14px] font-semibold leading-snug"
+          className="mt-1 truncate text-[14px] font-semibold leading-snug focus:whitespace-normal focus:break-words"
+          title={goalHeadline} tabIndex={0}
           style={{ color: 'var(--md-sys-color-on-surface)' }}
         >
           {goalHeadline}
@@ -286,6 +306,51 @@ export function SwarmOverviewTab({
           </div>
         )}
       </div>
+
+      {(runDetail.activeDecisions.length > 0 || threads.some((group) => group.status === 'blocked') || blockedMembers.length > 0) &&
+        <section className="space-y-2 rounded-xl border p-3 text-xs" style={{ borderColor: 'var(--md-sys-color-error)' }}>
+          <strong>需要关注</strong>
+          {runDetail.activeDecisions.map((decision) => <button type="button" key={decision.decisionId}
+            className="block w-full text-left" onClick={() => onOpenPostInBoard?.(decision.seq)}>
+            待确认 #{decision.seq}：{decision.spec.question}
+            {decision.spec.whyAsking && <span className="block">{decision.spec.whyAsking}</span>}
+          </button>)}
+          {blockedMembers.filter((member) =>
+            !threads.some((group) => group.source === 'member' && group.status === 'blocked' && group.ownerRoleIds.includes(member.roleId))
+          ).map((member) => {
+            const post = latestPostByRole.get(member.roleId);
+            const reason = member.statusReason?.trim() || (post?.statusTag === 'blocked' ? summarizePostBody(post, 110) : '');
+            return <div key={member.roleId}>
+              {post?.statusTag === 'blocked' && onOpenPostInBoard
+                ? <button type="button" className="block w-full text-left" onClick={() => onOpenPostInBoard(post.seq)}>
+                    成员受阻：{getRoleDisplayName(member.roleId, roles, member.templateRoleId)} · {reason}
+                  </button>
+                : <p>成员受阻：{getRoleDisplayName(member.roleId, roles, member.templateRoleId)} · {reason}</p>}
+            </div>;
+          })}
+          {threads.filter((group) => group.status === 'blocked').map((group) => <button key={group.id}
+            type="button" className="block w-full text-left" onClick={() => onOpenThreadInBoard(group)}>
+            受阻：{group.title}{group.summary ? ` · ${group.summary}` : ''}
+          </button>)}
+        </section>}
+      {images.length >= 2 && <section className="rounded-xl border p-3 text-xs" style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}>
+        <button type="button" aria-expanded={compareOpen} onClick={() => setCompareOpen(!compareOpen)}>成果截图对比</button>
+        {compareOpen && <div className="mt-2 grid grid-cols-2 gap-2">
+          {[compareA, compareB].map((value, index) => {
+            const item = images.find((image) => image.key === value);
+            return <div key={index} className="min-w-0">
+              <select aria-label={index ? '选择第二张图片' : '选择第一张图片'} className="w-full"
+                value={value} onChange={(event) => (index ? setCompareB : setCompareA)(event.target.value)}>
+                <option value="">选择图片</option>
+                {images.map((image) => <option key={image.key} value={image.key}>#{image.seq} {image.attachment.label}</option>)}
+              </select>
+              {item && <AttachmentGallery runId={run.runId} postSeq={item.seq} attachments={[item.attachment]} compact reducedMotion={reducedMotion} />}
+            </div>;
+          })}
+        </div>}
+      </section>}
+      {isSwarm && onEditPlan && <SwarmPlanEditor key={run.runId}
+        plan={run.swarmPlan} members={members} onEditPlan={onEditPlan} />}
 
       {/* 2. Tasks Progress Summary Accordion */}
       <div
@@ -322,11 +387,11 @@ export function SwarmOverviewTab({
               />
             )}
 
-            {threads.length > 0 ? (
+            {plannedThreads.length > 0 ? (
               <span style={{ color: 'var(--md-sys-color-on-surface)' }}>
                 已完成{' '}
                 <strong className="wb-tnum font-semibold">
-                  {doneThreadCount} / {threads.length}
+                  {doneThreadCount} / {plannedThreads.length}
                 </strong>{' '}
                 {isSwarm ? '个工作组' : '个阶段'}
                 {workingCount > 0 && (
@@ -341,7 +406,7 @@ export function SwarmOverviewTab({
             ) : (
               <span style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                 {workingCount > 0
-                  ? `${workingCount} 位成员正在拆解并推进任务…`
+                  ? `尚无任务计划 · ${workingCount} 位成员执行中`
                   : posts.length === 0
                     ? '等待输入需求'
                     : '等待主导人派发工作组'}
@@ -488,11 +553,14 @@ export function SwarmOverviewTab({
             className="text-[12px] font-medium"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            {isSwarm ? '工作组' : '协作阶段'}
+            {isSwarm ? (plannedThreads.length ? '工作组' : '成员动态（尚无任务计划）') : '协作阶段'}
           </div>
 
+          {doneThreadCount > 0 && <button type="button" className="text-xs" aria-expanded={showCompleted}
+            onClick={() => setShowCompleted(!showCompleted)}>{showCompleted ? '收起' : '显示'}已完成（{doneThreadCount}）</button>}
           <div className="space-y-2">
-            {threads.map((group) => {
+            {[...threads].filter((group) => group.source === 'member' || showCompleted || group.status !== 'done')
+              .sort((a, b) => Number(b.status === 'blocked') - Number(a.status === 'blocked')).map((group) => {
               const dotColor =
                 group.status === 'done'
                   ? 'var(--m3-status-done)'
@@ -544,11 +612,14 @@ export function SwarmOverviewTab({
                           color: 'var(--md-sys-color-on-surface-variant)',
                         }}
                       >
-                        {getGroupStatusLabel(group.status)}
+                        {group.source === 'member' && group.status === 'done'
+                          ? '最近报告已完成'
+                          : getGroupStatusLabel(group.status)}
                       </span>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2">
+                      {group.source !== 'member' && <>
                       <span
                         className="h-1 w-7 overflow-hidden rounded-full"
                         style={{
@@ -579,6 +650,7 @@ export function SwarmOverviewTab({
                       >
                         {group.doneCount}/{group.totalCount}
                       </span>
+                      </>}
                       <ChevronRight
                         size={13}
                         style={{

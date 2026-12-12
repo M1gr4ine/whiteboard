@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react';
+import { safeStorage } from '../api/safeStorage';
+import { Search, PanelLeftClose } from 'lucide-react';
 import { useReducedMotion } from 'motion/react';
 import {
   Archive,
@@ -36,6 +38,8 @@ export type MainAreaRoute =
     };
 
 export interface SidebarProps {
+  onFind?: () => void;
+  onToggleProjects?: () => void;
   route: MainAreaRoute;
   offeredProjects: OfferedProject[];
   runs: RunSummaryCard[];
@@ -75,6 +79,7 @@ interface WorkspaceGroup {
 }
 
 export function Sidebar({
+  onFind, onToggleProjects,
   route,
   offeredProjects,
   runs,
@@ -95,7 +100,10 @@ export function Sidebar({
 
   const [collapsedProjects, setCollapsedProjects] = useState<
     Record<string, boolean>
-  >({});
+  >(() => {
+    try { return JSON.parse(safeStorage.getItem('whiteboard.project.folders') ?? '{}') ?? {}; }
+    catch { return {}; }
+  });
   const [archivedDrawerOpen, setArchivedDrawerOpen] = useState(false);
   const [contextMenu, setContextMenu] =
     useState<SidebarContextMenuState | null>(null);
@@ -187,10 +195,9 @@ export function Sidebar({
     archivedWorkspaces.length + archivedStandaloneRuns.length;
 
   const toggleProject = (projectId: string) => {
-    setCollapsedProjects((prev) => ({
-      ...prev,
-      [projectId]: !prev[projectId],
-    }));
+    const next = { ...collapsedProjects, [projectId]: !collapsedProjects[projectId] };
+    safeStorage.setItem('whiteboard.project.folders', JSON.stringify(next));
+    setCollapsedProjects(next);
   };
 
   const openRunMenu = (
@@ -398,6 +405,7 @@ export function Sidebar({
             </span>
           </span>
           <span className="flex shrink-0 items-center gap-1.5">
+            {isWaitingDecision && <span className="text-[11px] font-medium" style={{ color: 'var(--m3-status-waiting)' }}>待确认</span>}
             {isActuallyWorking && workingCount >= 2 ? (
               <span
                 className="wb-tnum rounded-[8px] px-1.5 py-0.5 text-[10.5px] font-medium group-hover:opacity-0"
@@ -505,7 +513,14 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Scrollable Projects -> Nested Sessions */}
+      <div className="mx-3 mb-2 flex items-center gap-2">
+        <button onClick={onFind} type="button" className="m3-interactive flex flex-1 items-center gap-2 rounded-2xl px-3 py-2 text-xs"
+          style={{ background: 'var(--md-sys-color-surface-container-high)', color: 'var(--md-sys-color-on-surface-variant)' }}>
+          <Search size={14} /> 快捷查找 <kbd className="ml-auto">Ctrl K</kbd>
+        </button>
+        <button type="button" onClick={onToggleProjects} title="收起项目栏" aria-label="收起项目栏"
+          className="m3-interactive rounded-full p-2"><PanelLeftClose size={15} /></button>
+      </div>
       <nav
         className="flex-1 overflow-y-auto px-3 py-1 space-y-3"
         aria-label="项目列表"

@@ -4,7 +4,9 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
+  type SetStateAction,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
@@ -15,6 +17,8 @@ import {
   FileCode2,
   FileText,
   Loader2,
+  Maximize2,
+  Minimize2,
   Paperclip,
   RotateCcw,
   Sparkles,
@@ -43,20 +47,14 @@ import {
   getRoleAvatarUrl,
   getSpeakerName,
 } from './chatUtils';
+import { getRunDraft, subscribeDrafts, updateRunDraft, type DraftAttachmentItem } from './draftStore';
+import { describeMentionedMember, resolveMentionPreview } from './mentionPreview';
 
 const LONG_PASTE_CHAR_THRESHOLD = 1500;
 const LONG_PASTE_LINE_THRESHOLD = 30;
 
-interface DraftAttachmentItem {
-  localId: string;
-  status: 'uploading' | 'ready';
-  kind: 'image' | 'file' | 'snippet';
-  label: string;
-  sizeBytes?: number;
-  previewUrl?: string;
-  snippetContent?: string;
-  attachment?: BoardAttachment;
-}
+const selectionByRun = new Map<string, [number, number]>();
+const draftObjectUrls = new Set<string>();
 
 type MentionCandidate =
   | {
@@ -100,13 +98,16 @@ function findActiveAtTrigger(
 
 export interface ChatComposerProps {
   runId: string;
+  defaultRecipients?: readonly string[];
+  postBySeq?: ReadonlyMap<number, BoardPost>;
   isSwarm?: boolean;
   isEmptySession?: boolean;
   members: BoardRunMember[];
   roles: RoleProfile[];
   supersedeTarget: BoardPost | null;
-  onClearSupersede: () => void;
+  onClearSupersede: (expectedSeq?: number) => void;
   pendingMention?: { token: string; nonce: number } | null;
+  pendingDraft?: { runId: string; text: string; nonce: number; replyTo?: number } | null;
   isWorking?: boolean;
   canRecover?: boolean;
   interruptedReason?: string | null;
@@ -120,6 +121,8 @@ export interface ChatComposerProps {
 
 export function ChatComposer({
   runId,
+  defaultRecipients,
+  postBySeq,
   isSwarm = false,
   isEmptySession = false,
   members,
@@ -127,6 +130,7 @@ export function ChatComposer({
   supersedeTarget,
   onClearSupersede,
   pendingMention,
+  pendingDraft,
   isWorking = false,
   canRecover = false,
   interruptedReason = null,
@@ -137,10 +141,22 @@ export function ChatComposer({
   topDockSlot,
   onSubmitPost,
 }: ChatComposerProps) {
-  const [text, setText] = useState('');
-  const [draftAttachments, setDraftAttachments] = useState<
-    DraftAttachmentItem[]
-  >([]);
+  const readDraft = () => getRunDraft(runId);
+  const draft = useSyncExternalStore(subscribeDrafts, readDraft, readDraft);
+  const text = draft.text;
+  const draftAttachments = draft.attachments;
+  const setText = useCallback((update: SetStateAction<string>) => {
+    updateRunDraft(runId, (current) => {
+      const next = typeof update === 'function' ? update(current.text) : update;
+      return { ...current, text: next };
+    });
+  }, [runId]);
+  const setDraftAttachments = useCallback((update: SetStateAction<DraftAttachmentItem[]>) => {
+    updateRunDraft(runId, (current) => {
+      const next = typeof update === 'function' ? update(current.attachments) : update;
+      return { ...current, attachments: next };
+    });
+  }, [runId]);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -151,6 +167,7 @@ export function ChatComposer({
   const [fileResults, setFileResults] = useState<WorkspaceFileEntry[]>([]);
   const [searchingFiles, setSearchingFiles] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [previewItem, setPreviewItem] = useState<DraftAttachmentItem | null>(
     null,
@@ -162,31 +179,30 @@ export function ChatComposer({
   const isComposingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const lastMentionNonceRef = useRef<number>(0);
-  const objectUrlsRef = useRef<Set<string>>(new Set());
+  const lastDraftNonceRef = useRef<number>(0);
+  const objectUrlsRef = useRef(draftObjectUrls);
   const prevRunIdRef = useRef<string>(runId);
-
-  // Revoke any remaining blob preview URLs on unmount
-  useEffect(() => {
-    const urls = objectUrlsRef.current;
-    return () => {
-      urls.forEach((u) => URL.revokeObjectURL(u));
-      urls.clear();
-    };
-  }, []);
 
   // Reset draft attachments and menus when switching sessions
   useEffect(() => {
     if (prevRunIdRef.current !== runId) {
       prevRunIdRef.current = runId;
-      objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
-      objectUrlsRef.current.clear();
-      setDraftAttachments([]);
       setComposerError(null);
       setMentionMenuOpen(false);
       setAtTrigger(null);
       setPreviewItem(null);
     }
+    const selection = selectionByRun.get(runId);
+    if (selection) window.requestAnimationFrame(() => textareaRef.current?.setSelectionRange(...selection));
   }, [runId]);
+
+  useEffect(() => {
+    if (!pendingDraft || pendingDraft.runId !== runId || pendingDraft.nonce === lastDraftNonceRef.current) return;
+    lastDraftNonceRef.current = pendingDraft.nonce;
+    if (pendingDraft.text) setText((previous) => previous ? `${previous}\n\n${pendingDraft.text}` : pendingDraft.text);
+    if (pendingDraft.replyTo !== undefined) updateRunDraft(runId, (current) => ({ ...current, replyTo: pendingDraft.replyTo }));
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [pendingDraft, runId, setText]);
 
   // Auto-focus composer when entering a freshly created empty session
   useEffect(() => {
@@ -232,8 +248,8 @@ export function ChatComposer({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(136, Math.max(24, el.scrollHeight))}px`;
-  }, [text]);
+    el.style.height = `${Math.min(expanded ? 420 : 136, Math.max(24, el.scrollHeight))}px`;
+  }, [text, expanded]);
 
   // 150ms debounced workspace file search when `@` menu is open
   const mentionQuery = atTrigger?.query ?? '';
@@ -369,7 +385,7 @@ export function ChatComposer({
       }
       return prev.filter((item) => item.localId !== localId);
     });
-  }, []);
+  }, [setDraftAttachments]);
 
   const uploadFiles = useCallback(
     async (incoming: File[]) => {
@@ -377,7 +393,7 @@ export function ChatComposer({
       setComposerError(null);
 
       const remainingSlots =
-        MAX_ATTACHMENTS_PER_POST - draftAttachments.length;
+        MAX_ATTACHMENTS_PER_POST - getRunDraft(runId).attachments.length;
       if (remainingSlots <= 0) {
         setComposerError(
           `单条消息最多添加 ${MAX_ATTACHMENTS_PER_POST} 个附件`,
@@ -415,6 +431,7 @@ export function ChatComposer({
             label,
             sizeBytes: file.size,
             previewUrl,
+            file,
           },
         ]);
 
@@ -440,25 +457,21 @@ export function ChatComposer({
             ),
           );
         } catch (err) {
-          if (previewUrl) {
-            URL.revokeObjectURL(previewUrl);
-            objectUrlsRef.current.delete(previewUrl);
-          }
           setDraftAttachments((prev) =>
-            prev.filter((item) => item.localId !== localId),
+            prev.map((item) => item.localId === localId ? { ...item, status: 'failed' } : item),
           );
-          setComposerError(
+          if (prevRunIdRef.current === runId) setComposerError(
             err instanceof Error ? err.message : `上传「${label}」失败`,
           );
         }
       }
     },
-    [draftAttachments.length, runId],
+    [draftAttachments.length, runId, setDraftAttachments],
   );
 
   const foldLongPasteAsSnippet = useCallback(
     async (pastedText: string) => {
-      if (draftAttachments.length >= MAX_ATTACHMENTS_PER_POST) {
+      if (getRunDraft(runId).attachments.length >= MAX_ATTACHMENTS_PER_POST) {
         setComposerError(
           `单条消息最多添加 ${MAX_ATTACHMENTS_PER_POST} 个附件`,
         );
@@ -506,15 +519,31 @@ export function ChatComposer({
         );
       } catch (err) {
         setDraftAttachments((prev) =>
-          prev.filter((item) => item.localId !== localId),
+          prev.map((item) => item.localId === localId ? { ...item, status: 'failed' } : item),
         );
-        setComposerError(
+        if (prevRunIdRef.current === runId) setComposerError(
           err instanceof Error ? err.message : '粘贴片段保存失败',
         );
       }
     },
-    [draftAttachments.length, runId],
+    [draftAttachments.length, runId, setDraftAttachments],
   );
+
+  const retryDraftItem = useCallback(async (item: DraftAttachmentItem) => {
+    if (getRunDraft(runId).attachments.find((entry) => entry.localId === item.localId)?.status !== 'failed') return;
+    setDraftAttachments((prev) => prev.map((entry) => entry.localId === item.localId ? { ...entry, status: 'uploading' } : entry));
+    setComposerError(null);
+    try {
+      const attachment = item.kind === 'snippet' && item.snippetContent !== undefined
+        ? await whiteboardApi.uploadSnippetAttachment({ runId }, item.snippetContent, item.label)
+        : item.file ? (await whiteboardApi.uploadRunAttachment(runId, item.file, item.label)).attachment : null;
+      if (!attachment) throw new Error('原文件不可用，请重新添加');
+      setDraftAttachments((prev) => prev.map((entry) => entry.localId === item.localId ? { ...entry, status: 'ready', attachment } : entry));
+    } catch (err) {
+      setDraftAttachments((prev) => prev.map((entry) => entry.localId === item.localId ? { ...entry, status: 'failed' } : entry));
+      if (prevRunIdRef.current === runId) setComposerError(err instanceof Error ? err.message : `上传「${item.label}」失败`);
+    }
+  }, [runId, setDraftAttachments]);
 
   const selectCandidate = useCallback(
     (candidate: MentionCandidate) => {
@@ -584,7 +613,7 @@ export function ChatComposer({
       setAtTrigger(null);
       el?.focus();
     },
-    [atTrigger, draftAttachments],
+    [atTrigger, draftAttachments, setDraftAttachments, setText],
   );
 
   const syncAtTriggerFromInput = (
@@ -649,12 +678,17 @@ export function ChatComposer({
   );
 
   const isUploading = draftAttachments.some((d) => d.status === 'uploading');
+  const hasFailedAttachment = draftAttachments.some((d) => d.status === 'failed');
   const hasSendableContent =
     text.trim().length > 0 || readyAttachments.length > 0;
+  const mentionPreview = useMemo(() => resolveMentionPreview(text, members, {
+    defaults: defaultRecipients ?? [], replyTo: draft.replyTo,
+    replyAuthor: draft.replyTo !== undefined ? postBySeq?.get(draft.replyTo)?.authorRole : undefined,
+  }), [text, members, defaultRecipients, draft.replyTo, postBySeq]);
 
   const handleSubmit = async () => {
     const trimmed = text.trim();
-    if ((!trimmed && readyAttachments.length === 0) || sending || isUploading) {
+    if ((!trimmed && readyAttachments.length === 0) || sending || isUploading || hasFailedAttachment) {
       return;
     }
     setSending(true);
@@ -666,16 +700,24 @@ export function ChatComposer({
         text: trimmed,
         kind: 'note',
         supersedes: supersedeTarget?.seq,
+        replyTo: draft.replyTo,
         ...(readyAttachments.length > 0
           ? { attachments: readyAttachments }
           : {}),
       });
-      if (res !== null) {
-        setText('');
-        objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
-        objectUrlsRef.current.clear();
-        setDraftAttachments([]);
-        if (supersedeTarget) onClearSupersede();
+      if (res !== null && !(res && typeof res === 'object' && (('ok' in res && res.ok === false) || ('posted' in res && res.posted === false)))) {
+        setText((current) => current === text ? '' : current);
+        const submittedIds = new Set(draftAttachments.map((item) => item.localId));
+        for (const item of draftAttachments) {
+          if (item.previewUrl) {
+            URL.revokeObjectURL(item.previewUrl);
+            objectUrlsRef.current.delete(item.previewUrl);
+          }
+        }
+        setDraftAttachments((current) => current.filter((item) => !submittedIds.has(item.localId)));
+        updateRunDraft(runId, (current) => current.replyTo === draft.replyTo ? { ...current, replyTo: undefined } : current);
+        const remaining = getRunDraft(runId);
+        if (supersedeTarget && !remaining.text && remaining.attachments.length === 0) onClearSupersede(supersedeTarget.seq);
       }
     } finally {
       setSending(false);
@@ -721,7 +763,7 @@ export function ChatComposer({
   return (
     <div
       ref={containerRef}
-      className={`relative w-full max-w-[920px] shrink-0 pb-4 pl-4 pr-10 ${
+      className={`wb-chat-composer relative w-full max-w-[920px] shrink-0 pb-4 pl-4 pr-10 ${
         topDockSlot ? 'pt-1.5' : 'pt-2'
       }`}
     >
@@ -1004,7 +1046,7 @@ export function ChatComposer({
               </span>
               <button
                 type="button"
-                onClick={onClearSupersede}
+                onClick={() => onClearSupersede()}
                 className="shrink-0 rounded-[10px] p-0.5 hover:opacity-80"
                 aria-label="取消更新"
               >
@@ -1054,6 +1096,7 @@ export function ChatComposer({
                         />
                       </div>
                     )}
+                    {item.status === 'failed' && <button type="button" onClick={() => void retryDraftItem(item)} className="absolute inset-x-0 bottom-0 bg-black/75 text-[11px] text-white" aria-label={`重试上传 ${item.label}`}>重试</button>}
 
                     <button
                       type="button"
@@ -1119,6 +1162,7 @@ export function ChatComposer({
                       {formatByteSize(item.sizeBytes)}
                     </span>
                   ) : null}
+                  {item.status === 'failed' && <button type="button" onClick={() => void retryDraftItem(item)} className="font-medium underline" style={{ color: 'var(--md-sys-color-error)' }}>重试</button>}
                   <button
                     type="button"
                     onClick={() => removeDraftItem(item.localId)}
@@ -1157,6 +1201,17 @@ export function ChatComposer({
           </div>
         )}
 
+        {(draft.replyTo !== undefined || text.trim() || draftAttachments.length > 0) && <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+          {draft.replyTo !== undefined && <button type="button" onClick={() => updateRunDraft(runId, (current) => ({ ...current, replyTo: undefined }))} aria-label={`取消回复 #${draft.replyTo}`}>回复 #{draft.replyTo} ×</button>}
+          <span className="max-h-20 overflow-y-auto break-words">
+            {mentionPreview.members.length ? <>
+              {mentionPreview.broadcast ? '广播给 ' : mentionPreview.implicit ? '预计发给 ' : '已提及 '}
+              {mentionPreview.members.map(member =>
+                `@${getSpeakerName(member.roleId, roles, member.templateRoleId)}（${describeMentionedMember(member)}）`).join('、')}
+              。实际唤醒由工作流和会话状态决定。
+            </> : mentionPreview.mentionsUser ? '已提及 @user' : '接收对象待工作流确认'}
+          </span>
+        </div>}
         {/* Input Row */}
         <div className="flex items-end gap-1.5">
           <button
@@ -1194,6 +1249,7 @@ export function ChatComposer({
           <textarea
             ref={textareaRef}
             value={text}
+            onSelect={(e) => selectionByRun.set(runId, [e.currentTarget.selectionStart, e.currentTarget.selectionEnd])}
             onCompositionStart={() => {
               isComposingRef.current = true;
             }}
@@ -1256,9 +1312,10 @@ export function ChatComposer({
                   ? '描述你的需求，Enter 发送（支持 @提及成员或文件、粘贴/拖拽图片）…'
                   : '输入消息，@ 提及成员或文件，支持粘贴/拖拽图片…'
             }
-            className="wb-plain-input max-h-34 min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
+            className="wb-plain-input min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
             style={{
               color: 'var(--md-sys-color-on-surface)',
+              maxHeight: expanded ? 420 : 136,
               outline: 'none',
               boxShadow: 'none',
             }}
@@ -1298,18 +1355,6 @@ export function ChatComposer({
                 }
               }
 
-              // Empty input + Backspace removes the last attachment chip
-              if (
-                e.key === 'Backspace' &&
-                text.length === 0 &&
-                draftAttachments.length > 0
-              ) {
-                e.preventDefault();
-                const last = draftAttachments[draftAttachments.length - 1];
-                if (last) removeDraftItem(last.localId);
-                return;
-              }
-
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 void handleSubmit();
@@ -1317,6 +1362,11 @@ export function ChatComposer({
             }}
           />
 
+          {(expanded || text.length > 150 || text.split('\n').length > 3) && <button type="button" onClick={() => setExpanded((value) => !value)} aria-label={expanded ? '收起输入框' : '展开输入框'} aria-pressed={expanded} className="m3-interactive flex h-9 w-9 shrink-0 items-center justify-center rounded-full" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>{expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>}
+
+          {isWorking && onStopRun && !showStopButton ? (
+            <button type="button" onClick={() => void handleStop()} disabled={stopping} aria-label="停止当前执行" title="停止当前执行，保留草稿" className="m3-interactive flex h-9 w-9 shrink-0 items-center justify-center rounded-full" style={{ color: 'var(--md-sys-color-error)' }}><Square size={13} fill="currentColor" /></button>
+          ) : null}
           {showStopButton ? (
             <button
               type="button"
@@ -1364,7 +1414,7 @@ export function ChatComposer({
             <button
               type="button"
               data-testid="chat-send-message"
-              disabled={sending || isUploading || !hasSendableContent}
+              disabled={sending || isUploading || hasFailedAttachment || !hasSendableContent}
               onClick={() => void handleSubmit()}
               className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-40"
               style={{

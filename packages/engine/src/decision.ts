@@ -72,6 +72,7 @@ export function answerDecision(engine: BoardEngine, req: AnswerCardRequest): Ans
     const mentions = members.some(m=>m.roleId===card.authorRole) ? ['@'+card.authorRole] : [];
     const reply: StoredBoardPost = {
       runId,seq:replySeq,globalRevision,stageEpoch:run.stageEpoch,rootSeq:replySeq,replyToSeq:seq,
+      ...(card.taskId ? { taskId: card.taskId } : {}),
       supersedesSeq:null,supersededBySeq:null,authorRole:'user',authorKey:'user',kind:'note',statusTag:null,
       decision:null,attachments:[],status:'active',priorStatus:null,retractedAtMs:null,expiresAtMs:null,
       expireAfterStageId:null,expireAfterStageEpoch:null,callId:req.callId ?? null,createdAtMs:now,updatedAtMs:now,

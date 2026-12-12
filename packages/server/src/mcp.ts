@@ -197,9 +197,14 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
         text: { type: 'string' },
         summary: { type: 'string', description: 'Short human-readable brief for the group chat.' },
         sessionTitle: { type: 'string' },
-        swarmPlan: { type: 'object', required: ['goal', 'groups'], properties: {
+        expectedPlanSeq: { type: 'integer', minimum: 0 },
+        taskId: { type: 'string', description: 'Stable group or child id when this post belongs to one task.' },
+        swarmPlan: { type: 'object', description: '按交付目标维护稳定任务树，一级建议 2–6 组、标题 4–10 汉字，按实际规模调整。跨轮沿用 id，子任务 children 只嵌套一层，返工、复测和并行实例留在原组。保留已完成项及用户锁定项，合并用 mergedInto 指向保留组。更新 swarmPlan 时填 expectedPlanSeq（当前 updatedBySeq，首次 0），新增、调整、返工写 changeReason 并引用依据。旧版本先重读，别重复派工。不改树时派工也要在顶层写 expectedPlanSeq。规划派工带唯一 callId，重试沿用。单任务消息带 taskId，多组不确定时省略。', required: ['goal', 'groups'], properties: {
+          expectedPlanSeq: { type: 'integer', minimum: 0 }, changeReason: { type: 'string' },
           goal: { type: 'string' }, groups: { type: 'array', items: { type: 'object', required: ['id', 'title', 'ownerRoleIds', 'status'],
             properties: { id: { type: 'string' }, title: { type: 'string' }, summary: { type: 'string' },
+              mergedInto: { type: 'string' }, priority: { enum: ['high', 'normal', 'low'] }, locked: { type: 'boolean' },
+              children: { type: 'array', items: { type: 'object', required: ['id', 'title', 'ownerRoleIds', 'status'] } },
               ownerRoleIds: { type: 'array', items: { type: 'string' } }, status: { enum: ['pending', 'in_progress', 'done', 'blocked'] } } } },
         } },
         kind: {
@@ -251,6 +256,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['question', 'whyAsking', 'options'],
       properties: {
         runId: { type: 'string' },
+        taskId: { type: 'string' },
         question: { type: 'string' },
         whyAsking: { type: 'string' },
         options: {
@@ -294,6 +300,7 @@ export const WHITEBOARD_MCP_TOOLS: readonly McpToolDefinition[] = [
         seq: { type: 'integer', minimum: 1 },
         text: { type: 'string' },
         mentions: { type: 'array', items: { type: 'string' } },
+        expectedPlanSeq: { type: 'integer', minimum: 0, description: 'Required with callId for edits to planned assignments.' },
         summary: { type: ['string', 'null'], description: 'Replacement brief. Editing without a brief clears the previous one.' },
         callId: { type: 'string' },
       },
@@ -572,6 +579,8 @@ export class WhiteboardMcpServer {
           text: asRequiredString(rawArgs.text, 'text', Array.isArray(rawArgs.attachments) && rawArgs.attachments.length > 0),
           summary: asOptionalString(rawArgs.summary),
           sessionTitle: asOptionalString(rawArgs.sessionTitle),
+          taskId: asOptionalString(rawArgs.taskId),
+          expectedPlanSeq: asOptionalInt(rawArgs.expectedPlanSeq),
           swarmPlan: rawArgs.swarmPlan as BoardPostRequest['swarmPlan'],
           kind: asOptionalString(rawArgs.kind) as
             | Exclude<PostKind, 'spec' | 'decision'>
@@ -638,6 +647,7 @@ export class WhiteboardMcpServer {
 
         const req: BoardAskUserRequest = {
           runId: asOptionalString(rawArgs.runId ?? rawArgs.run_id),
+          taskId: asOptionalString(rawArgs.taskId),
           question: asRequiredString(rawArgs.question, 'question'),
           whyAsking: asRequiredString(
             rawArgs.whyAsking ?? rawArgs.why_asking,
@@ -660,6 +670,7 @@ export class WhiteboardMcpServer {
 
       case 'board_edit': {
         const req: BoardEditRequest = {
+          expectedPlanSeq: asOptionalInt(rawArgs.expectedPlanSeq),
           runId: asOptionalString(rawArgs.runId ?? rawArgs.run_id),
           seq: asRequiredPositiveInt(rawArgs.seq, 'seq'),
           text: asRequiredString(rawArgs.text, 'text'),

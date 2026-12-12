@@ -1,8 +1,10 @@
 import fs from 'node:fs';
+import type { SwarmPlanEdit } from '@whiteboard/protocol';
+import { historyWindow } from './history.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { BoardEngineError, isPostAddressedToRole, type BoardEngine } from '@whiteboard/engine';
-import { resolveSwarmStyle, type BoardStartRunRequest, type CallerContext, type McpToolName, type MemberModelSource, type RecoverRunResponse, type SessionRunState } from '@whiteboard/protocol';
+import { resolveSwarmStyle, type BoardRunMember, type BoardStartRunRequest, type CallerContext, type McpToolName, type MemberModelSource, type RecoverRunResponse, type SessionRunState, type WorkflowPreset } from '@whiteboard/protocol';
 import { previewBoardAttachment } from './attachments.js';
 import { normalizedPath, parseClientKind } from './config.js';
 import type { LiveActivityHub } from './drivers/live-activity.js';
@@ -27,6 +29,13 @@ const sessionStates: SessionRunState[] = ['idle', 'working', 'offline', 'unverif
 const methods = new Map<string, McpToolName>([['read', 'board_read'], ['post', 'board_post'], ['edit', 'board_edit'],
   ['askUser', 'board_ask_user'], ['retract', 'board_retract']]);
 
+function coordinatorForPreset(preset: WorkflowPreset, members?: BoardRunMember[]): string | null {
+  if (preset.mode !== 'swarm') return null;
+  const enrolled = members ? new Set(members.map(member => member.roleId)) : null;
+  if (preset.coordinatorRoleId && (!enrolled || enrolled.has(preset.coordinatorRoleId))) return preset.coordinatorRoleId;
+  return preset.stages[0]?.roleIds.find(roleId => !enrolled || enrolled.has(roleId)) ?? members?.[0]?.roleId ?? preset.coordinatorRoleId ?? null;
+}
+
 export class LocalBridge {
   private readonly sessions = new Map<string, WhiteboardMcpServer>();
   constructor(private readonly engine: BoardEngine, private readonly syncMirror: (id: string) => Promise<string>,
@@ -43,15 +52,16 @@ export class LocalBridge {
     const workspaceKey = cwd ? normalizedPath(cwd) : null;
     const runId = optionalText(body, 'runId');
     if (action === 'rpc' && !runId) invalid('Expected a bound runId');
-    const findBinding = () => {
-      const candidates = runId && action !== 'attach' ? this.engine.store.listMembers(runId) : this.engine.store.findActiveMembersByParticipant(participantKey);
-      return candidates.find(m => {
+    const findBinding = (targetRunId = runId) => {
+      const candidates = targetRunId ? this.engine.store.listMembers(targetRunId) : this.engine.store.findActiveMembersByParticipant(participantKey);
+      const matches = candidates.filter(m => {
         if (m.participantKey !== participantKey || m.executionMode !== 'external' ||
             (workspaceKey && normalizedPath(m.workspaceCwd) !== workspaceKey)) return false;
         const snapshot = this.engine.store.getRunPreset(m.runId);
-        return snapshot?.presetId === 'swarm-auto' && snapshot.mode === 'swarm' &&
-          m.roleId === (snapshot.coordinatorRoleId ?? 'tech-lead');
+        return snapshot?.mode === 'swarm' && m.roleId === coordinatorForPreset(snapshot, this.engine.store.listMembers(m.runId));
       });
+      if (!targetRunId && matches.length > 1) invalid('当前会话有多个 Swarm 任务，请指定已绑定的 runId。');
+      return matches[0];
     };
     if (action === 'attach' || action === 'state') {
       const model = optionalText(body, 'model');
@@ -74,17 +84,28 @@ export class LocalBridge {
       const callId = optionalText(body, 'callId');
       const forceNew = body.forceNew ?? false;
       if (typeof forceNew !== 'boolean') invalid('Invalid forceNew');
+      const requestedPresetId = optionalText(body, 'presetId');
+      if (requestedPresetId != null && !['swarm-auto', 'swarm-capability'].includes(requestedPresetId)) invalid('Unsupported Swarm preset');
+      if (runId && forceNew) invalid('Cannot combine runId with forceNew');
       // Selection, creation and replay share one receipt, including attaches that reuse a run.
       const { id, created } = this.engine.store.withWriteTransaction(() => {
         const savedRun = callId && this.engine.store.lookupIdempotentRunId(callId, participantKey, toolName);
-        const member = forceNew || savedRun ? undefined : findBinding();
+        if (savedRun && this.engine.store.getRunPreset(savedRun)?.mode !== 'swarm') invalid('已有任务不是 Swarm，不能作为 Swarm 重新附着。');
+        const member = savedRun ? findBinding(savedRun) : forceNew ? undefined : findBinding();
+        if (savedRun && (!member || (runId && savedRun !== runId))) throw new BoardEngineError('IDEMPOTENCY_CONFLICT', '调用记录与当前任务、身份或工作区不一致。');
+        if (runId && !member) invalid('已有任务未绑定当前会话或不属于当前工作区。');
         const boundRun = savedRun || member?.runId;
-        const preset = boundRun ? this.engine.store.getRunPreset(boundRun) : this.engine.store.getWorkflowPreset('swarm-auto');
+        const preset = boundRun ? this.engine.store.getRunPreset(boundRun) : this.engine.store.getWorkflowPreset(requestedPresetId ?? 'swarm-auto');
         if (preset?.mode !== 'swarm') invalid(boundRun
           ? '已有任务不是 Swarm，不能作为 Swarm 重新附着。'
-          : 'swarm-auto 预设不是 Swarm 模式。请在工作流设置中改回 Swarm 后重试。');
-        const coordinator = preset.coordinatorRoleId ?? 'tech-lead';
-        const req: BoardStartRunRequest = { presetId: 'swarm-auto', project, title, requirement,
+          : '所选预设不是 Swarm 模式。请在工作流设置中改回 Swarm 后重试。');
+        if (requestedPresetId && preset.presetId !== requestedPresetId) {
+          if (savedRun) throw new BoardEngineError('IDEMPOTENCY_CONFLICT', '调用记录使用了不同的 Swarm 编排。');
+          invalid('当前会话已绑定其他编排；请使用 forceNew 创建新任务。');
+        }
+        const coordinator = coordinatorForPreset(preset, member ? this.engine.store.listMembers(member.runId) : undefined);
+        if (!coordinator) invalid('Swarm 预设没有可用的协调人。');
+        const req: BoardStartRunRequest = { presetId: preset.presetId, project, title, requirement,
           bindCallerAs: coordinator, bindCallerExecutionMode: 'external', bindCallerModelSource: source ?? (model ? 'explicit' : 'host_unreported'),
           rolesOverride: { [coordinator]: { enabled: true, client, model, reasoningEffort: effort } }, originSurface: `plugin:${client}` };
         const paramsHash = createHash('sha256').update(JSON.stringify([req, forceNew])).digest('hex');
@@ -158,7 +179,7 @@ export class LocalBridge {
     if (body.runId && payload.runId && body.runId !== payload.runId) invalid('Panel run mismatch');
     const id = optionalText(body, 'runId');
     if (body.action === 'bootstrap') {
-      const snap = this.engine.getPanelSnapshot(id ?? null);
+      const snap = this.engine.getPanelSnapshot(id ?? null, payload.paged === true);
       const liveActivities = id ? (this.liveActivity?.listSnapshot(id) ?? []) : [];
       return { ...snap.projection, ...snap, boundRunId: id ?? null, liveActivities };
     }
@@ -180,6 +201,8 @@ export class LocalBridge {
     const runId = string(id, 'runId');
     const user = { participantKey: 'user' };
     switch (body.action) {
+      case 'runPage': return historyWindow(this.engine, runId, payload);
+      case 'editPlan': return this.engine.editSwarmPlan(runId, payload as unknown as SwarmPlanEdit, string(payload.callId, 'callId'));
       case 'postNote': {
         const { mentions, replyTo } = payload;
         if (mentions !== undefined && !(Array.isArray(mentions) && mentions.every(m => typeof m === 'string'))) invalid('Invalid mentions');

@@ -65,11 +65,18 @@ export function generateAxialRingOffsets(
   count: number,
 ): Array<readonly [number, number]> {
   if (count <= 0) return [];
-  if (count <= AXIAL_RING_OFFSETS.length) {
-    return AXIAL_RING_OFFSETS.slice(0, count);
+  // Retain the public geometric ring ordering while laying out the first
+  // three groups as a balanced triangle around the coordinator.
+  const placement = [
+    AXIAL_RING_OFFSETS[0], AXIAL_RING_OFFSETS[1], AXIAL_RING_OFFSETS[5],
+    AXIAL_RING_OFFSETS[2], AXIAL_RING_OFFSETS[3], AXIAL_RING_OFFSETS[4],
+    ...AXIAL_RING_OFFSETS.slice(6),
+  ];
+  if (count <= placement.length) {
+    return placement.slice(0, count);
   }
 
-  const out: Array<readonly [number, number]> = [...AXIAL_RING_OFFSETS];
+  const out: Array<readonly [number, number]> = [...placement];
   const seen = new Set<string>(['0,0']);
   for (const [q, r] of out) {
     seen.add(`${q},${r}`);
@@ -132,6 +139,124 @@ export interface HiveClusterGroup<
   /** Total task count in this Hive cell (sum across outer cells === threads.length) */
   totalCount: number;
   subGroups: T[];
+}
+
+/**
+ * A member can participate in several workgroups. A role-only association is
+ * usable only when it uniquely identifies one cell; explicit task IDs win.
+ */
+export function resolveHiveRoleCell<T extends { id: string; roleIds: string[] }>(
+  cells: readonly T[], roleId: string, taskId?: string | null,
+): T | undefined {
+  if (taskId) {
+    const exact = cells.find((cell) => cell.id === taskId && cell.roleIds.includes(roleId));
+    if (exact) return exact;
+    // An explicit but unknown task is not evidence for a different task.
+    return undefined;
+  }
+  const candidates = cells.filter((cell) => cell.roleIds.includes(roleId));
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+/**
+ * Resolve a task only from an explicit task ID or an unambiguous reply /
+ * supersede ancestry. Missing references, cycles and conflicting ancestors
+ * deliberately remain unassociated.
+ */
+export function resolvePostTaskIds(posts: readonly {
+  seq: number; taskId?: string | null; replyToSeq?: number | null; supersedesSeq?: number | null;
+  status?: string; isDeadChain?: boolean;
+}[]): Map<number, string> {
+  type Post = typeof posts[number];
+  const bySeq = new Map<number, Post | null>();
+  for (const post of posts) {
+    if (post.status === 'retracted' || post.isDeadChain) {
+      bySeq.set(post.seq, null);
+      continue;
+    }
+    const prior = bySeq.get(post.seq);
+    if (prior === undefined) bySeq.set(post.seq, post);
+    else if (!prior || prior.taskId !== post.taskId || prior.replyToSeq !== post.replyToSeq || prior.supersedesSeq !== post.supersedesSeq) {
+      bySeq.set(post.seq, null);
+    }
+  }
+  const cache = new Map<number, string | null>();
+  const resolve = (root: number) => {
+    const active = new Set<number>();
+    const stack: Array<{ seq: number; parents?: number[] }> = [{ seq: root }];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      if (cache.has(frame.seq)) { active.delete(frame.seq); stack.pop(); continue; }
+      const post = bySeq.get(frame.seq);
+      if (!post) { cache.set(frame.seq, null); stack.pop(); continue; }
+      if (post.taskId) { cache.set(frame.seq, post.taskId); stack.pop(); continue; }
+      if (!frame.parents) {
+        frame.parents = [...new Set([post.replyToSeq, post.supersedesSeq].filter((value): value is number => value != null))];
+        if (!frame.parents.length) { cache.set(frame.seq, null); stack.pop(); continue; }
+        active.add(frame.seq);
+        for (const parent of frame.parents) {
+          if (active.has(parent)) cache.set(parent, null);
+          else if (!cache.has(parent)) stack.push({ seq: parent });
+        }
+      } else {
+        const ids = frame.parents.map((parent) => cache.get(parent) ?? null);
+        cache.set(frame.seq, ids.every((id) => id && id === ids[0]) ? ids[0] : null);
+        active.delete(frame.seq);
+        stack.pop();
+      }
+    }
+  };
+  const result = new Map<number, string>();
+  for (const seq of bySeq.keys()) {
+    resolve(seq);
+    const task = cache.get(seq);
+    if (task) result.set(seq, task);
+  }
+  return result;
+}
+
+/** Keep each workgroup's slot based on its first recorded plan appearance. */
+export function mergeHiveGroupOrder(
+  prior: readonly string[],
+  snapshots: readonly { seq: number; ids: readonly string[] }[],
+  current: readonly string[],
+): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const append = (values: readonly string[]) => {
+    for (const id of values) if (!seen.has(id)) { seen.add(id); ids.push(id); }
+  };
+  if (snapshots.length) {
+    for (const snapshot of [...snapshots].sort((a, b) => a.seq - b.seq)) append(snapshot.ids);
+    append(prior);
+  } else append(prior);
+  append(current);
+  return ids;
+}
+
+/** Map retained and merged group/child IDs to the visible root workgroup. */
+export function mapHiveTaskRoots(groups: readonly {
+  id: string; mergedInto?: string; children?: readonly { id: string }[];
+}[]): Map<string, string> {
+  const roots = new Map<string, string>();
+  for (const group of groups) {
+    const root = group.mergedInto ?? group.id;
+    roots.set(group.id, root);
+    for (const child of group.children ?? []) roots.set(child.id, root);
+  }
+  return roots;
+}
+
+/** Latest recorded snapshot at or before a frame; array order is immaterial. */
+export function resolvePlanSnapshot<T>(
+  posts: readonly { seq: number; planSnapshot?: T | null; status?: string; isDeadChain?: boolean }[], maxSeq: number,
+): T | undefined {
+  let selected: { seq: number; planSnapshot?: T | null } | undefined;
+  for (const post of posts) {
+    if (post.seq <= maxSeq && post.status !== 'retracted' && !post.isDeadChain
+      && post.planSnapshot && (!selected || post.seq > selected.seq)) selected = post;
+  }
+  return selected?.planSnapshot ?? undefined;
 }
 
 export interface HiveEdgeGeometry {

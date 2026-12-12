@@ -196,6 +196,7 @@ export interface BoardReadRequest {
 }
 
 export interface BoardReadResponse {
+  swarmPlan?: BoardRun['swarmPlan'];
   ok: true;
   runId: string;
   runStatus: RunStatus;
@@ -237,7 +238,12 @@ export interface BoardPostRequest {
   swarmPlan?: {
     goal: string;
     groups: SwarmWorkGroup[];
+    expectedPlanSeq?: number;
+    changeReason?: string;
   };
+  taskId?: string;
+  /** Fence coordinator dispatches that do not carry a revised tree. */
+  expectedPlanSeq?: number;
   /** Optional concise session title proposed by an agent for an auto-titled run */
   sessionTitle?: string;
   attachments?: BoardAttachment[];
@@ -309,6 +315,7 @@ export type BoardPostResponse =
 /* -------------------------------------------------------------------------- */
 
 export interface BoardAskUserRequest {
+  taskId?: string;
   runId?: string;
   question: string;
   whyAsking: string;
@@ -347,6 +354,7 @@ export interface AlreadyPulledError {
 }
 
 export interface BoardEditRequest {
+  expectedPlanSeq?: number;
   mentions?: string[];
   summary?: string | null;
   runId?: string;
@@ -621,6 +629,8 @@ export interface HealthResponse {
 }
 
 export interface BootstrapResponse {
+  /** Opt-in window; legacy clients continue to receive complete activeRunDetail. */
+  activeRunPage?: import('./types.js').RunPage | null;
   /** Atomic board_changes watermark revision paired with this bootstrap snapshot */
   revision?: number;
   workflows: WorkflowPreset[];

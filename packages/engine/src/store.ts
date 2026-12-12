@@ -111,6 +111,9 @@ interface PostRow {
   summary: string | null;
   mentions_json: string;
   explicit_mentions: number;
+  task_id?: string | null;
+  plan_snapshot_json?: string | null;
+  withdrawn_roles_json?: string | null;
   kind: string;
   status_tag: string | null;
   decision_json: string | null;
@@ -289,6 +292,9 @@ function mapPostRow(row: PostRow): StoredBoardPost {
     summary: row.summary,
     mentions: parseColumn<string[]>(row.mentions_json, []),
     ...(row.explicit_mentions ? { explicitMentions: true } : {}),
+    ...(row.task_id ? { taskId: row.task_id } : {}),
+    ...(row.withdrawn_roles_json ? { withdrawnRoleIds: parseColumn<string[]>(row.withdrawn_roles_json, []) } : {}),
+    ...(row.plan_snapshot_json ? { planSnapshot: parseColumn<SwarmPlan | undefined>(row.plan_snapshot_json, undefined) } : {}),
     kind: row.kind as PostKind,
     statusTag: (row.status_tag as StatusTag | null) ?? null,
     decision: parseColumn<BoardDecisionSpec | null>(row.decision_json, null),
@@ -759,8 +765,9 @@ export class BoardStore {
       JOIN board_posts p ON p.run_id=? AND p.seq=json_extract(item.value,'$[0]')
       JOIN board_runs r ON r.run_id=p.run_id
       WHERE p.global_revision=json_extract(item.value,'$[1]') AND ${liveNoticePost}
-        AND p.seq>? AND p.seq NOT IN (SELECT value FROM json_each(?))`)
-      .get(JSON.stringify(revisions), runId, now, member.lastPulledSeq, JSON.stringify(member.pointPulledSeqs));
+        AND p.seq>? AND p.seq NOT IN (SELECT value FROM json_each(?))
+        AND ? NOT IN (SELECT value FROM json_each(p.withdrawn_roles_json))`)
+      .get(JSON.stringify(revisions), runId, now, member.lastPulledSeq, JSON.stringify(member.pointPulledSeqs), member.roleId);
     return row?.n === posts.length;
   }
 
@@ -775,9 +782,10 @@ export class BoardStore {
       JOIN board_runs r ON r.run_id=?
       JOIN board_posts p ON p.run_id=r.run_id AND p.seq=reason.value
       WHERE reason.value>? AND reason.value NOT IN (SELECT value FROM json_each(?))
+        AND ? NOT IN (SELECT value FROM json_each(p.withdrawn_roles_json))
         AND ${liveNoticePost}
       ORDER BY reason.value`).all(JSON.stringify(seqs), record.runId, member.lastPulledSeq,
-        JSON.stringify(member.pointPulledSeqs), now);
+        JSON.stringify(member.pointPulledSeqs), member.roleId, now);
     return rows.filter(row => row.status !== 'edited' || record.kind === 'decision_resume' || isStillTargeted?.(record, Number(row.seq)) !== false)
       .map(row => Number(row.seq));
   }
@@ -1495,8 +1503,8 @@ export class BoardStore {
            body, summary, mentions_json, explicit_mentions, kind, status_tag, decision_json,
            attachments_json, status, prior_status, retracted_at_ms,
            expires_at_ms, expire_after_stage_id, expire_after_stage_epoch,
-           call_id, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           call_id, created_at_ms, updated_at_ms, task_id, plan_snapshot_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
         post.runId,
         post.seq,
@@ -1525,6 +1533,8 @@ export class BoardStore {
         post.callId,
         post.createdAtMs,
         post.updatedAtMs,
+        post.taskId ?? null,
+        post.planSnapshot ? JSON.stringify(post.planSnapshot) : null,
       );
   }
 
@@ -1536,7 +1546,7 @@ export class BoardStore {
 
   hasDueExpiry(run: BoardRun, now: number): boolean {
     const row = this.prepare(`SELECT EXISTS(SELECT 1 FROM board_posts WHERE run_id=? AND status IN ('active','edited')
-      AND expires_at_ms<=?) OR EXISTS(SELECT 1 FROM board_posts WHERE run_id=? AND status IN ('active','edited')
+      AND expires_at_ms<=?) OR EXISTS(SELECT 1 FROM board_posts INDEXED BY idx_posts_stage_ttl WHERE run_id=? AND status IN ('active','edited')
       AND expire_after_stage_id IS NOT NULL AND (? IN ('completed','archived') OR expire_after_stage_epoch<?)) AS due`)
       .get(run.runId, now, run.runId, run.status, run.stageEpoch)!;
     return Boolean(row.due);
@@ -1567,6 +1577,48 @@ export class BoardStore {
       expire_after_stage_id,expire_after_stage_epoch,call_id,created_at_ms,updated_at_ms
       FROM board_posts WHERE run_id=? AND seq IN (SELECT seq FROM (${preview}) ${statuses}) ORDER BY seq`)
       .all(run.runId, ...params, ...(finished ? [] : [...params, run.stageEpoch])) as unknown as PostRow[];
+    return rows.map(mapPostRow);
+  }
+
+  /** Sparse context for ordinary Swarm point reads. Callers must fall back when
+   * expiry, receipts or relationships need the complete history. */
+  listPointReadCandidates(run: BoardRun, seqs: number[]): StoredBoardPost[] {
+    const rows = this.prepare(`SELECT * FROM board_posts WHERE run_id=? AND seq IN (
+      SELECT CAST(value AS INTEGER) FROM json_each(?)
+      UNION SELECT seq FROM (SELECT seq FROM board_posts WHERE run_id=? ORDER BY seq DESC LIMIT 1)
+      UNION SELECT MAX(seq) FROM board_posts WHERE run_id=? AND stage_epoch=? AND seq>?
+        AND status_tag IS NOT NULL AND status IN ('active','edited') AND superseded_by_seq IS NULL GROUP BY author_role
+      UNION SELECT seq FROM board_posts INDEXED BY idx_posts_run_kind_epoch WHERE run_id=? AND kind='decision' AND stage_epoch=?
+    ) ORDER BY seq`).all(run.runId, JSON.stringify(seqs), run.runId, run.runId,
+      run.stageEpoch, run.stageStartedSeq, run.runId, run.stageEpoch) as unknown as PostRow[];
+    return rows.map(mapPostRow);
+  }
+
+  /** Select just the requested window, using the run/seq primary key. */
+  listPageSeqs(runId: string, limit: number, beforeSeq?: number, aroundSeq?: number): number[] {
+    if (aroundSeq !== undefined) {
+      const queryBefore = (count: number) => this.prepare(`SELECT seq FROM board_posts WHERE run_id=? AND seq<? ORDER BY seq DESC LIMIT ?`)
+        .all(runId, aroundSeq, count).map(r => Number(r.seq)).reverse();
+      let before = queryBefore(Math.floor(limit / 2));
+      const after = this.prepare(`SELECT seq FROM board_posts WHERE run_id=? AND seq>=? ORDER BY seq LIMIT ?`)
+        .all(runId, aroundSeq, limit - before.length).map(r => Number(r.seq));
+      if (before.length + after.length < limit) before = queryBefore(limit - after.length);
+      return [...before, ...after];
+    }
+    return this.prepare(`SELECT seq FROM board_posts WHERE run_id=? AND seq<? ORDER BY seq DESC LIMIT ?`)
+      .all(runId, beforeSeq ?? Number.MAX_SAFE_INTEGER, limit).map(r => Number(r.seq)).reverse();
+  }
+
+  listPageCandidates(run: BoardRun, seqs: number[]): StoredBoardPost[] {
+    const rows = this.prepare(`SELECT * FROM board_posts WHERE run_id=? AND seq IN (
+      SELECT CAST(value AS INTEGER) FROM json_each(?) UNION SELECT 1
+      UNION SELECT MAX(seq) FROM board_posts WHERE run_id=? AND status_tag IS NOT NULL
+        AND status IN ('active','edited') AND superseded_by_seq IS NULL GROUP BY author_role
+      UNION SELECT MAX(seq) FROM board_posts WHERE run_id=? AND stage_epoch=? AND seq>?
+        AND status_tag IS NOT NULL AND status IN ('active','edited') AND superseded_by_seq IS NULL GROUP BY author_role
+      UNION SELECT seq FROM board_posts INDEXED BY idx_posts_run_kind_epoch WHERE run_id=? AND kind='decision' AND stage_epoch=?
+    ) ORDER BY seq`).all(run.runId, JSON.stringify(seqs), run.runId, run.runId,
+      run.stageEpoch, run.stageStartedSeq, run.runId, run.stageEpoch) as unknown as PostRow[];
     return rows.map(mapPostRow);
   }
 

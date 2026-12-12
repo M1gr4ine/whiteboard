@@ -33,6 +33,7 @@ import {
 } from '../chat/chatUtils';
 import {
   getMemberDotStatus,
+  formatDurationSpan,
   SquareBotAvatar,
   summarizePostBody,
 } from './swarmTypes';
@@ -45,6 +46,7 @@ export interface SwarmMembersTabProps {
   theme: 'dark' | 'light';
   reducedMotion: boolean;
   onFilterBoardByRole: (roleId: string, label: string) => void;
+  onTrackRole?: (roleId: string, label: string) => void;
   onSelectSeq?: (seq: number) => void;
   onMentionRole?: (roleId: string) => void;
   onRetryMember?: (roleId: string) => void;
@@ -58,6 +60,7 @@ export function SwarmMembersTab({
   theme,
   reducedMotion,
   onFilterBoardByRole,
+  onTrackRole,
   onSelectSeq,
   onMentionRole,
   onRetryMember,
@@ -67,7 +70,9 @@ export function SwarmMembersTab({
   const isSwarm = preset?.mode === 'swarm';
   const isCapabilityRun = isCapabilityWorkflow(preset);
   const [query, setQuery] = useState('');
-  const [standbyOpen, setStandbyOpen] = useState(true);
+  const [detailRoleId, setDetailRoleId] = useState<string | null>(null);
+  const [standbyOpen, setStandbyOpen] = useState(false);
+  const showStandby = Boolean(query.trim()) || standbyOpen;
 
   const coordinatorRoleId =
     preset?.coordinatorRoleId ??
@@ -127,7 +132,7 @@ export function SwarmMembersTab({
     return found && matchesQuery(found) ? found : null;
   }, [members, coordinatorRoleId, query, roles, providers, roleMap]);
 
-  const { activeTeam, standbyTeam } = useMemo(() => {
+  const { activeTeam, attentionTeam, standbyTeam } = useMemo(() => {
     const rest = members.filter(
       (m) =>
         m.roleId !== (preset?.coordinatorRoleId ?? members[0]?.roleId) &&
@@ -147,7 +152,10 @@ export function SwarmMembersTab({
         standby.push(m);
       }
     }
-    return { activeTeam: active, standbyTeam: standby };
+    const attention = (member: BoardRunMember) => Boolean(member.statusReason) ||
+      member.materialization === 'needs_attention' || getAwaitingExternalSeq(member) !== null ||
+      latestPostByRole.get(member.roleId)?.statusTag === 'blocked';
+    return { activeTeam: active.filter(m => !attention(m)), attentionTeam: active.filter(attention), standbyTeam: standby };
   }, [members, preset?.coordinatorRoleId, latestPostByRole, query, roles, providers, roleMap]);
 
   const renderMemberRow = (
@@ -170,7 +178,7 @@ export function SwarmMembersTab({
       prof?.reasoningEffort,
     );
     const effectiveSandbox =
-      member.effectiveSandboxMode ?? prof?.sandboxMode ?? 'workspace-write';
+      member.effectiveSandboxMode ?? prof?.sandboxMode;
     const latestPost = latestPostByRole.get(member.roleId) ?? null;
     const isStandby =
       member.materialization === 'standby' && !latestPost && !member.statusReason;
@@ -267,20 +275,6 @@ export function SwarmMembersTab({
                       : prof?.responsibilities || `@${member.roleId}`}
                   </span>
                 )}
-                {effectiveSandbox === 'read-only' && (
-                  <span
-                    className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[10px]"
-                    style={{
-                      backgroundColor:
-                        'var(--md-sys-color-surface-container-high)',
-                      color: 'var(--md-sys-color-on-surface-variant)',
-                    }}
-                    title="只读沙箱"
-                  >
-                    <Eye size={10} />
-                    <span>只读</span>
-                  </span>
-                )}
                 {member.executionMode === 'external' && (
                   <span
                     className="shrink-0 rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium"
@@ -299,26 +293,8 @@ export function SwarmMembersTab({
                 className="wb-mono flex shrink-0 items-center gap-1 text-[11px]"
                 style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
               >
-                <span className="max-w-[116px] truncate" title={modelLabel}>
-                  {modelLabel}
-                </span>
-                {reasoningDisplay && (
-                  <span
-                    data-testid={`member-effort-${member.roleId}`}
-                    className="rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium"
-                    style={{
-                      backgroundColor: reasoningDisplay.degraded
-                        ? 'var(--m3-status-waiting-container)'
-                        : 'var(--md-sys-color-surface-container-high)',
-                      color: reasoningDisplay.degraded
-                        ? 'var(--m3-status-waiting)'
-                        : 'var(--md-sys-color-on-surface-variant)',
-                    }}
-                    title={reasoningDisplay.tooltip}
-                  >
-                    {reasoningDisplay.badgeLabel}
-                  </span>
-                )}
+                <button type="button" aria-expanded={detailRoleId === member.roleId}
+                  onClick={() => setDetailRoleId(detailRoleId === member.roleId ? null : member.roleId)}>详情</button>
                 {latestPost && (
                   <>
                     <span>·</span>
@@ -336,8 +312,42 @@ export function SwarmMembersTab({
               </div>
             </div>
 
-            {/* Capability Run: always display model's 擅长 clearly */}
-            {isCapabilityRun && prof?.responsibilities && (
+            {detailRoleId === member.roleId && <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="wb-mono min-w-0 break-all">{modelLabel}</span>
+                {effectiveSandbox === 'read-only' && (
+                  <span
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[10px]"
+                    style={{
+                      backgroundColor:
+                        'var(--md-sys-color-surface-container-high)',
+                      color: 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                    title="只读沙箱"
+                  >
+                    <Eye size={10} />
+                    <span>只读</span>
+                  </span>
+                )}
+              {effectiveSandbox !== 'read-only' && <span>{effectiveSandbox === 'workspace-write' ? '可写工作区' : '权限未确定'}</span>}
+                {reasoningDisplay && (
+                  <span
+                    data-testid={`member-effort-${member.roleId}`}
+                    className="rounded-[5px] px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: reasoningDisplay.degraded
+                        ? 'var(--m3-status-waiting-container)'
+                        : 'var(--md-sys-color-surface-container-high)',
+                      color: reasoningDisplay.degraded
+                        ? 'var(--m3-status-waiting)'
+                        : 'var(--md-sys-color-on-surface-variant)',
+                    }}
+                    title={reasoningDisplay.tooltip}
+                  >
+                    {reasoningDisplay.badgeLabel}
+                  </span>
+                )}
+            </div>}
+            {detailRoleId === member.roleId && isCapabilityRun && prof?.responsibilities && (
               <div
                 data-testid={`swarm-member-strengths-${member.roleId}`}
                 className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug"
@@ -349,8 +359,8 @@ export function SwarmMembersTab({
             )}
 
             {/* Second row: status / latest post summary */}
-            <div className="mt-1 flex items-start justify-between gap-2">
-              <div className="min-w-0 flex-1 text-[12px] leading-snug">
+            <div className="mt-1 flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 flex-[1_1_132px] break-words text-[12px] leading-snug">
                 {member.statusReason ? (
                   <span style={{ color: 'var(--md-sys-color-error)' }}>
                     异常：{member.statusReason}
@@ -373,6 +383,7 @@ export function SwarmMembersTab({
                     >
                       {liveActivity.thoughtLine}
                     </div>
+                    <div className="text-[11px]">已记录活动时长 {formatDurationSpan(liveActivity.startedAtMs, liveActivity.updatedAtMs)}</div>
                     {latestLiveStep && (
                       <div
                         className="wb-mono truncate text-[11px]"
@@ -409,7 +420,7 @@ export function SwarmMembersTab({
               </div>
 
               {/* Subtle Quick Actions */}
-              <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+              <div className="flex shrink-0 flex-wrap items-center gap-1">
                 {member.statusReason && onRetryMember && (
                   <button
                     type="button"
@@ -448,6 +459,8 @@ export function SwarmMembersTab({
                   </button>
                 )}
 
+                {onTrackRole && <button type="button" className="m3-interactive rounded-lg px-2 text-[11px]"
+                  onClick={() => onTrackRole(member.roleId, `追踪：${displayName}`)}>追踪</button>}
                 {onMentionRole && (
                   <button
                     type="button"
@@ -466,7 +479,7 @@ export function SwarmMembersTab({
               </div>
             </div>
 
-            {member.tokensTotal > 0 && (
+            {detailRoleId === member.roleId && member.tokensTotal > 0 && (
               <div
                 className="wb-mono mt-1 text-[10.5px]"
                 style={{
@@ -484,7 +497,7 @@ export function SwarmMembersTab({
   };
 
   const noResults =
-    !coordinatorMember && activeTeam.length === 0 && standbyTeam.length === 0;
+    !coordinatorMember && attentionTeam.length === 0 && activeTeam.length === 0 && standbyTeam.length === 0;
 
   return (
     <div
@@ -567,6 +580,10 @@ export function SwarmMembersTab({
               </div>
             )}
 
+            {attentionTeam.length > 0 && <section aria-label="需要关注的成员" className="pt-3">
+              <h3 className="text-[11px] font-semibold">需要关注 · {attentionTeam.length}</h3>
+              {attentionTeam.map(m => renderMemberRow(m, false))}
+            </section>}
             {/* Active Team */}
             {activeTeam.length > 0 && (
               <div className="pt-3">
@@ -590,12 +607,13 @@ export function SwarmMembersTab({
               <div className="pt-3">
                 <button
                   type="button"
+                  aria-expanded={showStandby} disabled={Boolean(query.trim())}
                   onClick={() => setStandbyOpen((v) => !v)}
                   className="flex w-full items-center justify-between py-1 text-left text-[11px] font-semibold uppercase tracking-[0.06em]"
                   style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                 >
                   <span className="flex items-center gap-1">
-                    {standbyOpen ? (
+                    {showStandby ? (
                       <ChevronDown size={12} />
                     ) : (
                       <ChevronRight size={12} />
@@ -609,7 +627,8 @@ export function SwarmMembersTab({
 
                 <div
                   className="wb-accordion"
-                  data-collapsed={standbyOpen ? 'false' : 'true'}
+                  inert={!showStandby}
+                  data-collapsed={showStandby ? 'false' : 'true'}
                 >
                   <div className="wb-accordion-inner">
                     <div

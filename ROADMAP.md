@@ -1,13 +1,13 @@
 # 白板（Whiteboard）演进路线图
 
-> 当前版本：v0.2.2 · 最后核对：2026-12-11
+> 当前版本：v0.2.2 · 最后核对：2026-12-12
 
 ---
 
 ## 当前待办（Next）
 
 - [ ] **[P0] 托管驱动暂停/取消强中止保障**（`packages/server/src/drivers`）：为 `AcpDriver`（`agy acp --process-per-session`）增加 `session/cancel` 后的超时强杀与会话隔离恢复，并补齐 `ClaudeStreamDriver.cancelTurn()`，确保暂停运行后后台子进程立即停止执行。
-- [ ] **[P0] 长方案 Markdown 落地 `.md` 文件与编辑器直开 / 富文本渲染**（`packages/web` · `packages/server` · `apps/desktop`）：修复待确认卡片（`InlineDecisionCard`）将大段方案原文（含表格、标题、链接）直接以未渲染纯文本堆叠导致无法阅读的问题；对方案类长 Markdown 输出自动落盘为 `.md` 文件并提供一键在编辑器/IDE 中打开或独立渲染预览，同时支持拍板卡片展示精简摘要与结构化 Markdown。
+- [ ] **[P1] 长方案自动归档**（`apps/desktop`）：在已有手动导出基础上，补充可选的自动归档、存储位置与清理设置。
 
 ---
 
@@ -26,6 +26,13 @@
 ## 已完成（Shipped）
 
 ### Unreleased
+
+- [x] **[fix] 群聊标题与活动标签耳**（`packages/web`）：移除标题旁重复的编排按钮，让消息在标签耳空白处可见，并给末条消息和键盘定位保留空间。
+- [x] **[feat] Swarm 任务树与规划调整**（`packages/engine` · `packages/protocol` · `packages/server` · `packages/plugins`）：岗位与能力编排支持稳定任务 ID、子任务、锁定、合并、改派和按版本确认，SQLite v6 保存变更快照并撤销关联的未读旧派工。
+- [x] **[feat] 协作侧栏联动**（`packages/web`）：蜂巢按一级工作组展示，流转按成员对筛选，看板支持按序号回放返回、跟随与独立阅读，总览和成员页突出待处理事项。
+- [x] **[feat] 长方案阅读与 Markdown 导出**（`packages/web` · `apps/desktop`）：决策卡提供简报与原文入口，桌面主窗口支持按需保存并用系统记事本打开，网页与嵌入端提供下载。
+- [x] **[feat] 会话输入与定位**（`packages/web`）：隔离草稿、附件及编辑状态，支持发送预览、失败重试、选文引用、快捷查找、阅读位置返回与项目布局记忆。
+- [x] **[perf] 长会话点读与分页**（`packages/engine` · `packages/server` · `packages/web`）：普通 Swarm 点读按索引获取上下文，首屏独立返回需求及待确认项，历史按需加载并与增量事件合并，复用有效镜像并按可见范围挂载正文。
 
 - [x] **[feat] 岗位编排新增默认方案顾问岗位 `@advisor`**（`packages/protocol` · `packages/engine` · `packages/server` · `packages/web` · `packages/plugins`）：在岗位编排（`swarm-auto`）新增只读默认岗位 `@advisor`（方案顾问，默认 Codex `gpt-6.2-astra` / `xhigh` 思考档）用于方案事实核查与建议，并完成 SQLite schema v5 平滑迁移、主导人提示词/技能同步与前端展示适配。
 

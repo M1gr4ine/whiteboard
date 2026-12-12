@@ -47,7 +47,13 @@ import {
 } from '../chat/chatUtils';
 import { SwarmSidePanel } from '../swarm/SwarmSidePanel';
 
+import { exportMarkdown } from '../../api/exportMarkdown';
+import type { SwarmPlanEdit } from '@whiteboard/protocol';
+
 export interface EmbeddedBoardViewProps {
+  hasOlder?: boolean;
+  onRequestHistory?: () => Promise<void>;
+  onEditPlan?: (edit: SwarmPlanEdit) => Promise<void>;
   transport: BoardDataTransport;
   loading: boolean;
   error: string | null;
@@ -102,6 +108,7 @@ function parseInlineMentions(
 
 export function EmbeddedBoardView({
   transport,
+  hasOlder, onRequestHistory, onEditPlan,
   loading,
   error,
   connectionState,
@@ -126,11 +133,17 @@ export function EmbeddedBoardView({
 }: EmbeddedBoardViewProps) {
   const isLight = theme === 'light';
   const [boardFocusSeq, setBoardFocusSeq] = useState<{
+    runId: string;
     seq: number;
     nonce: number;
   } | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
-  const [noteDraft, setNoteDraft] = useState('');
+  const draftKey = activeRunDetail?.run.runId ?? '';
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const noteDraft = notes[draftKey] ?? '';
+  const setNoteDraft = useCallback((text: string | ((prev: string) => string)) => {
+    setNotes(prev => ({ ...prev, [draftKey]: typeof text === 'string' ? text : text(prev[draftKey] ?? '') }));
+  }, [draftKey]);
   const [sendingNote, setSendingNote] = useState(false);
   const [togglingState, setTogglingState] = useState(false);
   const [retryingRole, setRetryingRole] = useState<string | null>(null);
@@ -171,8 +184,8 @@ export function EmbeddedBoardView({
   }, [connectionState]);
 
   const handleFocusSeqInBoard = useCallback((seq: number) => {
-    setBoardFocusSeq({ seq, nonce: Date.now() });
-  }, []);
+    setBoardFocusSeq({ seq, nonce: Date.now(), runId: draftKey });
+  }, [draftKey]);
 
   const handleInsertMention = useCallback((roleId: string) => {
     const token = `@${roleId} `;
@@ -185,7 +198,7 @@ export function EmbeddedBoardView({
     window.requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
-  }, []);
+  }, [setNoteDraft]);
 
   const openDecisions = useMemo(() => {
     if (!activeRunDetail) return [];
@@ -239,7 +252,7 @@ export function EmbeddedBoardView({
         ...(mentions.length > 0 ? { mentions } : {}),
       });
       if (res && res.posted) {
-        setNoteDraft('');
+        setNoteDraft(current => current === noteDraft ? '' : current);
       }
     } finally {
       setSendingNote(false);
@@ -747,6 +760,8 @@ export function EmbeddedBoardView({
             return (
               <InlineDecisionCard
                 key={dec.decisionId}
+                runId={run.runId}
+                onOpenInBoard={handleFocusSeqInBoard}
                 seq={dec.seq}
                 decision={dec.spec}
                 speakerName={speaker}
@@ -773,6 +788,8 @@ export function EmbeddedBoardView({
       {/* Main Reused 4-Tab Swarm Side Panel (`layout="embedded"`) */}
       <SwarmSidePanel
         layout="embedded"
+        hasOlder={hasOlder} onRequestHistory={onRequestHistory} onEditPlan={onEditPlan}
+        onExportMarkdown={seq => exportMarkdown(activeRunDetail.posts.find(p => p.seq === seq), false, true)}
         runDetail={activeRunDetail}
         roles={roles}
         providers={providers}
@@ -784,7 +801,7 @@ export function EmbeddedBoardView({
           connectionState === 'reconnecting' ||
           connectionState === 'offline'
         }
-        focusSeq={boardFocusSeq}
+        focusSeq={boardFocusSeq?.runId === run.runId ? boardFocusSeq : null}
         theme={theme}
         reducedMotion={reducedMotion}
         onSelectSeq={handleFocusSeqInBoard}

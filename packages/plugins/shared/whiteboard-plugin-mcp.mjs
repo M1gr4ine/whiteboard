@@ -23,7 +23,7 @@ const panelMeta = {
   ui: { resourceUri: uri }, 'openai/ui': { entrypoints: [{ type: 'thread' }] },
   'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Whiteboard' }] },
 };
-const uiActions = ['bootstrap', 'changes', 'answerCard', 'postNote', 'pauseRun', 'recoverRun', 'retryMember', 'attachment'];
+const uiActions = ['bootstrap', 'changes', 'answerCard', 'postNote', 'pauseRun', 'recoverRun', 'retryMember', 'attachment', 'editPlan', 'runPage'];
 const str = { type: 'string' }, num = { type: 'integer' }, bool = { type: 'boolean' }, obj = { type: 'object' };
 const array = items => ({ type: 'array', items });
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -31,19 +31,19 @@ function tool(name, description, inputSchema, meta, extra = {}) {
   return { name: 'whiteboard_' + name, description, inputSchema, ...extra, ...(meta && { _meta: meta }) };
 }
 const tools = [
-  tool('start_swarm', '显式启动或复用当前会话的 Swarm，由调用界面的主模型负责。', schema({ requirement: str, title: str, forceNew: bool, callId: str }, ['requirement'])),
+  tool('start_swarm', '显式启动或复用当前会话的 Swarm，由调用界面的主模型负责。presetId 可选 swarm-auto（默认岗位）或 swarm-capability（能力）。', schema({ requirement: str, title: str, presetId: { type: 'string', enum: ['swarm-auto', 'swarm-capability'] }, forceNew: bool, callId: str }, ['requirement'])),
   tool('open_board', '打开当前会话已绑定的看板。不创建任务，不标记已读。', schema({}), panelMeta, { title: 'Whiteboard', annotations: { readOnlyHint: true, openWorldHint: false } }),
   tool('read', '拉取未读或指定帖号；仅此模型通道推进成员游标。', schema({ since: num, seqs: array(num), limit: num, summaryOnly: bool, includeAll: bool })),
   tool('post', '以当前成员身份发帖；完成前处理未读，使用 pullAckToken 确认。', schema({
     text: str, summary: str, kind: str, statusTag: str, mentions: array(str), waitFor: array(str), replyTo: num, supersedes: num,
     ttlMs: num, expireAfterCurrentStage: bool, expectedStageEpoch: num, pullAckToken: str,
-    swarmPlan: obj, sessionTitle: str, attachments: array(obj), callId: str,
+    expectedPlanSeq: num, taskId: str, swarmPlan: obj, sessionTitle: str, attachments: array(obj), callId: str,
   }, ['text'])),
   tool('ask_user', '向用户发出决策卡。每个选项包含 id、label。', schema({
-    question: str, whyAsking: str, options: array(schema({ id: str, label: str, description: str, recommended: bool }, ['id', 'label'])),
+    taskId: str, question: str, whyAsking: str, options: array(schema({ id: str, label: str, description: str, recommended: bool }, ['id', 'label'])),
     category: str, multiSelect: bool, freeformAllowed: bool, targetRoleIds: array(str), sessionTitle: str, callId: str,
   }, ['question', 'whyAsking', 'options'])),
-  tool('edit', '编辑尚未被目标成员拉取的帖子。', schema({ seq: num, text: str, summary: str, mentions: array(str), callId: str }, ['seq', 'text'])),
+  tool('edit', '编辑尚未被目标成员拉取的帖子。', schema({ seq: num, text: str, summary: str, mentions: array(str), expectedPlanSeq: num, callId: str }, ['seq', 'text'])),
   tool('retract', '撤回尚未被目标成员拉取的帖子。', schema({ seq: num, callId: str }, ['seq'])),
   tool('status', '查看当前任务与成员状态。', schema({})),
   tool('ui_request', '仅供当前面板转发用户操作。', schema({
@@ -67,7 +67,7 @@ function resolveSessionId(meta) {
 }
 
 function compactPost(p, summaryOnly) {
-  return { seq: p.seq, author: p.authorRole, kind: p.kind, statusTag: p.statusTag, replyTo: p.replyToSeq,
+  return { seq: p.seq, taskId: p.taskId, withdrawnRoleIds: p.withdrawnRoleIds, author: p.authorRole, kind: p.kind, statusTag: p.statusTag, replyTo: p.replyToSeq,
     supersedes: p.supersedesSeq, supersedesPulledSeq: p.supersedesPulledSeq,
     mentions: p.mentions, ...(summaryOnly ? { summary: p.summary || p.body.slice(0, 280) } : { body: p.body }),
     decision: p.decision, expiresAtMs: p.expiresAtMs, expireAfterStageEpoch: p.expireAfterStageEpoch,
@@ -76,13 +76,13 @@ function compactPost(p, summaryOnly) {
 
 function compactResult(method, result, summaryOnly) {
   if (method === 'read') {
-    return { stageEpoch: result.stageEpoch, runStatus: result.runStatus, lastPulledSeq: result.lastPulledSeq,
+    return { stageEpoch: result.stageEpoch, swarmPlan: result.swarmPlan, runStatus: result.runStatus, lastPulledSeq: result.lastPulledSeq,
       posts: result.posts.map(p => compactPost(p, summaryOnly)), tombstones: result.tombstones,
       pullAckToken: result.pullAckToken, decisions: result.activeDecisions?.map(d => ({ seq: d.seq, ...d.spec })) };
   }
   if (result.unreadPosts) return { ...result, unreadPosts: result.unreadPosts.map(p => compactPost(p, false)) };
   if (result.posted || result.ok) {
-    return { posted: result.posted, ok: result.ok, seq: result.post?.seq ?? result.seq,
+    return { posted: result.posted, planSeq: result.post?.planSnapshot?.updatedBySeq, ok: result.ok, seq: result.post?.seq ?? result.seq,
       stageEpoch: result.stageAdvanced?.stageEpoch ?? result.post?.stageEpoch,
       runStatus: result.stageAdvanced?.runStatus, woken: result.doorbellTargets, decisionId: result.decisionId,
       undoDeadlineMs: result.undoDeadlineMs, idempotentReplay: result.idempotentReplay };
@@ -127,7 +127,8 @@ async function callTool({ name, arguments: args = {}, _meta }) {
   if (name === 'whiteboard_start_swarm') {
     if (!args.requirement?.trim()) throw new Error('启动 Swarm 需要提供具体需求。');
     const result = await agentRequest(await ensureInstance(), 'attach', {
-      ...args, ...identity, workspaceCwd: session.workspaceCwd, model: session.model, modelSource: session.modelSource,
+      ...args, ...identity, ...(!args.forceNew && binding?.runId ? { runId: binding.runId } : {}),
+      workspaceCwd: session.workspaceCwd, model: session.model, modelSource: session.modelSource,
     });
     binding = { runId: result.run.runId };
     await saveBinding(session, binding.runId);

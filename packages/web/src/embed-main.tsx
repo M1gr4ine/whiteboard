@@ -59,6 +59,7 @@ export function EmbedRootApp() {
   const {
     state,
     refreshAll,
+    hasOlder, requestHistory, editPlan,
     selectRun,
     postMessage,
     answerDecision,
@@ -106,6 +107,7 @@ export function EmbedRootApp() {
           }}
         >
           <EmbeddedBoardView
+              hasOlder={hasOlder} onRequestHistory={requestHistory} onEditPlan={editPlan}
             transport={transport}
             loading={state.loading}
             error={state.error}

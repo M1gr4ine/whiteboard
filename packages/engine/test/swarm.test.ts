@@ -129,6 +129,7 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
       expectedStageEpoch: afterDispatch.run.stageEpoch,
       pullAckToken: leadTryDone.pullAckToken,
       swarmPlan: {
+        expectedPlanSeq: dispatchRes.post.seq,
         goal: '核查代码事实并评估性能',
         groups: [
           { id: 'fact', title: '源码事实核查', ownerRoleIds: ['reviewer'], status: 'done', summary: '核查通过' },

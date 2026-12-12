@@ -1,36 +1,13 @@
-import type { BoardAskUserRequest, BoardDecisionOption, BoardPostRequest, SwarmWorkGroup } from '@whiteboard/protocol';
+import { parsePlan } from '@whiteboard/engine';
+import type { BoardAskUserRequest, BoardDecisionOption, BoardPostRequest } from '@whiteboard/protocol';
 
 export type AgentReceipt =
   | { action: 'no_op' }
-  | ({ action: 'post'; reuseBody?: boolean } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'waitFor' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan' | 'sessionTitle'>)
-  | ({ action: 'ask_user' } & Pick<BoardAskUserRequest, 'question' | 'whyAsking' | 'options' | 'sessionTitle'>);
+  | ({ action: 'post'; reuseBody?: boolean } & Pick<BoardPostRequest, 'kind' | 'statusTag' | 'mentions' | 'waitFor' | 'replyTo' | 'summary' | 'pullAckToken' | 'swarmPlan' | 'expectedPlanSeq' | 'taskId' | 'sessionTitle'>)
+  | ({ action: 'ask_user' } & Pick<BoardAskUserRequest, 'question' | 'whyAsking' | 'options' | 'sessionTitle' | 'taskId'>);
 
 export interface ParsedAgentOutput { body: string; receipt: AgentReceipt }
 
-function validSwarmGroup(value: unknown): value is SwarmWorkGroup {
-  if (!value || typeof value !== 'object') return false;
-  const g = value as Record<string, unknown>;
-  return typeof g.title === 'string' && !!g.title.trim()
-    && (g.id === undefined || (typeof g.id === 'string' && !!g.id.trim()))
-    && Array.isArray(g.ownerRoleIds) && g.ownerRoleIds.every(r => typeof r === 'string')
-    && (g.status === undefined || ['pending', 'in_progress', 'done', 'blocked'].includes(String(g.status)))
-    && (g.summary === undefined || typeof g.summary === 'string');
-}
-
-function parseSwarmPlan(raw: unknown): BoardPostRequest['swarmPlan'] | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const p = raw as Record<string, unknown>;
-  if (typeof p.goal !== 'string' || !p.goal.trim() || !Array.isArray(p.groups) || !p.groups.length) return undefined;
-  const validGroups = p.groups.filter(validSwarmGroup).map((g, i) => ({
-    id: (g.id?.trim() || `group-${i + 1}`),
-    title: g.title.trim(),
-    ownerRoleIds: g.ownerRoleIds,
-    status: g.status ?? 'pending',
-    ...(g.summary?.trim() ? { summary: g.summary.trim() } : {}),
-  }));
-  if (!validGroups.length) return undefined;
-  return { goal: p.goal.trim(), groups: validGroups };
-}
 
 function validOption(value: unknown): value is BoardDecisionOption {
   if (!value || typeof value !== 'object') return false;
@@ -46,21 +23,28 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
   if (!opening) return fallback;
   const tail = rawText.slice(opening.index! + opening[0].length);
   const block = /^([\s\S]+?)\r?\n\x60{3}\s*$/.exec(tail);
-  if (!block) return fallback;
+  // Never publish a malformed dispatch or a private acknowledgement as fallback prose.
+  const invalidReceipt = () => {
+    if (/"(?:swarmPlan|taskId|expectedPlanSeq|pullAckToken)"\s*:/.test(tail))
+      throw new Error('Invalid Whiteboard planning or acknowledgement receipt');
+    return fallback;
+  };
+  if (!block) return invalidReceipt();
   let data;
   try { data = JSON.parse(block[1]); }
-  catch { return fallback; }
+  catch { return invalidReceipt(); }
   const body = rawText.slice(0, opening.index).trimEnd();
   if (data?.action === 'no_op') return { body, receipt: { action: 'no_op' } };
   if (data?.action === 'ask_user') {
-    const { question, whyAsking, options, sessionTitle } = data;
+    const { question, whyAsking, options, sessionTitle, taskId } = data;
+    if (taskId !== undefined && (typeof taskId !== 'string' || !taskId.trim())) return invalidReceipt();
     if (typeof question !== 'string' || !question.trim() || typeof whyAsking !== 'string'
         || !Array.isArray(options) || !options.length || !options.every(validOption)
-        || (sessionTitle !== undefined && typeof sessionTitle !== 'string')) return fallback;
+        || (sessionTitle !== undefined && typeof sessionTitle !== 'string')) return invalidReceipt();
     const cleanTitle = sessionTitle?.trim();
-    return { body, receipt: { action: 'ask_user', question, whyAsking, options, ...(cleanTitle ? { sessionTitle: cleanTitle } : {}) } };
+    return { body, receipt: { action: 'ask_user', question, whyAsking, options, ...(taskId ? { taskId: taskId.trim() } : {}), ...(cleanTitle ? { sessionTitle: cleanTitle } : {}) } };
   }
-  if (data?.action !== 'post' && !(data?.action === undefined && typeof data?.statusTag === 'string')) return fallback;
+  if (data?.action !== 'post' && !(data?.action === undefined && typeof data?.statusTag === 'string')) return invalidReceipt();
   const { reuseBody, kind = 'deliverable', statusTag, mentions, waitFor, replyTo, summary, pullAckToken, swarmPlan: rawSwarmPlan, sessionTitle } = data;
   if (!['note', 'deliverable', 'status'].includes(kind)
       || (statusTag !== undefined && !['done', 'approved', 'blocked', 'changes-requested'].includes(statusTag))
@@ -70,8 +54,14 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
       || (replyTo !== undefined && !(Number.isSafeInteger(replyTo) && replyTo > 0))
       || (summary != null && typeof summary !== 'string')
       || (sessionTitle !== undefined && typeof sessionTitle !== 'string')
-      || (pullAckToken !== undefined && typeof pullAckToken !== 'string')) return fallback;
-  const swarmPlan = parseSwarmPlan(rawSwarmPlan);
+      || (pullAckToken !== undefined && typeof pullAckToken !== 'string')) return invalidReceipt();
+  if (data.expectedPlanSeq !== undefined && (!Number.isSafeInteger(data.expectedPlanSeq) || data.expectedPlanSeq < 0)) {
+    throw new Error('Invalid expectedPlanSeq');
+  }
+  const swarmPlan = rawSwarmPlan === undefined ? undefined : parsePlan(rawSwarmPlan);
+  if (data.taskId !== undefined && (typeof data.taskId !== 'string' || !data.taskId.trim())) {
+    throw new Error('Invalid taskId');
+  }
   const cleanTitle = sessionTitle?.trim();
   return {
     body,
@@ -86,6 +76,8 @@ export function parseAgentTurnOutput(rawText: string): ParsedAgentOutput {
       summary: summary?.trim(),
       pullAckToken,
       ...(swarmPlan ? { swarmPlan } : {}),
+      ...(data.expectedPlanSeq !== undefined ? { expectedPlanSeq: data.expectedPlanSeq } : {}),
+      ...(data.taskId ? { taskId: data.taskId.trim() } : {}),
       ...(cleanTitle ? { sessionTitle: cleanTitle } : {}),
     },
   };

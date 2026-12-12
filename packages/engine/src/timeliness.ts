@@ -372,7 +372,7 @@ export function isRelevantPostForRole(
 }
 
 export function isPostAddressedToRole(
-  post: Pick<BoardPost, 'authorRole' | 'kind' | 'mentions' | 'explicitMentions'> & Partial<Pick<BoardPost, 'statusTag'>>,
+  post: Pick<BoardPost, 'authorRole' | 'kind' | 'mentions' | 'explicitMentions'> & Partial<Pick<BoardPost, 'statusTag' | 'withdrawnRoleIds'>>,
   roleId: string,
   swarmCoordinatorRoleId?: string | null,
   replyToAuthorRole?: string | null,
@@ -380,6 +380,7 @@ export function isPostAddressedToRole(
   authorTemplateRoleId?: string | null,
   swarmStyle?: SwarmStyle | null,
 ): boolean {
+  if (post.withdrawnRoleIds?.includes(roleId)) return false;
   if (post.authorRole === roleId) {
     return false;
   }

@@ -1,0 +1,191 @@
+{
+  "mode": "performance",
+  "baselineCommit": "4ec83175b983458226087774865b1b3f1787c28c",
+  "node": "v24.21.0",
+  "sqlite": "3.53.4",
+  "platform": "win32",
+  "arch": "x64",
+  "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+  "samplesPerRound": 100,
+  "rounds": 3,
+  "conditions": "Synthetic file-backed SQLite, one Swarm run, 1 KiB bodies, one unresolved decision at seq 11, status every 100th post; warm connection, OS file cache not flushed, concurrent development load. Measures engine bootstrap plus JSON serialization, excludes HTTP, network and UI rendering. Prior bootstrap cache and current implementation remain enabled.",
+  "groups": [
+    {
+      "n": 100,
+      "mixed": true,
+      "requestsPerVersion": 300,
+      "oldMs": {
+        "p50": 0.7092000000000098,
+        "p95": 1.1462000000000216,
+        "max": 1.86099999999999
+      },
+      "pagedMs": {
+        "p50": 1.0004999999999882,
+        "p95": 1.702699999999993,
+        "max": 3.523699999999991
+      },
+      "rounds": [
+        {
+          "oldMs": {
+            "p50": 0.7775999999999499,
+            "p95": 1.2088999999999999,
+            "max": 1.86099999999999
+          },
+          "pagedMs": {
+            "p50": 1.0557000000000016,
+            "p95": 1.83340000000004,
+            "max": 3.523699999999991
+          }
+        },
+        {
+          "oldMs": {
+            "p50": 0.68850000000009,
+            "p95": 1.0942999999999756,
+            "max": 1.4052000000000362
+          },
+          "pagedMs": {
+            "p50": 0.9815000000000964,
+            "p95": 1.5332999999999402,
+            "max": 2.0570000000000164
+          }
+        },
+        {
+          "oldMs": {
+            "p50": 0.6624000000000478,
+            "p95": 1.0431999999999562,
+            "max": 1.2019999999999982
+          },
+          "pagedMs": {
+            "p50": 0.9601000000000113,
+            "p95": 1.5450000000000728,
+            "max": 2.808499999999981
+          }
+        }
+      ],
+      "speedupP95": 0.67316614788279,
+      "fullBytes": 176906,
+      "pageBytes": 100821,
+      "bootstrapMetadataEqual": true,
+      "pageAndPinnedEqual": true,
+      "fullHistoryReassembledEqual": true
+    },
+    {
+      "n": 1000,
+      "mixed": true,
+      "requestsPerVersion": 300,
+      "oldMs": {
+        "p50": 6.241999999999962,
+        "p95": 8.663500000000113,
+        "max": 11.568700000000263
+      },
+      "pagedMs": {
+        "p50": 1.1641999999997097,
+        "p95": 1.8191999999999098,
+        "max": 4.3641999999999825
+      },
+      "rounds": [
+        {
+          "oldMs": {
+            "p50": 6.178899999999885,
+            "p95": 8.581300000000056,
+            "max": 9.737499999999955
+          },
+          "pagedMs": {
+            "p50": 1.1752999999998792,
+            "p95": 1.8191999999999098,
+            "max": 2.956099999999992
+          }
+        },
+        {
+          "oldMs": {
+            "p50": 6.077899999999772,
+            "p95": 8.230399999999918,
+            "max": 9.714300000000094
+          },
+          "pagedMs": {
+            "p50": 1.074100000000044,
+            "p95": 1.5224000000002889,
+            "max": 4.3641999999999825
+          }
+        },
+        {
+          "oldMs": {
+            "p50": 6.716799999999694,
+            "p95": 8.88650000000007,
+            "max": 11.568700000000263
+          },
+          "pagedMs": {
+            "p50": 1.2975999999998749,
+            "p95": 2.029700000000048,
+            "max": 2.175799999999981
+          }
+        }
+      ],
+      "speedupP95": 4.7622581354444495,
+      "fullBytes": 1607943,
+      "pageBytes": 100978,
+      "bootstrapMetadataEqual": true,
+      "pageAndPinnedEqual": true,
+      "fullHistoryReassembledEqual": true
+    },
+    {
+      "n": 10000,
+      "mixed": true,
+      "requestsPerVersion": 300,
+      "oldMs": {
+        "p50": 62.52930000000015,
+        "p95": 75.88680000000022,
+        "max": 86.74179999999978
+      },
+      "pagedMs": {
+        "p50": 2.9857999999994718,
+        "p95": 4.143399999999929,
+        "max": 24.769399999999223
+      },
+      "rounds": [
+        {
+          "oldMs": {
+            "p50": 66.27929999999924,
+            "p95": 78.4373000000005,
+            "max": 85.35360000000037
+          },
+          "pagedMs": {
+            "p50": 3.0369999999993524,
+            "p95": 4.278300000000854,
+            "max": 24.769399999999223
+          }
+        },
+        {
+          "oldMs": {
+            "p50": 62.72350000000006,
+            "p95": 74.76590000000033,
+            "max": 86.74179999999978
+          },
+          "pagedMs": {
+            "p50": 3.032199999997829,
+            "p95": 4.090799999999945,
+            "max": 24.366500000000087
+          }
+        },
+        {
+          "oldMs": {
+            "p50": 60.610499999998865,
+            "p95": 65.74850000000151,
+            "max": 77.64870000000155
+          },
+          "pagedMs": {
+            "p50": 2.8892000000014377,
+            "p95": 3.653999999998632,
+            "max": 21.27059999999983
+          }
+        }
+      ],
+      "speedupP95": 18.315103538157437,
+      "fullBytes": 15945223,
+      "pageBytes": 101135,
+      "bootstrapMetadataEqual": true,
+      "pageAndPinnedEqual": true,
+      "fullHistoryReassembledEqual": true
+    }
+  ]
+}

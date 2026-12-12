@@ -36,18 +36,23 @@ export interface DeltaApplyResult {
 const NO_EFFECT: DeltaSyncEffect = { kind: 'none' };
 const REFRESH_ALL_EFFECT: DeltaSyncEffect = { kind: 'refresh_all' };
 
+function lowerBound(posts: readonly BoardPost[], seq: number) {
+  let lo = 0, hi = posts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (posts[mid].seq < seq) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 function upsertPostSorted(posts: BoardPost[], incoming: BoardPost): BoardPost[] {
-  const idx = posts.findIndex((p) => p.seq === incoming.seq);
-  if (idx >= 0) {
-    const next = posts.slice();
-    next[idx] = incoming;
-    return next;
-  }
-  if (posts.length === 0 || posts[posts.length - 1].seq < incoming.seq) {
-    return [...posts, incoming];
-  }
-  const next = [...posts, incoming];
-  next.sort((a, b) => a.seq - b.seq);
+  if (!posts.length || posts[posts.length - 1].seq < incoming.seq) return [...posts, incoming];
+  const idx = lowerBound(posts, incoming.seq);
+  const existing = posts[idx];
+  if (existing.seq === incoming.seq && existing.globalRevision > incoming.globalRevision) return posts;
+  const next = posts.slice();
+  next.splice(idx, existing.seq === incoming.seq ? 1 : 0, incoming);
   return next;
 }
 
@@ -57,31 +62,22 @@ function upsertPostSorted(posts: BoardPost[], incoming: BoardPost): BoardPost[] 
  */
 export function recomputeDeadChains(posts: BoardPost[]): BoardPost[] {
   if (posts.length === 0) return posts;
-  const bySeq = new Map<number, BoardPost>();
-  for (const p of posts) bySeq.set(p.seq, p);
-
-  let mutated = false;
-  const next = posts.map((post) => {
-    let leaf = post;
-    let guard = 0;
-    while (leaf.supersededBySeq !== null && guard < posts.length) {
-      const succ = bySeq.get(leaf.supersededBySeq);
-      if (!succ) break;
-      leaf = succ;
-      guard++;
+  // Posts are ordered by seq and a successor always has a larger seq. Visit
+  // each leaf before its ancestors, preserving a server verdict across a gap.
+  const deadBySeq = new Map<number, boolean>();
+  let next: BoardPost[] | undefined;
+  for (let i = posts.length - 1; i >= 0; i--) {
+    const post = posts[i];
+    const dead = post.supersededBySeq === null
+      ? post.status === 'retracted' || post.status === 'expired' || Boolean(post.isDeadChain)
+      : deadBySeq.get(post.supersededBySeq) ?? Boolean(post.isDeadChain);
+    deadBySeq.set(post.seq, dead);
+    if (Boolean(post.isDeadChain) !== dead) {
+      next ??= posts.slice();
+      next[i] = { ...post, isDeadChain: dead };
     }
-    const dead =
-      leaf.status === 'retracted' ||
-      leaf.status === 'expired' ||
-      Boolean(leaf.isDeadChain && leaf === post);
-    if (Boolean(post.isDeadChain) === dead) {
-      return post;
-    }
-    mutated = true;
-    return { ...post, isDeadChain: dead };
-  });
-
-  return mutated ? next : posts;
+  }
+  return next ?? posts;
 }
 
 function summarizePostNote(post: BoardPost): string | null {
@@ -129,13 +125,13 @@ function isPostTargetedToRole(
   post: BoardPost,
   roleId: string,
   members: readonly BoardRunMember[],
-  bySeq: ReadonlyMap<number, BoardPost>,
+  posts: readonly BoardPost[],
 ): boolean {
   if (post.authorRole === roleId) return false;
   const enrolled = new Set(members.map((m) => m.roleId));
   if (!enrolled.has(roleId)) return false;
 
-  if (post.mentions.some((m) => m === 'at-all' || m === '@all')) {
+  if (post.authorRole === 'user' || post.authorRole === 'system' || post.mentions.some((m) => m === 'at-all' || m === '@all')) {
     return true;
   }
   const explicitRoles = post.mentions
@@ -144,16 +140,43 @@ function isPostTargetedToRole(
   if (explicitRoles.length > 0) {
     return explicitRoles.includes(roleId);
   }
-  if (post.explicitMentions) {
+  if (post.explicitMentions || post.mentions.includes('@user')) {
     return false;
   }
   if (post.replyToSeq !== null) {
-    const parentAuthor = bySeq.get(post.replyToSeq)?.authorRole;
+    const parent = posts[lowerBound(posts, post.replyToSeq)];
+    const parentAuthor = parent?.seq === post.replyToSeq ? parent.authorRole : null;
     if (parentAuthor && enrolled.has(parentAuthor) && parentAuthor !== post.authorRole) {
       return parentAuthor === roleId;
     }
   }
-  return true;
+  return false;
+}
+
+function markPulled(posts: BoardPost[], members: BoardRunMember[], before: BoardRunMember, after: BoardRunMember) {
+  const indices = new Set<number>();
+  if (after.lastPulledSeq > before.lastPulledSeq) {
+    for (let i = lowerBound(posts, before.lastPulledSeq + 1); i < posts.length && posts[i].seq <= after.lastPulledSeq; i++) {
+      indices.add(i);
+    }
+  }
+  const prior = new Set(before.pointPulledSeqs);
+  for (const seq of after.pointPulledSeqs) {
+    if (prior.has(seq)) continue;
+    const idx = lowerBound(posts, seq);
+    if (posts[idx]?.seq === seq) indices.add(idx);
+  }
+  let result = posts;
+  for (const idx of indices) {
+    const post = posts[idx];
+    if (!isPostTargetedToRole(post, after.roleId, members, posts)) continue;
+    const readers = post.pulledByRoleIds ?? [];
+    if (readers.includes(after.roleId) && post.canEditInPlace === false) continue;
+    if (result === posts) result = posts.slice();
+    result[idx] = { ...post, canEditInPlace: false,
+      pulledByRoleIds: readers.includes(after.roleId) ? readers : [...readers, after.roleId] };
+  }
+  return result;
 }
 
 function patchRunCardAt(
@@ -356,6 +379,7 @@ export function applyBoardDelta(
         nextDetail = {
           ...detail,
           members: nextMembers,
+          posts: prevMember ? markPulled(detail.posts, nextMembers, prevMember, event.member) : detail.posts,
           run: {
             ...detail.run,
             tokensTotal: rolledTokens,
@@ -454,30 +478,7 @@ export function applyBoardDelta(
         updatedAtMs: Math.max(prevMember.updatedAtMs, event.timestampMs),
       };
 
-      const sweptSet = new Set<number>(event.sweptSeqs);
-      const bySeq = new Map(detail.posts.map((p) => [p.seq, p]));
-      const nextPosts = detail.posts.map((post) => {
-        const covered =
-          post.seq <= nextLastPulled || sweptSet.has(post.seq);
-        if (
-          !covered ||
-          !isPostTargetedToRole(post, event.roleId, nextMembers, bySeq)
-        ) {
-          return post;
-        }
-        const prevPulled = post.pulledByRoleIds ?? [];
-        const hasRole = prevPulled.includes(event.roleId);
-        if (hasRole && post.canEditInPlace === false) {
-          return post;
-        }
-        return {
-          ...post,
-          pulledByRoleIds: hasRole
-            ? prevPulled
-            : [...prevPulled, event.roleId],
-          canEditInPlace: false,
-        };
-      });
+      const nextPosts = markPulled(detail.posts, nextMembers, prevMember, nextMembers[mIdx]);
 
       return {
         state: {
@@ -654,6 +655,8 @@ export function applyBoardDelta(
             posts: nextPosts,
             run: {
               ...detail.run,
+              ...(event.post.planSnapshot && (detail.run.swarmPlan?.updatedBySeq ?? 0) < event.post.seq
+                ? { swarmPlan: event.post.planSnapshot } : {}),
               nextSeq: Math.max(detail.run.nextSeq, event.post.seq + 1),
               updatedAtMs: Math.max(
                 detail.run.updatedAtMs,
@@ -691,10 +694,10 @@ export function applyBoardDelta(
         };
       }
 
-      if (!detail.posts.some((p) => p.seq === event.post.seq)) {
+      if (detail.posts[lowerBound(detail.posts, event.post.seq)]?.seq !== event.post.seq) {
         return {
           state: { ...current, runs: nextRuns },
-          effect: { kind: 'refresh_run_detail', runId: event.runId },
+          effect: NO_EFFECT,
         };
       }
 
@@ -751,15 +754,19 @@ export function applyBoardDelta(
       if (pIdx < 0) {
         return {
           state: { ...current, runs: nextRuns },
-          effect: { kind: 'refresh_run_detail', runId: event.runId },
+          effect: NO_EFFECT,
         };
       }
 
+      if (detail.posts[pIdx].globalRevision > event.globalRevision) {
+        return { state: { ...current, runs: nextRuns }, effect: NO_EFFECT };
+      }
       const patchedPosts = detail.posts.slice();
       patchedPosts[pIdx] = {
         ...patchedPosts[pIdx],
         status: 'retracted',
         canEditInPlace: false,
+        globalRevision: event.globalRevision,
         updatedAtMs: event.retractedAtMs,
       };
       const nextPosts = recomputeDeadChains(patchedPosts);
@@ -817,19 +824,13 @@ export function applyBoardDelta(
       const oldIdx = detail.posts.findIndex(
         (p) => p.seq === event.supersededSeq,
       );
-      if (oldIdx < 0) {
-        return {
-          state: { ...current, runs: nextRuns },
-          effect: { kind: 'refresh_run_detail', runId: event.runId },
-        };
-      }
-
       const withSuperseded = detail.posts.slice();
-      withSuperseded[oldIdx] = {
+      if (oldIdx >= 0 && withSuperseded[oldIdx].globalRevision <= event.globalRevision) withSuperseded[oldIdx] = {
         ...withSuperseded[oldIdx],
         status: 'superseded',
         supersededBySeq: event.supersedingPost.seq,
         canEditInPlace: false,
+        globalRevision: event.globalRevision,
         updatedAtMs: event.supersedingPost.createdAtMs,
       };
       const nextPosts = recomputeDeadChains(

@@ -484,12 +484,14 @@ export function renderCleanBriefBody(
   roles: readonly RoleProfile[],
   isOnPrimaryContainer = false,
   onSelectSeq?: (seq: number) => void,
+  linkify = false,
 ): ReactNode {
   const body = cleanHumanBriefText(rawBody);
   if (!body) return null;
   const lines = body.split('\n');
-  const tokenRegex =
-    /(\*\*[^*\n]+\*\*|`[^`\n]+`|@[a-z0-9][a-z0-9_-]{0,23}|#\d+\b)/gi;
+  const tokenRegex = linkify
+    ? /(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|`[^`\n]+`|@[a-z0-9][a-z0-9_-]{0,23}|#\d+\b)/gi
+    : /(\*\*[^*\n]+\*\*|`[^`\n]+`|@[a-z0-9][a-z0-9_-]{0,23}|#\d+\b)/gi;
 
   return lines.map((line, lineIdx) => {
     const parts: ReactNode[] = [];
@@ -515,7 +517,12 @@ export function renderCleanBriefBody(
       }
       const key = `${lineIdx}-${match.index}`;
 
-      if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      if (token.startsWith('[')) {
+        const split = token.indexOf('](');
+        const href = token.slice(split + 2, -1);
+        parts.push(<a key={key} href={href} title={href} target="_blank" rel="noopener noreferrer"
+          className="underline" onClick={event => event.stopPropagation()}>{token.slice(1, split)}</a>);
+      } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
         parts.push(
           <strong key={key} className="font-semibold">
             {token.slice(2, -2)}
