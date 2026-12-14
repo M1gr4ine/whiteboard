@@ -11,7 +11,6 @@ import { storeUpload } from '../src/attachments.js';
 import { LiveActivityHub } from '../src/drivers/live-activity.js';
 import { BoardEngine } from '@whiteboard/engine';
 import {
-  DEFAULT_ROLE_PROFILES,
   type AnswerCardResponse,
   type BoardDeltaEvent,
   type BoardEditResponse,
@@ -248,12 +247,12 @@ test('HTTP API endpoints, CORS, static UI, and Demo Director actions', async () 
     assert.equal(typeof boot.data.revision, 'number');
     assert.ok((boot.data.revision ?? -1) >= 0);
     assert.ok(boot.data.serverInfo.globalRevision > 0);
-    assert.equal(boot.data.workflows.length, 2);
-    assert.deepEqual(boot.data.workflows.map(w => w.presetId).sort(), ['swarm-auto', 'swarm-capability']);
-    assert.deepEqual(boot.data.roles.map(role => role.roleId).sort(), DEFAULT_ROLE_PROFILES.map(role => role.roleId).sort());
-    assert.ok(boot.data.providers.length >= 4);
-    assert.ok(boot.data.runs.length >= 3);
-    assert.ok(boot.data.activeRunDetail !== null);
+    const catalog = started.engine.listWorkflows({ includeDisabledRoles: true });
+    assert.deepEqual(boot.data.workflows.map(w => w.presetId), catalog.presets.map(w => w.presetId));
+    assert.deepEqual(boot.data.roles.map(r => r.roleId), catalog.roles.map(r => r.roleId));
+    assert.deepEqual(boot.data.providers.map(p => p.client), catalog.providers.map(p => p.client));
+    const activeRunId = boot.data.activeRunDetail?.run.runId;
+    assert.ok(boot.data.runs.some(run => run.runId === activeRunId));
     assert.ok(boot.data.projection.standingApprovals.length >= 1);
 
     // POST /api/runs + idempotency

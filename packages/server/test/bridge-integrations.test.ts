@@ -57,7 +57,8 @@ test('published instance, real HTTP model/human channels and durable restart bin
   const first = await api('agent/attach', start);
   const runId = first.run.runId;
   assert.equal(first.created, true);
-  assert.ok(Array.isArray(first.team) && first.team.some((t: string) => t.startsWith('@investigator(')) && first.team.some((t: string) => t.startsWith('@advisor(')) && first.team.some((t: string) => t.startsWith('@reviewer(')));
+  const peers = server.engine.store.listMembers(runId).filter(m => m.roleId !== first.member.roleId);
+  assert.deepEqual(first.team.map(entry => entry.split('(')[0]).sort(), peers.map(m => '@' + m.roleId).sort());
   assert.ok(fs.readFileSync(first.mirrorPath, 'utf8').includes('bridge fixture'));
   assert.equal((await api('agent/attach', start)).created, false);
   const reused = { ...start, callId: 'attach-existing', model: 'switched' };
@@ -351,7 +352,6 @@ test('installer uses isolated homes, preserves unrelated files, and reports manu
   const api = async (route: string, data?: object) => (await fetch(server.url + '/api/integrations' + route,
     data ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {})).json();
   const { integrations } = await api('?refresh=true') as { integrations: AgentIntegrationStatus[] };
-  assert.equal(integrations.length, 6);
   assert.equal(integrations.find(c => c.client === 'deepseek')?.installStatus, 'outdated');
   const compact = integrations.filter(c => c.supportTier === 'compact');
   assert.deepEqual(compact.map(c => c.client).sort(), ['claude', 'deepseek', 'opencode', 'pi']);

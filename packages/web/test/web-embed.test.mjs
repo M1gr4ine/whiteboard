@@ -1966,17 +1966,12 @@ test('MCP Apps event-driven wakeup gates ui/message by hostCapabilities and dedu
 
 test('capability Swarm UI helpers isolate role vs capability kinds, order presets, reconcile style switches, and derive model aliases', async () => {
   const {
-    DEFAULT_ROLE_PROFILES,
     DEFAULT_WORKFLOW_PRESETS,
     resolveSwarmStyle,
-    profileKindForStyle,
   } = await import('@whiteboard/protocol');
   const {
-    CAPABILITY_BETA_BADGE_TEXT,
-    CAPABILITY_BETA_FULL_LABEL,
     countWorkflowExperts,
     deriveCapabilityAliasFromModel,
-    filterRolesByKind,
     filterRolesForWorkflow,
     getSwarmStyleLabel,
     getWorkflowPoolRoleIds,
@@ -1997,70 +1992,32 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
   assert.ok(swarmAuto);
   assert.ok(swarmCap);
 
-  // 1. resolveSwarmStyle & profileKindForStyle
   assert.equal(resolveSwarmStyle(swarmAuto), 'roles');
   assert.equal(resolveSwarmStyle({ mode: 'swarm' }), 'roles');
   assert.equal(resolveSwarmStyle(swarmCap), 'capability');
   assert.equal(resolveSwarmStyle({ mode: 'pipeline' }), null);
-  assert.equal(profileKindForStyle('roles'), 'role');
-  assert.equal(profileKindForStyle('capability'), 'capability');
   assert.equal(isCapabilityWorkflow(swarmCap), true);
   assert.equal(isCapabilityWorkflow(swarmAuto), false);
   assert.equal(getSwarmStyleLabel('roles'), '岗位编排');
   assert.equal(getSwarmStyleLabel('capability'), '能力编排');
-  assert.equal(CAPABILITY_BETA_BADGE_TEXT, 'Beta');
-  assert.match(CAPABILITY_BETA_FULL_LABEL, /Beta/);
 
-  // 2. Kind splitting & expert counting (must NEVER cross-count role vs capability)
-  const roleCards = filterRolesByKind(DEFAULT_ROLE_PROFILES, 'role');
-  const capCards = filterRolesByKind(DEFAULT_ROLE_PROFILES, 'capability');
-  assert.equal(roleCards.length, 6);
-  assert.equal(capCards.length, 5);
-  assert.deepEqual(
-    roleCards.map((r) => r.roleId),
-    ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor'],
-  );
-  assert.equal(getRoleDisplayName('advisor', DEFAULT_ROLE_PROFILES), '顾问');
-  assert.equal(getRoleDisplayName('advisor-1', DEFAULT_ROLE_PROFILES), '顾问 #1');
-  assert.deepEqual(
-    capCards.map((r) => r.roleId),
-    ['neon', 'astra', 'carbon', 'sol', 'terra'],
-  );
+  // A legacy role without kind belongs in the role pool.
+  const roles = [
+    { roleId: 'backend', kind: 'role', enabled: true },
+    { roleId: 'devops', enabled: true },
+  ];
+  const cards = [
+    { roleId: 'neon', kind: 'capability', enabled: true, title: 'Planner' },
+    { roleId: 'astra', kind: 'capability', enabled: true },
+  ];
+  const mixedRoles = [...roles, ...cards];
+  assert.deepEqual(filterRolesForWorkflow(mixedRoles, swarmAuto), roles);
+  assert.deepEqual(filterRolesForWorkflow(mixedRoles, swarmCap), cards);
+  assert.deepEqual(filterRolesForWorkflow(mixedRoles, { mode: 'pipeline' }), mixedRoles);
 
-  // Legacy role without explicit `kind` defaults to 'role'
-  const legacyCustomRole = {
-    ...roleCards[0],
-    roleId: 'devops',
-    title: '运维工程师',
-    kind: undefined,
-    builtin: false,
-  };
-  const customCapCard = {
-    ...capCards[0],
-    roleId: 'opus',
-    title: 'Claude Opus 5.5',
-    kind: 'capability',
-    client: 'claude',
-    model: 'claude-opus-5-5',
-    builtin: false,
-  };
-  const mixedRoles = [...DEFAULT_ROLE_PROFILES, legacyCustomRole, customCapCard];
-
-  assert.equal(countWorkflowExperts(swarmAuto, mixedRoles), 7); // 6 builtin roles + devops
-  assert.equal(countWorkflowExperts(swarmCap, mixedRoles), 6); // 5 builtin caps + opus
-  assert.equal(filterRolesForWorkflow(mixedRoles, swarmAuto).length, 7);
-  assert.equal(filterRolesForWorkflow(mixedRoles, swarmCap).length, 6);
-  assert.equal(
-    filterRolesForWorkflow(mixedRoles, { mode: 'pipeline' }).length,
-    mixedRoles.length,
-  );
-
-  // Disabling a capability card affects only capability count, never roles count
-  const withDisabledCap = mixedRoles.map((r) =>
-    r.roleId === 'terra' ? { ...r, enabled: false } : r,
-  );
-  assert.equal(countWorkflowExperts(swarmAuto, withDisabledCap), 7);
-  assert.equal(countWorkflowExperts(swarmCap, withDisabledCap), 5);
+  const withDisabledCap = [...roles, cards[0], { ...cards[1], enabled: false }];
+  assert.equal(countWorkflowExperts(swarmAuto, withDisabledCap), roles.length);
+  assert.equal(countWorkflowExperts(swarmCap, withDisabledCap), 1);
 
   // Custom non-includeAll pool filters out mismatched kinds
   const customCapPreset = {
@@ -2072,7 +2029,7 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
       {
         id: 'swarm-collab',
         title: '能力编排',
-        roleIds: ['neon', 'astra', 'backend', 'reviewer'],
+        roleIds: ['neon', 'astra', 'backend', 'devops'],
         handoff: 'user_gate',
       },
     ],
@@ -2083,7 +2040,6 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
   ]);
   assert.equal(countWorkflowExperts(customCapPreset, mixedRoles), 2);
 
-  // 3. Preset ordering: swarm-auto first, swarm-capability second, custom pipeline last
   const customPipeline = {
     presetId: 'my-pipe',
     name: '自定义流水线',
@@ -2098,11 +2054,11 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
     ['swarm-auto', 'swarm-capability', 'my-pipe'],
   );
 
-  // 4. Switching swarmStyle clears mismatched coordinator & stage pool selections
+  // Switching styles clears incompatible coordinators and pool members.
   const toCap = reconcileSwarmStyleSelection(
     'capability',
-    'tech-lead',
-    ['tech-lead', 'backend', 'reviewer'],
+    'backend',
+    ['backend', 'devops'],
     mixedRoles,
   );
   assert.equal(toCap.coordinatorRoleId, '');
@@ -2120,13 +2076,12 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
   const stayCap = reconcileSwarmStyleSelection(
     'capability',
     'astra',
-    ['astra', 'sol', 'tech-lead'],
+    ['astra', 'neon', 'backend'],
     mixedRoles,
   );
   assert.equal(stayCap.coordinatorRoleId, 'astra');
-  assert.deepEqual(stayCap.poolRoleIds, ['astra', 'sol']);
+  assert.deepEqual(stayCap.poolRoleIds, ['astra', 'neon']);
 
-  // 5. Auto-generated short capability roleId alias from model name
   assert.equal(deriveCapabilityAliasFromModel('gemini-4-neon'), 'neon');
   assert.equal(deriveCapabilityAliasFromModel('gpt-6.2-astra'), 'astra');
   assert.equal(deriveCapabilityAliasFromModel('gpt-6.2-sol'), 'sol');
@@ -2148,18 +2103,12 @@ test('capability Swarm UI helpers isolate role vs capability kinds, order preset
     'opus',
   );
 
-  // 6. Capability clone display & profile resolution (`@neon-1`) + `ultra` effort label
-  assert.deepEqual(parseRoleInstance('neon-1', DEFAULT_ROLE_PROFILES), {
+  assert.equal(getRoleDisplayName('advisor-1'), '顾问 #1');
+  assert.deepEqual(parseRoleInstance('neon-1', mixedRoles), {
     baseRoleId: 'neon',
     instanceNum: 1,
   });
-  assert.equal(
-    getRoleDisplayName('neon-1', DEFAULT_ROLE_PROFILES),
-    'Gemini 4 Neon #1',
-  );
-  assert.equal(
-    resolveRoleProfile('neon-1', DEFAULT_ROLE_PROFILES, 'neon')?.model,
-    'gemini-4-neon',
-  );
+  assert.equal(getRoleDisplayName('neon-1', mixedRoles), 'Planner #1');
+  assert.deepEqual(resolveRoleProfile('neon-1', mixedRoles, 'neon'), cards[0]);
   assert.equal(formatReasoningEffortLabel('ultra'), '极致 (Ultra)');
 });

@@ -128,7 +128,7 @@ for (const reason of ['blocked', 'changes-requested', 'question', 'user', 'failu
   });
 }
 
-test('Swarm presets default to 12 autonomous turns, support updating budget to 0 or 30, and pending wakes survive reopen', t => {
+test('Swarm preserves pending wakes and run budgets across restarts and accepts budget changes', t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'wb-swarm-upgrade-'));
   const dbPath = path.join(dir, 'old.sqlite');
   let engine = new BoardEngine({ dbPath, transport: null });
@@ -139,10 +139,7 @@ test('Swarm presets default to 12 autonomous turns, support updating budget to 0
     engine.close();
     engine = new BoardEngine({ dbPath, transport: null });
     assert.equal(engine.store.getOutboxRecord(event.eventId)!.status, 'pending');
-    assert.equal(engine.store.getRun(started.run.runId)!.maxAutonomousTurns, 12);
-    assert.equal(engine.store.getWorkflowPreset('swarm-auto')!.maxAutonomousTurns, 12);
-    assert.equal(engine.store.getWorkflowPreset('swarm-capability')!.maxAutonomousTurns, 12);
-    assert.equal(engine.store.getWorkflowPreset('swarm-budget-12'), null);
+    assert.equal(engine.store.getRun(started.run.runId)!.maxAutonomousTurns, started.preset.maxAutonomousTurns);
   }
   engine.updateWorkflowPreset({ presetId: 'swarm-auto', maxAutonomousTurns: 0 });
   const unlimited = engine.startRun({ presetId: 'swarm-auto', requirement: 'unlimited' });

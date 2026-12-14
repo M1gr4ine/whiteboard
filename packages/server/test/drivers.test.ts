@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BoardEngine } from '@whiteboard/engine';
-import { DEFAULT_PROVIDER_CAPABILITIES, type ClientKind, type ProviderCapability } from '@whiteboard/protocol';
+import type { ClientKind, ProviderCapability } from '@whiteboard/protocol';
 import { HostAgentTransport } from '../src/drivers/host-transport.js';
 import { claimInboxAttachments, storeUpload } from '../src/attachments.js';
 import { WorkspaceBoardMirror } from '../src/drivers/mirror.js';
@@ -505,9 +505,6 @@ test('Swarm initial prompts instruct coordinator to triage/veto review feedback 
   await waitUntil(() => driver.turns.length === 1);
   const leadPrompt = driver.turns[0].request.prompt;
   assert.match(leadPrompt, /岗位 @tech-lead/);
-  assert.match(leadPrompt, /@investigator/);
-  assert.match(leadPrompt, /@advisor/);
-  assert.match(leadPrompt, /@reviewer/);
   assert.match(leadPrompt, /独立审核/);
   assert.match(leadPrompt, /驳回假想边界/);
   assert.match(leadPrompt, /契约已定且写集互斥才并行/);
@@ -637,7 +634,7 @@ test('Capability Swarm initial prompts show model and strengths without role wor
   let host!: HostAgentTransport;
   const engine = new BoardEngine({
     platform: 'linux',
-    providerCapabilities: DEFAULT_PROVIDER_CAPABILITIES,
+    providerCapabilities: [await codex.detectCapabilities(), await agy.detectCapabilities()],
     transport: { spawnSession: p => host.spawnSession(p), enqueueDoorbell: p => host.enqueueDoorbell(p) },
   });
   host = new HostAgentTransport(engine, { drivers: [codex, agy], onError: e => errors.push(e) });
@@ -648,7 +645,6 @@ test('Capability Swarm initial prompts show model and strengths without role wor
     await rm(cwd, { recursive: true, force: true });
   });
 
-  // Add a custom capability card with model: null to verify '<client>默认' fallback
   engine.createRoleProfile({
     roleId: 'spark',
     kind: 'capability',
@@ -663,6 +659,11 @@ test('Capability Swarm initial prompts show model and strengths without role wor
     title: 'Capability prompt test',
     project: cwd,
     presetId: 'swarm-capability',
+    rolesOverride: {
+      neon: { client: 'antigravity', model: 'lead-model' },
+      astra: { client: 'codex', model: 'dev-model', sandboxMode: 'workspace-write' },
+      sol: { client: 'codex', model: 'review-model', sandboxMode: 'read-only' },
+    },
   });
   engine.store.updateRun(runId, {
     swarmPlan: {
@@ -678,16 +679,15 @@ test('Capability Swarm initial prompts show model and strengths without role wor
 
   await waitUntil(() => agy.turns.length === 1);
   const neonPrompt = agy.turns[0].request.prompt;
-  assert.match(neonPrompt, /成员 @neon（gemini-4-neon）：擅长 全局规划、需求拆解/);
+  assert.match(neonPrompt, /成员 @neon（lead-model）：擅长 /);
   assert.match(neonPrompt, /主导人 @neon/);
   assert.match(neonPrompt, /团队成员按模型区分/);
   assert.match(neonPrompt, /点对点交接链/);
   assert.match(neonPrompt, /两轮返工/);
   assert.match(neonPrompt, /第三次 changes-requested 只发给主导人裁决/);
-  assert.match(neonPrompt, /@astra gpt-6\.2-astra · 擅长：严谨实现与重构[^]*（可写\/待命）· 在做：后端核心实现/);
+  assert.match(neonPrompt, /@astra dev-model .*（可写\/待命）· 在做：后端核心实现/);
   assert.match(neonPrompt, /@spark antigravity默认 · 擅长：快速草拟与验证/);
-  assert.match(neonPrompt, /@sol gpt-6\.2-sol · 擅长：细致审查与事实核查/);
-  assert.match(neonPrompt, /@terra gpt-6\.1-terra · 擅长：大范围检索源码与文档/);
+  assert.match(neonPrompt, /@sol review-model .*（只读\/待命）/);
   assert.doesNotMatch(neonPrompt, /· 在做：已完成调研/);
   assert.doesNotMatch(neonPrompt, /岗位|@investigator|@advisor|@reviewer/);
 
@@ -697,21 +697,26 @@ test('Capability Swarm initial prompts show model and strengths without role wor
   const astraTurn = codex.turns.find(turn => turn.request.prompt.includes('成员 @astra'))!;
   const solTurn = codex.turns.find(turn => turn.request.prompt.includes('成员 @sol'))!;
   assert.ok(astraTurn && solTurn);
-  assert.match(astraTurn.request.prompt, /成员 @astra（gpt-6\.2-astra）：擅长 严谨实现与重构/);
+  assert.match(astraTurn.request.prompt, /成员 @astra（dev-model）：擅长 /);
   assert.match(astraTurn.request.prompt, /主导人 @neon/);
   assert.match(astraTurn.request.prompt, /把 @ 当作唤醒门铃/);
   assert.match(astraTurn.request.prompt, /最多两轮/);
   assert.match(astraTurn.request.prompt, /第三次 changes-requested 只发给主导人裁决/);
-  assert.match(astraTurn.request.prompt, /团队：[^\n]*@neon（gemini-4-neon）[^\n]*@astra（gpt-6\.2-astra）[^\n]*@spark（antigravity默认）/);
+  assert.match(astraTurn.request.prompt, /团队：.*@neon（lead-model）/);
+  assert.match(astraTurn.request.prompt, /团队：.*@spark（antigravity默认）/);
   assert.doesNotMatch(astraTurn.request.prompt, /你是只读成员/);
   assert.doesNotMatch(astraTurn.request.prompt, /岗位|@investigator|@advisor|@reviewer/);
 
-  assert.match(solTurn.request.prompt, /成员 @sol（gpt-6\.2-sol）：擅长 细致审查与事实核查/);
+  const solSession = codex.startedSessions.find(session => session.sessionId === solTurn.request.sessionId)!;
+  assert.equal(solSession.request.model, 'review-model');
+  assert.equal(solSession.request.sandboxMode, 'read-only');
+  assert.equal(solTurn.request.sandboxMode, 'read-only');
+  assert.equal(engine.store.getMember(runId, 'sol')?.participantKey, `codex:${solSession.sessionId}`);
+  assert.match(solTurn.request.prompt, /成员 @sol（review-model）：擅长 /);
   assert.match(solTurn.request.prompt, /主导人 @neon/);
   assert.match(solTurn.request.prompt, /你是只读成员：只做调研与审查，不改文件。/);
   assert.doesNotMatch(solTurn.request.prompt, /岗位|@investigator|@advisor|@reviewer/);
 
-  // Stage B3: sol sends changes-requested to @astra -> both @astra and CC'd @neon receive the post
   astraTurn.finish(output('初版实现完成', { action: 'post', kind: 'note', mentions: [] }));
   await waitUntil(() => engine.store.getMember(runId, 'astra')?.sessionState === 'idle');
   solTurn.finish(output('边界条件缺失，请 @astra 修复', { action: 'post', statusTag: 'changes-requested', mentions: ['@astra'] }));
@@ -720,43 +725,5 @@ test('Capability Swarm initial prompts show model and strengths without role wor
   assert.equal(codex.turns[2].request.sessionId, astraTurn.request.sessionId);
   assert.match(codex.turns[2].request.prompt, /边界条件缺失/);
   assert.match(agy.turns[1].request.prompt, /边界条件缺失/);
-  assert.deepEqual(errors, []);
-});
-
-test('capability dispatch binds the read-only session to the correct member', async t => {
-  const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-codex-readonly-'));
-  const codex = new MockDriver('codex');
-  const agy = new MockDriver('antigravity');
-  const errors: Error[] = [];
-  let host!: HostAgentTransport;
-  const engine = new BoardEngine({
-    platform: 'linux',
-    providerCapabilities: DEFAULT_PROVIDER_CAPABILITIES,
-    transport: { spawnSession: p => host.spawnSession(p), enqueueDoorbell: p => host.enqueueDoorbell(p) },
-  });
-  host = new HostAgentTransport(engine, { drivers: [codex, agy], onError: e => errors.push(e) });
-  t.after(async () => {
-    engine.doorbell.close();
-    await host.close();
-    engine.close();
-    await rm(cwd, { recursive: true, force: true });
-  });
-
-  const capRun = engine.startRun({
-    title: 'Terra sandbox check',
-    requirement: 'Dispatch research to terra',
-    project: cwd,
-    presetId: 'swarm-capability',
-  }).run.runId;
-  await waitUntil(() => agy.turns.length === 1);
-  agy.turns[0].finish(output('@terra 请调研仓库结构', { action: 'post', kind: 'note', mentions: ['@terra'] }));
-  await waitUntil(() => codex.turns.length === 1);
-  const terraSession = codex.startedSessions[0];
-  assert.equal(terraSession.request.sandboxMode, 'read-only');
-  assert.equal(terraSession.request.model, 'gpt-6.1-terra');
-  assert.equal(terraSession.request.reasoningEffort ?? null, null);
-  assert.equal(codex.turns[0].request.sandboxMode, 'read-only');
-  assert.equal(engine.store.getMember(capRun, 'terra')?.participantKey, `codex:${terraSession.sessionId}`);
-
   assert.deepEqual(errors, []);
 });

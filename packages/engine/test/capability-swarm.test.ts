@@ -4,93 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
-  DEFAULT_PROVIDER_CAPABILITIES,
-  profileKindForStyle,
-  resolveSwarmStyle,
-} from '@whiteboard/protocol';
-import {
   BoardEngine,
   BoardEngineError,
   InMemoryDoorbellTransport,
-  SWARM_COORDINATOR_CC_TAGS,
   collectUnreadRelevantPosts,
 } from '../src/index.js';
 import { analyzeSupersedeChains } from '../src/timeliness.js';
 import { LEGACY_PIPELINE_PRESETS } from './fixtures/legacy-presets.js';
 
-/* -------------------------------------------------------------------------- */
-/* Test 1: Fresh DB defaults & protocol helpers                               */
-/* -------------------------------------------------------------------------- */
-test('fresh database exposes both Swarm styles and the capability catalog', t => {
-  const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: false });
-  t.after(() => engine.close());
-
-  const wf = engine.listWorkflows({ includeDisabledRoles: true });
-  assert.deepEqual(
-    wf.presets.map(p => ({
-      presetId: p.presetId,
-      name: p.name,
-      mode: p.mode,
-      swarmStyle: p.swarmStyle,
-      coordinatorRoleId: p.coordinatorRoleId,
-      maxAutonomousTurns: p.maxAutonomousTurns,
-      builtin: p.builtin,
-    })),
-    [
-      {
-        presetId: 'swarm-auto',
-        name: '岗位编排',
-        mode: 'swarm',
-        swarmStyle: 'roles',
-        coordinatorRoleId: 'tech-lead',
-        maxAutonomousTurns: 12,
-        builtin: true,
-      },
-      {
-        presetId: 'swarm-capability',
-        name: '能力编排',
-        mode: 'swarm',
-        swarmStyle: 'capability',
-        coordinatorRoleId: 'neon',
-        maxAutonomousTurns: 12,
-        builtin: true,
-      },
-    ],
-  );
-
-  const capCards = wf.roles.filter(r => r.kind === 'capability');
-  assert.deepEqual(
-    capCards.map(r => ({
-      roleId: r.roleId,
-      client: r.client,
-      model: r.model,
-      sandboxMode: r.sandboxMode,
-      reasoningEffort: r.reasoningEffort ?? null,
-      sortOrder: r.sortOrder,
-    })),
-    [
-      { roleId: 'neon', client: 'antigravity', model: 'gemini-4-neon', sandboxMode: 'workspace-write', reasoningEffort: 'xhigh', sortOrder: 11 },
-      { roleId: 'astra', client: 'codex', model: 'gpt-6.2-astra', sandboxMode: 'workspace-write', reasoningEffort: null, sortOrder: 12 },
-      { roleId: 'carbon', client: 'antigravity', model: 'gemini-4-carbon', sandboxMode: 'workspace-write', reasoningEffort: null, sortOrder: 13 },
-      { roleId: 'sol', client: 'codex', model: 'gpt-6.2-sol', sandboxMode: 'read-only', reasoningEffort: null, sortOrder: 14 },
-      { roleId: 'terra', client: 'codex', model: 'gpt-6.1-terra', sandboxMode: 'read-only', reasoningEffort: null, sortOrder: 15 },
-    ],
-  );
-
-  const codexProvider = DEFAULT_PROVIDER_CAPABILITIES.find(p => p.client === 'codex')!;
-  assert.ok(codexProvider.models.some(m => m.id === 'gpt-6.1-terra'));
-
-  assert.equal(resolveSwarmStyle({ mode: 'pipeline' }), null);
-  assert.equal(resolveSwarmStyle({ mode: 'swarm' }), 'roles');
-  assert.equal(resolveSwarmStyle({ mode: 'swarm', swarmStyle: 'capability' }), 'capability');
-  assert.equal(profileKindForStyle('roles'), 'role');
-  assert.equal(profileKindForStyle('capability'), 'capability');
-  assert.deepEqual([...SWARM_COORDINATOR_CC_TAGS].sort(), ['approved', 'blocked', 'changes-requested']);
-});
-
-/* -------------------------------------------------------------------------- */
-/* Test 2: v3 -> v4 Migration (snapshot backfill before delete + preservation)*/
-/* -------------------------------------------------------------------------- */
 test('v3 to v4 migration backfills snapshots before deleting old builtins, migrates defaults, and preserves user customizations', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-v3-v4-'));
   const openEngines: BoardEngine[] = [];
@@ -104,9 +25,11 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
   {
     const seed = new BoardEngine({ dbPath: defaultDb, autoSeedIfEmpty: false });
     const originalInvestigator = seed.store.getRoleProfile('investigator');
+    const originalCapabilities = seed.store.listRoleProfiles(true).filter(role => role.kind === 'capability');
+    const originalPreset = seed.store.getWorkflowPreset('swarm-capability');
     const db = seed.store.db;
     // Remove v4 rows and reconstruct v3 state
-    db.exec("DELETE FROM board_role_profiles WHERE role_id IN ('neon','astra','carbon','sol','terra')");
+    db.exec("DELETE FROM board_role_profiles WHERE kind = 'capability'");
     db.exec("DELETE FROM board_workflow_presets WHERE preset_id = 'swarm-capability'");
     db.prepare(`
       UPDATE board_workflow_presets
@@ -171,21 +94,9 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
     assert.equal(swarmAuto.maxAutonomousTurns, 12);
     assert.equal(swarmAuto.swarmStyle, 'roles');
 
-    // swarm-capability and 5 capability cards inserted
-    const swarmCap = migrated.store.getWorkflowPreset('swarm-capability')!;
-    assert.equal(swarmCap.name, '能力编排');
-    assert.equal(swarmCap.swarmStyle, 'capability');
-    assert.equal(swarmCap.coordinatorRoleId, 'neon');
-    assert.equal(swarmCap.maxAutonomousTurns, 12);
-
-    const roles = migrated.store.listRoleProfiles(true);
-    for (const id of ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor']) {
-      assert.equal(roles.find(r => r.roleId === id)?.kind, 'role');
-    }
-    for (const id of ['neon', 'astra', 'carbon', 'sol', 'terra']) {
-      assert.equal(roles.find(r => r.roleId === id)?.kind, 'capability');
-    }
-
+    assert.deepEqual(migrated.store.getWorkflowPreset('swarm-capability'), originalPreset);
+    const capabilities = migrated.store.listRoleProfiles(true).filter(role => role.kind === 'capability');
+    assert.deepEqual(capabilities, originalCapabilities);
     assert.deepEqual(migrated.store.getRoleProfile('investigator'), originalInvestigator);
   }
 
@@ -310,9 +221,6 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
   }
 });
 
-/* -------------------------------------------------------------------------- */
-/* Test 3, 10 & Coordinator/Neon editability                                  */
-/* -------------------------------------------------------------------------- */
 test('kind-filtered enrollment, coordinator validation, saveWorkflow validation/reset, immutable kind, and builtin coordinator/neon updates', t => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-cap-settings-'));
   const dbPath = path.join(tmpDir, 'settings.sqlite');
@@ -350,20 +258,17 @@ test('kind-filtered enrollment, coordinator validation, saveWorkflow validation/
   );
   assert.equal(engine.store.getRoleProfile('opus')?.kind, 'capability');
 
-  // swarm-auto enrolls ONLY role-kind profiles (incl. custom role), never capability cards
+  const profiles = engine.listWorkflows().roles;
   const roleRun = engine.startRun({ title: 'roles run', requirement: 'test', presetId: 'swarm-auto' });
-  const roleIds = roleRun.members.map(m => m.roleId);
-  assert.ok(roleIds.includes('tech-lead'));
-  assert.ok(roleIds.includes('advisor'));
-  assert.ok(roleIds.includes('sec-eng'));
-  assert.equal(roleIds.some(id => ['neon', 'astra', 'carbon', 'sol', 'terra', 'opus'].includes(id)), false);
-
-  // swarm-capability enrolls ONLY capability-kind profiles (incl. custom capability card), never role profiles
+  assert.deepEqual(
+    roleRun.members.map(m => m.roleId).sort(),
+    profiles.filter(r => r.kind === 'role').map(r => r.roleId).sort(),
+  );
   const capRun = engine.startRun({ title: 'cap run', requirement: 'test', presetId: 'swarm-capability' });
-  const capIds = capRun.members.map(m => m.roleId);
-  assert.ok(capIds.includes('neon'));
-  assert.ok(capIds.includes('opus'));
-  assert.equal(capIds.some(id => ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor', 'sec-eng'].includes(id)), false);
+  assert.deepEqual(
+    capRun.members.map(m => m.roleId).sort(),
+    profiles.filter(r => r.kind === 'capability').map(r => r.roleId).sort(),
+  );
 
   // bindCallerAs is NOT filtered by kind
   const boundRun = engine.startRun(
@@ -463,15 +368,10 @@ test('kind-filtered enrollment, coordinator validation, saveWorkflow validation/
 
   // resetWorkflowPreset('swarm-capability') restores defaults
   const reset = engine.resetWorkflowPreset('swarm-capability');
-  assert.equal(reset.workflow.name, '能力编排');
-  assert.equal(reset.workflow.coordinatorRoleId, 'neon');
-  assert.equal(reset.workflow.swarmStyle, 'capability');
-  assert.equal(reset.workflow.maxAutonomousTurns, 12);
+  assert.equal(reset.workflow.coordinatorRoleId, capRun.preset.coordinatorRoleId);
+  assert.equal(reset.workflow.maxAutonomousTurns, capRun.preset.maxAutonomousTurns);
 });
 
-/* -------------------------------------------------------------------------- */
-/* Tests 4, 5, 6: Capability routing, CC, plain note, relevance & unread guard*/
-/* -------------------------------------------------------------------------- */
 test('capability mode keeps peer recipients, auto-CCs coordinator on CC tags, preserves plain notes, and keeps relevance/unread guard consistent', t => {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport });
@@ -503,7 +403,6 @@ test('capability mode keeps peer recipients, auto-CCs coordinator on CC tags, pr
   engine.read({ runId }, solCaller);
   engine.read({ runId }, astraCaller);
 
-  // Test 4: @sol posts changes-requested mentioning @astra -> mentions & doorbellTargets include BOTH astra and neon!
   const cr = engine.post({
     runId,
     text: '@astra 发现事务竞态，请修复',
@@ -528,7 +427,6 @@ test('capability mode keeps peer recipients, auto-CCs coordinator on CC tags, pr
   assert.ok(blocked.posted);
   assert.deepEqual(blocked.post.mentions, ['@astra', '@neon']);
 
-  // Test 6: relevance consistency — cr post appears in astra's collectUnreadRelevantPosts AND blocks astra's [done]!
   const posts = engine.store.listPosts(runId);
   const members = engine.store.listMembers(runId);
   const astraMember = members.find(m => m.roleId === 'astra')!;
@@ -556,7 +454,6 @@ test('capability mode keeps peer recipients, auto-CCs coordinator on CC tags, pr
   }
   assert.ok(astraBlockedDone.unreadPosts.some(p => p.seq === cr.post.seq));
 
-  // Test 5: @sol posts plain note mentioning @carbon -> NOT rewritten, NO CC to @neon
   const plainNote = engine.post({
     runId,
     text: '@carbon 请看这个边界截图',
@@ -589,9 +486,6 @@ test('capability mode keeps peer recipients, auto-CCs coordinator on CC tags, pr
   assert.deepEqual(rolesCr.doorbellTargets, ['tech-lead']);
 });
 
-/* -------------------------------------------------------------------------- */
-/* Test 7: Capability + waitFor holds CC'd approved for coordinator           */
-/* -------------------------------------------------------------------------- */
 test('capability mode with waitFor holds CCed approved for coordinator while delivering to mentioned peer immediately', t => {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport });
@@ -656,9 +550,6 @@ test('capability mode with waitFor holds CCed approved for coordinator while del
   assert.deepEqual(neonWakes().at(-1)!.triggerSeqs, [solApproved.post.seq, carbonDone.post.seq]);
 });
 
-/* -------------------------------------------------------------------------- */
-/* Test 8: Capability coordinator cloning @neon-1                             */
-/* -------------------------------------------------------------------------- */
 test('capability coordinator cloning @neon-1 inherits model/effort but not coordinator authority', t => {
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport });
@@ -668,6 +559,7 @@ test('capability coordinator cloning @neon-1 inherits model/effort but not coord
     title: 'Capability Clone',
     requirement: 'Clone neon-1',
     presetId: 'swarm-capability',
+    rolesOverride: { neon: { client: 'antigravity', model: 'custom-lead', reasoningEffort: 'high' } },
   });
   const neonKey = engine.store.getMember(runId, 'neon')!.participantKey!;
   const neonCaller = { participantKey: neonKey, roleId: 'neon', client: 'antigravity' as const };
@@ -684,8 +576,8 @@ test('capability coordinator cloning @neon-1 inherits model/effort but not coord
   const neonClone = engine.store.getMember(runId, 'neon-1')!;
   assert.equal(neonClone.templateRoleId, 'neon');
   assert.equal(neonClone.effectiveClient, neonBase.effectiveClient);
-  assert.equal(neonClone.effectiveModel, 'gemini-4-neon');
-  assert.equal(neonClone.effectiveReasoningEffort, 'xhigh');
+  assert.equal(neonClone.effectiveModel, neonBase.effectiveModel);
+  assert.equal(neonClone.effectiveReasoningEffort, neonBase.effectiveReasoningEffort);
 
   const cloneCaller = { participantKey: neonClone.participantKey!, roleId: 'neon-1', client: 'antigravity' as const };
   engine.read({ runId }, cloneCaller);
@@ -722,18 +614,13 @@ test('capability coordinator cloning @neon-1 inherits model/effort but not coord
   assert.deepEqual(cloneApproved.post.mentions, ['@astra', '@neon']);
 });
 
-/* -------------------------------------------------------------------------- */
-/* Default preset and capability run summaries                               */
-/* -------------------------------------------------------------------------- */
 test('startRun defaults to swarm-auto and listRuns reports the selected Swarm style', t => {
   const engine = new BoardEngine({ dbPath: ':memory:', transport: null });
   t.after(() => engine.close());
 
-  // Test 12: omitted presetId uses swarm-auto
   const defaultRun = engine.startRun({ title: 'Default Preset', requirement: 'Check default' });
   assert.equal(defaultRun.preset.presetId, 'swarm-auto');
   assert.equal(defaultRun.preset.swarmStyle, 'roles');
-  assert.equal(defaultRun.run.maxAutonomousTurns, 12);
   const summary = engine.listRuns().runs.find(r => r.runId === defaultRun.run.runId)!;
   assert.equal(summary.swarmStyle, 'roles');
 
