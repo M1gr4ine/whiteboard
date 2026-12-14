@@ -57,14 +57,23 @@ export function resolveAttachmentUrl(
   postSeq?: number,
 ): string | null {
   if (att.url?.trim()) return att.url.trim();
+  const rel = att.relPath ?? att.path;
   if (
-    att.relPath &&
-    att.relPath.startsWith(`.whiteboard/attachments/${runId}/`)
+    rel &&
+    rel.startsWith(`.whiteboard/attachments/${runId}/`)
   ) {
     const base = `/api/runs/${encodeURIComponent(runId)}/attachments/${encodeURIComponent(att.id)}`;
     return postSeq !== undefined
       ? `${base}?postSeq=${encodeURIComponent(String(postSeq))}`
       : base;
+  }
+  if (
+    postSeq !== undefined &&
+    isImageAttachment(att) &&
+    rel &&
+    !rel.toLowerCase().startsWith('.whiteboard/')
+  ) {
+    return `/api/runs/${encodeURIComponent(runId)}/attachments/${encodeURIComponent(att.id)}?postSeq=${encodeURIComponent(String(postSeq))}`;
   }
   return null;
 }

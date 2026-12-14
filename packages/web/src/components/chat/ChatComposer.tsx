@@ -40,6 +40,16 @@ import {
   MAX_ATTACHMENTS_PER_POST,
   whiteboardApi,
 } from '../../api/client';
+import {
+  appendDirReferencesToText,
+  discardDroppedPaths,
+  extractBrowserDroppedFiles,
+  formatDropFeedback,
+  inspectDroppedPaths,
+  makeAttachmentId,
+  planSessionDrop,
+  readDroppedFile,
+} from '../../api/desktopDrop';
 import { formatByteSize, makeCallId } from '../../api/format';
 import {
   ChatAvatar,
@@ -98,6 +108,7 @@ function findActiveAtTrigger(
 
 export interface ChatComposerProps {
   runId: string;
+  workspaceCwd?: string;
   defaultRecipients?: readonly string[];
   postBySeq?: ReadonlyMap<number, BoardPost>;
   isSwarm?: boolean;
@@ -108,6 +119,9 @@ export interface ChatComposerProps {
   onClearSupersede: (expectedSeq?: number) => void;
   pendingMention?: { token: string; nonce: number } | null;
   pendingDraft?: { runId: string; text: string; nonce: number; replyTo?: number } | null;
+  pendingDesktopDrop?: { dropId: string; runId: string; nonce: number } | null;
+  pendingDroppedFiles?: { runId: string; files: File[]; ignoredDirCount: number; nonce: number } | null;
+  paneDropManaged?: boolean;
   isWorking?: boolean;
   canRecover?: boolean;
   interruptedReason?: string | null;
@@ -121,6 +135,7 @@ export interface ChatComposerProps {
 
 export function ChatComposer({
   runId,
+  workspaceCwd,
   defaultRecipients,
   postBySeq,
   isSwarm = false,
@@ -131,6 +146,9 @@ export function ChatComposer({
   onClearSupersede,
   pendingMention,
   pendingDraft,
+  pendingDesktopDrop,
+  pendingDroppedFiles,
+  paneDropManaged = false,
   isWorking = false,
   canRecover = false,
   interruptedReason = null,
@@ -180,6 +198,8 @@ export function ChatComposer({
   const dragDepthRef = useRef(0);
   const lastMentionNonceRef = useRef<number>(0);
   const lastDraftNonceRef = useRef<number>(0);
+  const lastDesktopDropNonceRef = useRef<number>(0);
+  const lastBrowserDropNonceRef = useRef<number>(0);
   const objectUrlsRef = useRef(draftObjectUrls);
   const prevRunIdRef = useRef<string>(runId);
 
@@ -387,30 +407,49 @@ export function ChatComposer({
     });
   }, [setDraftAttachments]);
 
-  const uploadFiles = useCallback(
-    async (incoming: File[]) => {
+  const uploadFilesForRun = useCallback(
+    async (
+      targetRunId: string,
+      incoming: File[],
+      options?: { preserveError?: boolean },
+    ) => {
       if (incoming.length === 0) return;
-      setComposerError(null);
+      if (!options?.preserveError && prevRunIdRef.current === targetRunId) {
+        setComposerError(null);
+      }
 
       const remainingSlots =
-        MAX_ATTACHMENTS_PER_POST - getRunDraft(runId).attachments.length;
+        MAX_ATTACHMENTS_PER_POST - getRunDraft(targetRunId).attachments.length;
       if (remainingSlots <= 0) {
-        setComposerError(
-          `单条消息最多添加 ${MAX_ATTACHMENTS_PER_POST} 个附件`,
-        );
+        if (prevRunIdRef.current === targetRunId) {
+          setComposerError(
+            `单条消息最多添加 ${MAX_ATTACHMENTS_PER_POST} 个附件`,
+          );
+        }
         return;
       }
 
       const accepted = incoming.slice(0, remainingSlots);
-      if (incoming.length > remainingSlots) {
+      if (incoming.length > remainingSlots && prevRunIdRef.current === targetRunId) {
         setComposerError(
           `已超出上限，仅保留前 ${remainingSlots} 个附件（最多 ${MAX_ATTACHMENTS_PER_POST} 个）`,
         );
       }
 
       for (const file of accepted) {
+        const label =
+          file.name?.trim() ||
+          `paste-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
+        if (file.size <= 0) {
+          if (prevRunIdRef.current === targetRunId) {
+            setComposerError(`「${label}」为空文件，无法上传`);
+          }
+          continue;
+        }
         if (file.size > MAX_ATTACHMENT_BYTES) {
-          setComposerError(`「${file.name}」超过 10 MB 大小限制`);
+          if (prevRunIdRef.current === targetRunId) {
+            setComposerError(`「${label}」超过 10 MB 大小限制`);
+          }
           continue;
         }
         const isImg = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type);
@@ -418,31 +457,32 @@ export function ChatComposer({
         if (previewUrl) objectUrlsRef.current.add(previewUrl);
 
         const localId = makeCallId('draft_att');
-        const label =
-          file.name?.trim() ||
-          `paste-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
 
-        setDraftAttachments((prev) => [
-          ...prev,
-          {
-            localId,
-            status: 'uploading',
-            kind: isImg ? 'image' : 'file',
-            label,
-            sizeBytes: file.size,
-            previewUrl,
-            file,
-          },
-        ]);
+        updateRunDraft(targetRunId, (current) => ({
+          ...current,
+          attachments: [
+            ...current.attachments,
+            {
+              localId,
+              status: 'uploading',
+              kind: isImg ? 'image' : 'file',
+              label,
+              sizeBytes: file.size,
+              previewUrl,
+              file,
+            },
+          ],
+        }));
 
         try {
           const res = await whiteboardApi.uploadRunAttachment(
-            runId,
+            targetRunId,
             file,
             label,
           );
-          setDraftAttachments((prev) =>
-            prev.map((item) =>
+          updateRunDraft(targetRunId, (current) => ({
+            ...current,
+            attachments: current.attachments.map((item) =>
               item.localId === localId
                 ? {
                     ...item,
@@ -455,19 +495,194 @@ export function ChatComposer({
                   }
                 : item,
             ),
-          );
+          }));
         } catch (err) {
-          setDraftAttachments((prev) =>
-            prev.map((item) => item.localId === localId ? { ...item, status: 'failed' } : item),
-          );
-          if (prevRunIdRef.current === runId) setComposerError(
-            err instanceof Error ? err.message : `上传「${label}」失败`,
-          );
+          updateRunDraft(targetRunId, (current) => ({
+            ...current,
+            attachments: current.attachments.map((item) =>
+              item.localId === localId ? { ...item, status: 'failed' } : item,
+            ),
+          }));
+          if (prevRunIdRef.current === targetRunId) {
+            setComposerError(
+              err instanceof Error ? err.message : `上传「${label}」失败`,
+            );
+          }
         }
       }
     },
-    [draftAttachments.length, runId, setDraftAttachments],
+    [],
   );
+
+  const uploadFiles = useCallback(
+    (incoming: File[]) => uploadFilesForRun(runId, incoming),
+    [runId, uploadFilesForRun],
+  );
+
+  // Consume native Tauri desktop file drops routed to this session
+  useEffect(() => {
+    if (
+      !pendingDesktopDrop ||
+      pendingDesktopDrop.runId !== runId ||
+      pendingDesktopDrop.nonce === lastDesktopDropNonceRef.current
+    ) {
+      return;
+    }
+    lastDesktopDropNonceRef.current = pendingDesktopDrop.nonce;
+
+    const targetRunId = pendingDesktopDrop.runId;
+    const dropId = pendingDesktopDrop.dropId;
+    const targetWorkspaceCwd = workspaceCwd;
+
+    void (async () => {
+      const readErrors: string[] = [];
+      let externalUploads: File[] = [];
+      let feedback: string | null = null;
+      let insertedDirs = false;
+
+      try {
+        const inspected = await inspectDroppedPaths(dropId, targetWorkspaceCwd);
+        const currentDraft = getRunDraft(targetRunId);
+        const existingRelPaths = new Set<string>();
+        for (const item of currentDraft.attachments) {
+          const rel = item.attachment?.relPath ?? item.attachment?.path;
+          if (rel) existingRelPaths.add(rel);
+        }
+        const remainingSlots = Math.max(
+          0,
+          MAX_ATTACHMENTS_PER_POST - currentDraft.attachments.length,
+        );
+        const plan = planSessionDrop(
+          inspected.items,
+          existingRelPaths,
+          remainingSlots,
+        );
+
+        const readyWorkspaceDrafts: DraftAttachmentItem[] = [];
+        for (const wsItem of plan.workspaceFiles) {
+          let previewUrl: string | undefined;
+          if (wsItem.kind === 'workspace_image') {
+            try {
+              const bytes = await readDroppedFile(dropId, wsItem.index);
+              previewUrl = URL.createObjectURL(
+                new Blob([bytes], { type: wsItem.mimeType }),
+              );
+              objectUrlsRef.current.add(previewUrl);
+            } catch {
+              // Thumbnail preview is optional; keep the workspace image reference.
+            }
+          }
+          const att: BoardAttachment = {
+            id: makeAttachmentId(),
+            kind: wsItem.kind === 'workspace_image' ? 'image' : 'file',
+            label: wsItem.label,
+            path: wsItem.relPath,
+            relPath: wsItem.relPath,
+            sizeBytes: wsItem.sizeBytes,
+            ...(wsItem.kind === 'workspace_image'
+              ? { mimeType: wsItem.mimeType }
+              : {}),
+          };
+          readyWorkspaceDrafts.push({
+            localId: makeCallId('draft_ws'),
+            status: 'ready',
+            kind: wsItem.kind === 'workspace_image' ? 'image' : 'file',
+            label: wsItem.label,
+            sizeBytes: wsItem.sizeBytes,
+            previewUrl,
+            attachment: att,
+          });
+        }
+
+        if (readyWorkspaceDrafts.length > 0 || plan.workspaceDirs.length > 0) {
+          insertedDirs = plan.workspaceDirs.length > 0;
+          updateRunDraft(targetRunId, (current) => ({
+            ...current,
+            text:
+              plan.workspaceDirs.length > 0
+                ? appendDirReferencesToText(current.text, plan.workspaceDirs)
+                : current.text,
+            attachments:
+              readyWorkspaceDrafts.length > 0
+                ? [...current.attachments, ...readyWorkspaceDrafts]
+                : current.attachments,
+          }));
+        }
+
+        const loadedExternal: File[] = [];
+        for (const extItem of plan.externalFiles) {
+          try {
+            const bytes = await readDroppedFile(dropId, extItem.index);
+            loadedExternal.push(
+              new File([bytes], extItem.label, {
+                type: extItem.mimeType || 'application/octet-stream',
+              }),
+            );
+          } catch (err) {
+            readErrors.push(
+              `「${extItem.label}」${err instanceof Error ? err.message : '读取失败'}`,
+            );
+          }
+        }
+        externalUploads = loadedExternal;
+
+        const baseFeedback = formatDropFeedback(plan, MAX_ATTACHMENTS_PER_POST);
+        const combined = [baseFeedback, ...readErrors].filter(Boolean);
+        feedback = combined.length > 0 ? combined.join('；') : null;
+      } catch (err) {
+        feedback = err instanceof Error ? err.message : '处理拖入文件失败';
+      } finally {
+        void discardDroppedPaths(dropId);
+      }
+
+      if (prevRunIdRef.current === targetRunId) {
+        setComposerError(feedback);
+        window.requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (!el) return;
+          el.focus();
+          if (insertedDirs) {
+            const end = el.value.length;
+            el.setSelectionRange(end, end);
+          }
+        });
+      }
+
+      if (externalUploads.length > 0) {
+        await uploadFilesForRun(targetRunId, externalUploads, {
+          preserveError: Boolean(feedback),
+        });
+      }
+    })();
+  }, [pendingDesktopDrop, runId, workspaceCwd, uploadFilesForRun]);
+
+  // Consume pane-wide browser HTML5 file drops routed from GroupChatPane
+  useEffect(() => {
+    if (
+      !pendingDroppedFiles ||
+      pendingDroppedFiles.runId !== runId ||
+      pendingDroppedFiles.nonce === lastBrowserDropNonceRef.current
+    ) {
+      return;
+    }
+    lastBrowserDropNonceRef.current = pendingDroppedFiles.nonce;
+    const { files, ignoredDirCount } = pendingDroppedFiles;
+    const dirNotice =
+      ignoredDirCount > 0
+        ? files.length > 0
+          ? `已忽略 ${ignoredDirCount} 个文件夹（便携桌面版支持拖入工作区文件夹引用）`
+          : '浏览器模式暂不支持直接拖入文件夹，请拖入具体文件'
+        : null;
+    if (dirNotice) {
+      setComposerError(dirNotice);
+    }
+    if (files.length > 0) {
+      void uploadFilesForRun(pendingDroppedFiles.runId, files, {
+        preserveError: Boolean(dirNotice),
+      });
+    }
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [pendingDroppedFiles, runId, uploadFilesForRun]);
 
   const foldLongPasteAsSnippet = useCallback(
     async (pastedText: string) => {
@@ -577,7 +792,7 @@ export function ChatComposer({
           )
         ) {
           const att: BoardAttachment = {
-            id: `att_${Math.random().toString(16).slice(2, 14).padEnd(12, '0').slice(0, 12)}`,
+            id: makeAttachmentId(),
             kind: 'file',
             label: candidate.file.name,
             path: candidate.file.path,
@@ -968,40 +1183,67 @@ export function ChatComposer({
 
       {/* Main M3 Composer Container — supports drag-and-drop & paste */}
       <div
-        onDragEnter={(e) => {
-          if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-          e.preventDefault();
-          dragDepthRef.current += 1;
-          setIsDragOver(true);
-        }}
-        onDragOver={(e) => {
-          if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-          e.preventDefault();
-          e.dataTransfer.dropEffect = 'copy';
-        }}
-        onDragLeave={(e) => {
-          if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-          e.preventDefault();
-          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-          if (dragDepthRef.current === 0) {
-            setIsDragOver(false);
-          }
-        }}
-        onDrop={(e) => {
-          if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-          e.preventDefault();
-          dragDepthRef.current = 0;
-          setIsDragOver(false);
-          const dropped = Array.from(e.dataTransfer.files);
-          if (dropped.length > 0) {
-            void uploadFiles(dropped);
-          }
-        }}
+        onDragEnter={
+          paneDropManaged
+            ? undefined
+            : (e) => {
+                if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+                e.preventDefault();
+                dragDepthRef.current += 1;
+                setIsDragOver(true);
+              }
+        }
+        onDragOver={
+          paneDropManaged
+            ? undefined
+            : (e) => {
+                if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+              }
+        }
+        onDragLeave={
+          paneDropManaged
+            ? undefined
+            : (e) => {
+                if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+                e.preventDefault();
+                dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+                if (dragDepthRef.current === 0) {
+                  setIsDragOver(false);
+                }
+              }
+        }
+        onDrop={
+          paneDropManaged
+            ? undefined
+            : (e) => {
+                if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+                e.preventDefault();
+                dragDepthRef.current = 0;
+                setIsDragOver(false);
+                const { files, ignoredDirCount } = extractBrowserDroppedFiles(
+                  e.dataTransfer,
+                );
+                if (ignoredDirCount > 0) {
+                  setComposerError(
+                    files.length > 0
+                      ? `已忽略 ${ignoredDirCount} 个文件夹（便携桌面版支持拖入工作区文件夹引用）`
+                      : '浏览器模式暂不支持直接拖入文件夹，请拖入具体文件',
+                  );
+                }
+                if (files.length > 0) {
+                  void uploadFilesForRun(runId, files, {
+                    preserveError: ignoredDirCount > 0,
+                  });
+                }
+              }
+        }
         className="relative overflow-hidden rounded-[24px] px-3.5 py-2.5"
         style={{
           backgroundColor: 'var(--md-sys-color-surface-container-high)',
           border: `1px solid ${
-            isDragOver
+            isDragOver && !paneDropManaged
               ? 'var(--md-sys-color-primary)'
               : isFocused
                 ? 'var(--md-sys-color-outline)'
@@ -1011,20 +1253,22 @@ export function ChatComposer({
         }}
       >
         {/* Pure-Opacity Drag Overlay (ZERO filter / backdrop-filter blur) */}
-        <div
-          aria-hidden={!isDragOver}
-          className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center gap-2 rounded-[23px] text-[13px] font-medium"
-          style={{
-            backgroundColor: 'var(--md-sys-color-primary-container)',
-            color: 'var(--md-sys-color-on-primary-container)',
-            border: '1.5px dashed var(--md-sys-color-primary)',
-            opacity: isDragOver ? 0.96 : 0,
-            transition: reducedMotion ? 'none' : 'opacity 140ms ease',
-          }}
-        >
-          <Upload size={16} />
-          <span>松开添加图片或文件（最多 8 个，单个 ≤ 10MB）</span>
-        </div>
+        {!paneDropManaged && (
+          <div
+            aria-hidden={!isDragOver}
+            className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center gap-2 rounded-[23px] text-[13px] font-medium"
+            style={{
+              backgroundColor: 'var(--md-sys-color-primary-container)',
+              color: 'var(--md-sys-color-on-primary-container)',
+              border: '1.5px dashed var(--md-sys-color-primary)',
+              opacity: isDragOver ? 0.96 : 0,
+              transition: reducedMotion ? 'none' : 'opacity 140ms ease',
+            }}
+          >
+            <Upload size={16} />
+            <span>松开添加图片或文件（最多 8 个，单个 ≤ 10MB）</span>
+          </div>
+        )}
 
         {/* Slim Supersede Banner */}
         <AnimatePresence initial={false}>
@@ -1148,7 +1392,11 @@ export function ChatComposer({
                       if (item.snippetContent) setPreviewItem(item);
                     }}
                     className="min-w-0 flex-1 truncate text-left font-medium disabled:cursor-default"
-                    title={item.attachment?.path || item.label}
+                    title={
+                      item.attachment?.path
+                        ? `工作区引用：${item.attachment.path}`
+                        : item.label
+                    }
                   >
                     {item.label}
                   </button>
@@ -1309,8 +1557,8 @@ export function ChatComposer({
               supersedeTarget
                 ? '输入更新后的简报内容…'
                 : isEmptySession
-                  ? '描述你的需求，Enter 发送（支持 @提及成员或文件、粘贴/拖拽图片）…'
-                  : '输入消息，@ 提及成员或文件，支持粘贴/拖拽图片…'
+                  ? '描述你的需求，Enter 发送（支持 @提及成员或文件、粘贴/拖入文件）…'
+                  : '输入消息，@ 提及成员或文件，支持粘贴/拖入文件…'
             }
             className="wb-plain-input min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
             style={{

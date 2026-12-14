@@ -209,3 +209,51 @@ test('run creation retains committed attachments on dispatch failure, rolls back
     assert.equal((await readUploadedAttachment(cwd, responses[0].run.runId, concurrent.id)).data.toString(), 'concurrent');
   } finally { await server.close(); engine.close(); await rm(cwd, { recursive: true, force: true }); }
 });
+
+test('HTTP attachment endpoint serves committed workspace images by postSeq but blocks non-image workspace files', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-ws-img-'));
+  const engine = new BoardEngine({ transport: null });
+  installLegacyPresets(engine);
+  const server = createHttpServer(engine, { port: 0 });
+  try {
+    const { workspace } = engine.createWorkspace({ workspaceCwd: cwd, name: 'ws-img' });
+    const { url } = await server.listen();
+    await mkdir(path.join(cwd, 'docs'), { recursive: true });
+    await writeFile(path.join(cwd, 'docs', 'mock.png'), image);
+    await writeFile(path.join(cwd, 'docs', 'secret.txt'), 'plain text');
+
+    const started = await fetch(`${url}/api/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'ws-img', requirement: 'check', project: workspace.projectId, presetId: 'quick-fix' }),
+    });
+    assert.equal(started.status, 201);
+    const { run } = await started.json() as { run: { runId: string } };
+
+    const postRes = await fetch(`${url}/api/runs/${run.runId}/posts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: 'workspace refs',
+        kind: 'note',
+        callId: 'ws-img-post',
+        attachments: [
+          { id: 'att_aaaaaaaaaaaa', kind: 'image', label: 'mock.png', path: 'docs/mock.png', relPath: 'docs/mock.png', mimeType: 'image/png' },
+          { id: 'att_bbbbbbbbbbbb', kind: 'file', label: 'secret.txt', path: 'docs/secret.txt', relPath: 'docs/secret.txt' },
+        ],
+      }),
+    });
+    assert.equal(postRes.status, 201);
+    const { post } = await postRes.json() as { post: { seq: number } };
+
+    const imgRes = await fetch(`${url}/api/runs/${run.runId}/attachments/att_aaaaaaaaaaaa?postSeq=${post.seq}`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get('content-type'), 'image/png');
+    assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual(Buffer.from(await imgRes.arrayBuffer()), image);
+
+    // Without postSeq or for non-image workspace files, endpoint must not serve workspace files
+    assert.equal((await fetch(`${url}/api/runs/${run.runId}/attachments/att_aaaaaaaaaaaa`)).status, 404);
+    assert.equal((await fetch(`${url}/api/runs/${run.runId}/attachments/att_bbbbbbbbbbbb?postSeq=${post.seq}`)).status, 404);
+  } finally { await server.close(); engine.close(); await rm(cwd, { recursive: true, force: true }); }
+});

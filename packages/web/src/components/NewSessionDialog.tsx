@@ -9,6 +9,7 @@ import {
   Loader2,
   SlidersHorizontal,
   Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -44,6 +45,8 @@ export interface NewSessionDialogProps {
   providers: ProviderCapability[];
   theme: 'dark' | 'light';
   reducedMotion: boolean;
+  desktopDragOver?: { active: boolean; count: number } | null;
+  droppedFolderPath?: { path: string; nonce: number } | null;
   onClose: () => void;
   onOpenWorkflowSettings?: () => void;
   onStartRun: (input: BoardStartRunRequest) => Promise<BoardStartRunResponse>;
@@ -58,6 +61,8 @@ export function NewSessionDialog({
   providers,
   theme,
   reducedMotion,
+  desktopDragOver = null,
+  droppedFolderPath = null,
   onClose,
   onOpenWorkflowSettings,
   onStartRun,
@@ -94,6 +99,7 @@ export function NewSessionDialog({
 
   const wasOpenRef = useRef(false);
   const prevInitialProjectRef = useRef(initialProjectId);
+  const lastDroppedFolderNonceRef = useRef<number>(0);
   const submittingRef = useRef(false);
   const unmountedRef = useRef(false);
 
@@ -183,16 +189,9 @@ export function NewSessionDialog({
     return matched?.workspaceCwd;
   }, [useCustomPath, customPath, visibleProjects, selectedProject]);
 
-  const handlePickFolder = useCallback(async () => {
-    if (submittingRef.current || pickingFolder) return;
-    setErrorMsg(null);
-    setPickingFolder(true);
-    try {
-      const res = await whiteboardApi.pickFolder(activeInitialFolder);
-      if (unmountedRef.current) return;
-      if (!res.path) return;
-
-      const normalizedPicked = normalizePathKey(res.path);
+  const applyFolderPath = useCallback(
+    (folderPath: string) => {
+      const normalizedPicked = normalizePathKey(folderPath);
       const existing = visibleProjects.find(
         (p) => normalizePathKey(p.workspaceCwd) === normalizedPicked,
       );
@@ -201,9 +200,36 @@ export function NewSessionDialog({
         setUseCustomPath(false);
         setCustomPath('');
       } else {
-        setCustomPath(res.path);
+        setCustomPath(folderPath);
         setUseCustomPath(true);
       }
+      setErrorMsg(null);
+    },
+    [visibleProjects],
+  );
+
+  useEffect(() => {
+    if (
+      !open ||
+      !droppedFolderPath ||
+      droppedFolderPath.nonce === lastDroppedFolderNonceRef.current ||
+      submittingRef.current
+    ) {
+      return;
+    }
+    lastDroppedFolderNonceRef.current = droppedFolderPath.nonce;
+    applyFolderPath(droppedFolderPath.path);
+  }, [open, droppedFolderPath, applyFolderPath]);
+
+  const handlePickFolder = useCallback(async () => {
+    if (submittingRef.current || pickingFolder) return;
+    setErrorMsg(null);
+    setPickingFolder(true);
+    try {
+      const res = await whiteboardApi.pickFolder(activeInitialFolder);
+      if (unmountedRef.current) return;
+      if (!res.path) return;
+      applyFolderPath(res.path);
     } catch (err) {
       if (unmountedRef.current) return;
       setUseCustomPath(true);
@@ -217,7 +243,7 @@ export function NewSessionDialog({
         setPickingFolder(false);
       }
     }
-  }, [pickingFolder, activeInitialFolder, visibleProjects]);
+  }, [pickingFolder, activeInitialFolder, applyFolderPath]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -294,6 +320,23 @@ export function NewSessionDialog({
             }}
           >
             {/* Header */}
+            {desktopDragOver?.active && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 rounded-[28px] p-6 text-center"
+                style={{
+                  backgroundColor: 'var(--md-sys-color-primary-container)',
+                  color: 'var(--md-sys-color-on-primary-container)',
+                  border: '2px dashed var(--md-sys-color-primary)',
+                  opacity: 0.96,
+                }}
+              >
+                <Upload size={22} />
+                <div className="text-[14.5px] font-medium">
+                  松开将拖入的文件夹设为项目目录
+                </div>
+              </div>
+            )}
             <div className="flex items-center justify-between px-6 pt-6 pb-3">
               <h2 className="text-[18px] font-medium">新建会话</h2>
               <button

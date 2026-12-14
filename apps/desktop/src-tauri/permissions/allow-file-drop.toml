@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-file-drop"
+description = "Inspect and read files physically dropped by the user onto the active Whiteboard main window."
+commands.allow = ["inspect_dropped_paths", "read_dropped_file", "discard_dropped_paths"]

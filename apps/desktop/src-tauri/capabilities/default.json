@@ -9,6 +9,7 @@
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
+    "allow-file-drop",
     "allow-export-plan",
     "allow-plan-archive",
     "allow-set-hud-mode",

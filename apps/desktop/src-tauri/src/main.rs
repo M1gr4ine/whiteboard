@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod drops;
 mod plans;
 mod prefs;
 mod sidecar;
@@ -209,6 +210,25 @@ fn bring_window_to_front(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
+pub(crate) fn require_main_window(
+    window: &WebviewWindow,
+    sidecar: &SidecarManager,
+) -> Result<(), String> {
+    let url = window.url().map_err(|e| e.to_string())?;
+    let port = sidecar.port();
+    if window.label() != MAIN_WINDOW_LABEL
+        || url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || port.is_none()
+        || url.port_or_known_default() != port
+        || url.path() != "/"
+        || url.query().is_some()
+    {
+        return Err("仅允许白板主窗口执行该操作".into());
+    }
+    Ok(())
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -304,6 +324,7 @@ fn ensure_hud_window(app: &AppHandle, port: u16) -> Result<WebviewWindow, String
         .visible_on_all_workspaces(true)
         .inner_size(HUD_HORIZ_DEFAULT_WIDTH, HUD_HORIZ_COLLAPSED_HEIGHT)
         .min_inner_size(HUD_MIN_WIDTH, HUD_MIN_HEIGHT)
+        .disable_drag_drop_handler()
         .visible(false);
 
     if let Some(icon) = app.default_window_icon() {
@@ -1200,7 +1221,11 @@ fn main() {
         .manage(desktop_prefs)
         .manage(sidecar)
         .manage(HudModeState::new())
+        .manage(Arc::new(drops::DropRegistry::new()))
         .invoke_handler(tauri::generate_handler![
+            drops::inspect_dropped_paths,
+            drops::read_dropped_file,
+            drops::discard_dropped_paths,
             plans::export_plan,
             plans::get_plan_archive_settings,
             plans::set_plan_archive_settings,
@@ -1309,6 +1334,13 @@ fn main() {
                 thread::sleep(Duration::from_millis(DRAG_SETTLE_DEBOUNCE_MS));
                 handle_hud_drag_settled(&app_clone, gen);
             });
+        }
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::DragDrop(drag_event),
+            ..
+        } if label == MAIN_WINDOW_LABEL => {
+            drops::handle_main_window_drag_drop(app_handle, drag_event);
         }
         RunEvent::WindowEvent {
             label,

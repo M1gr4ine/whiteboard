@@ -39,7 +39,7 @@ import { excludeBoardDirectory, removeBoardMirror, WorkspaceBoardMirror } from '
 import { LocalBridge } from './bridge.js';
 import { historyWindow } from './history.js';
 import { AgentIntegrations } from './integrations/index.js';
-import { AttachmentError, claimInboxAttachments, cleanInbox, cleanOrphanScopes, createAttachmentScope, listWorkspaceFiles, MAX_ATTACHMENT_BYTES, readUploadedAttachment, removeAttachmentScope, removeInboxAttachment, resolveDriverAttachments, storeUpload } from './attachments.js';
+import { AttachmentError, claimInboxAttachments, cleanInbox, cleanOrphanScopes, createAttachmentScope, listWorkspaceFiles, MAX_ATTACHMENT_BYTES, readUploadedAttachment, readWorkspaceImageAttachment, removeAttachmentScope, removeInboxAttachment, resolveDriverAttachments, storeUpload } from './attachments.js';
 import { parseClientKind, resolveDefaultWebDistDir } from './config.js';
 import { pickNativeFolder, type PickFolderOptions } from './folder-picker.js';
 
@@ -698,9 +698,29 @@ export function createHttpServer(
         const attachmentDownload = pathname.match(/^\/api\/runs\/([^/]+)\/attachments\/([^/]+)$/);
         if (method === 'GET' && attachmentDownload) {
           const runId = decodeURIComponent(attachmentDownload[1]);
+          const attachmentId = decodeURIComponent(attachmentDownload[2]);
           const run = engine.store.getRun(runId);
           if (!run) throw new HttpRouteError(404, 'INVALID_ARGUMENT', 'Run not found');
-          await sendAttachment(req, res, run.workspaceCwd, runId, decodeURIComponent(attachmentDownload[2]));
+          const rawPostSeq = url.searchParams.get('postSeq');
+          if (rawPostSeq !== null) {
+            const seq = parsePositiveInt(rawPostSeq, 'postSeq');
+            const post = engine.store.getPost(runId, seq);
+            const attached = post?.attachments.find(item => item.id === attachmentId);
+            const rel = attached?.relPath ?? attached?.path;
+            if (attached && attached.kind === 'image' && rel && !rel.toLowerCase().startsWith('.whiteboard/')) {
+              const { mimeType, data } = await readWorkspaceImageAttachment(run.workspaceCwd, attached);
+              applyCorsHeaders(req, res);
+              res.writeHead(200, {
+                'Content-Type': mimeType,
+                'Content-Length': data.length,
+                'X-Content-Type-Options': 'nosniff',
+                'Cache-Control': 'private, no-cache',
+              });
+              res.end(data);
+              return;
+            }
+          }
+          await sendAttachment(req, res, run.workspaceCwd, runId, attachmentId);
           return;
         }
         const runFiles = pathname.match(/^\/api\/runs\/([^/]+)\/files$/);

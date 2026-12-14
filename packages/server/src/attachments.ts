@@ -148,6 +148,20 @@ function attachment(scope: string, meta: Metadata): BoardAttachment {
     ...(scope !== '_inbox' ? { url: `/api/runs/${scope}/attachments/${meta.id}` } : {}) };
 }
 
+export async function readWorkspaceImageAttachment(cwd: string, item: BoardAttachment): Promise<{ mimeType: string; data: Buffer; label: string }> {
+  const relative = item.relPath ?? item.path;
+  if (!relative || item.kind !== 'image' || relative.split('/').some(part => part.toLowerCase() === '.whiteboard')) {
+    throw new AttachmentError('Invalid workspace image attachment');
+  }
+  const file = safePath(cwd, relative);
+  const data = await readRegular(file, MAX_ATTACHMENT_BYTES);
+  const mimeType = imageMime(data);
+  if (!mimeType || (item.mimeType && item.mimeType !== mimeType)) {
+    throw new AttachmentError('Image content does not match MIME type');
+  }
+  return { mimeType, data, label: item.label || path.basename(file) };
+}
+
 export async function readUploadedAttachment(cwd: string, scope: string, id: string): Promise<{ meta: Metadata; data: Buffer; file: string }> {
   validateScope(scope);
   if (!ID.test(id)) throw new AttachmentError('Invalid attachment ID');

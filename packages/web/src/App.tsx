@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { AlertTriangle, PanelLeftOpen, Plus, X } from 'lucide-react';
+import { AlertTriangle, PanelLeftOpen, Plus, Upload, X } from 'lucide-react';
 import { QuickFind } from './components/QuickFind';
 import { exportMarkdown } from './api/exportMarkdown';
 import type { BoardPostRequest, BoardStartRunRequest, DemoAction } from '@whiteboard/protocol';
@@ -33,6 +33,12 @@ import {
   isTauriDesktop,
   syncNativeHudMode,
 } from './api/tauriHud';
+import {
+  discardDroppedPaths,
+  inspectDroppedPaths,
+  isDesktopDropWindow,
+  subscribeDesktopDrag,
+} from './api/desktopDrop';
 import { Sidebar, type MainAreaRoute } from './components/Sidebar';
 import { lazyView, ViewLoading } from './components/lazyView';
 import { NewSessionDialog } from './components/NewSessionDialog';
@@ -141,6 +147,19 @@ export function App() {
   const [newSessionProjectId, setNewSessionProjectId] = useState<
     string | undefined
   >(undefined);
+  const [desktopDragOver, setDesktopDragOver] = useState<{
+    active: boolean;
+    count: number;
+  }>({ active: false, count: 0 });
+  const [pendingDesktopDrop, setPendingDesktopDrop] = useState<{
+    dropId: string;
+    runId: string;
+    nonce: number;
+  } | null>(null);
+  const [droppedFolderPath, setDroppedFolderPath] = useState<{
+    path: string;
+    nonce: number;
+  } | null>(null);
 
   // Sync M3 theme tokens & Tailwind dark class on <html>
   useEffect(() => {
@@ -387,6 +406,117 @@ export function App() {
   const activeRunId = state.activeRunDetail?.run.runId ?? null;
   const activeRunIdRef = useRef<string | null>(activeRunId);
   activeRunIdRef.current = activeRunId;
+  const routeKindRef = useRef(route.kind);
+  routeKindRef.current = route.kind;
+  const newSessionOpenRef = useRef(newSessionOpen);
+  newSessionOpenRef.current = newSessionOpen;
+  const dropNonceRef = useRef(0);
+
+  // Native Tauri desktop drag-and-drop router (main window only)
+  useEffect(() => {
+    if (dedicatedHud || embedMode || browserHudMode || !isDesktopDropWindow()) {
+      return;
+    }
+    const clearHover = () => setDesktopDragOver({ active: false, count: 0 });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') clearHover();
+    };
+    const unsubscribe = subscribeDesktopDrag((detail) => {
+      if (detail.phase === 'enter') {
+        setDesktopDragOver({ active: true, count: detail.count });
+        return;
+      }
+      if (detail.phase === 'leave') {
+        clearHover();
+        return;
+      }
+      clearHover();
+      const { dropId } = detail;
+
+      if (newSessionOpenRef.current) {
+        void (async () => {
+          try {
+            const inspected = await inspectDroppedPaths(dropId, null);
+            const dir = inspected.items.find(
+              (item) =>
+                item.kind === 'external_dir' || item.kind === 'workspace_dir',
+            );
+            if (dir) {
+              dropNonceRef.current += 1;
+              setDroppedFolderPath({ path: dir.fullPath, nonce: dropNonceRef.current });
+            } else {
+              showToast(
+                '新建会话弹窗仅支持拖入项目文件夹；拖入文件请先进入会话',
+                'info',
+                3200,
+              );
+            }
+          } catch (err) {
+            showToast(
+              err instanceof Error ? err.message : '读取拖入路径失败',
+              'rose',
+              3000,
+            );
+          } finally {
+            void discardDroppedPaths(dropId);
+          }
+        })();
+        return;
+      }
+
+      if (routeKindRef.current === 'chat' && activeRunIdRef.current) {
+        setFinding(false);
+        dropNonceRef.current += 1;
+        setPendingDesktopDrop({
+          dropId,
+          runId: activeRunIdRef.current,
+          nonce: dropNonceRef.current,
+        });
+        return;
+      }
+
+      if (routeKindRef.current === 'chat' && !activeRunIdRef.current) {
+        void (async () => {
+          try {
+            const inspected = await inspectDroppedPaths(dropId, null);
+            const dir = inspected.items.find(
+              (item) =>
+                item.kind === 'external_dir' || item.kind === 'workspace_dir',
+            );
+            if (dir) {
+              setFinding(false);
+              setNewSessionProjectId(undefined);
+              setNewSessionOpen(true);
+              dropNonceRef.current += 1;
+              setDroppedFolderPath({ path: dir.fullPath, nonce: dropNonceRef.current });
+            } else {
+              showToast('请先选择或新建一个会话，再将文件拖入会话', 'info', 3000);
+            }
+          } catch (err) {
+            showToast(
+              err instanceof Error ? err.message : '读取拖入路径失败',
+              'rose',
+              3000,
+            );
+          } finally {
+            void discardDroppedPaths(dropId);
+          }
+        })();
+        return;
+      }
+
+      void discardDroppedPaths(dropId);
+      showToast('请先返回会话界面，再将文件拖入会话', 'info', 2800);
+    });
+
+    window.addEventListener('blur', clearHover);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('blur', clearHover);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [dedicatedHud, embedMode, browserHudMode, showToast]);
 
   const activeRunFlightEvents = useMemo(() => {
     if (!activeRunId || state.flightEvents.length === 0) {
@@ -693,6 +823,12 @@ export function App() {
                   focusMode={focused} onToggleFocus={() => setFocused(value => !value)}
                   jumpTarget={jump?.id === activeRunId ? jump : null}
                   optimizeVisibleRows={safeStorage.getItem('whiteboard.history.virtual') !== 'off'}
+                  desktopDragOver={newSessionOpen ? null : desktopDragOver}
+                  pendingDesktopDrop={
+                    pendingDesktopDrop?.runId === activeRunId
+                      ? pendingDesktopDrop
+                      : null
+                  }
                   onEditPlan={editPlan}
                   onExportMarkdown={(seq, open) => exportMarkdown(state.activeRunDetail?.posts.find(p => p.seq === seq), open)}
                   runDetail={state.activeRunDetail}
@@ -728,7 +864,27 @@ export function App() {
                   onRunDemoAction={handleRunDemoAction}
                 />
               ) : (
-                <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                <div className="relative flex flex-1 flex-col items-center justify-center p-8 text-center">
+                  {desktopDragOver.active && !newSessionOpen && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center gap-2 rounded-[24px] p-6"
+                      style={{
+                        backgroundColor: 'var(--md-sys-color-primary-container)',
+                        color: 'var(--md-sys-color-on-primary-container)',
+                        border: '2px dashed var(--md-sys-color-primary)',
+                        opacity: 0.96,
+                      }}
+                    >
+                      <Upload size={22} />
+                      <div className="text-[15px] font-medium">
+                        松开项目文件夹即可新建会话
+                      </div>
+                      <p className="text-[12.5px] opacity-85">
+                        如需添加文件附件，请先选择或新建一个会话
+                      </p>
+                    </div>
+                  )}
                   <p
                     className="text-[14px]"
                     style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
@@ -761,6 +917,8 @@ export function App() {
               providers={state.providers}
               theme={theme}
               reducedMotion={reducedMotion}
+              desktopDragOver={newSessionOpen ? desktopDragOver : null}
+              droppedFolderPath={droppedFolderPath}
               onClose={handleCloseNewSession}
               onOpenWorkflowSettings={handleOpenWorkflowSettings}
               onStartRun={handleStartRunDialog}

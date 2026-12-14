@@ -1,5 +1,5 @@
 use super::prefs::{ArchiveLocation, ArchiveOptions};
-use super::{now_epoch_ms, DesktopPrefsState, SidecarManager, MAIN_WINDOW_LABEL};
+use super::{now_epoch_ms, require_main_window, DesktopPrefsState, SidecarManager};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -57,19 +57,7 @@ fn write_plan(dir: &Path, seq: u64, markdown: &str) -> Result<PathBuf, String> {
 }
 
 fn require_main(window: &WebviewWindow, sidecar: &SidecarManager) -> Result<(), String> {
-    let url = window.url().map_err(|e| e.to_string())?;
-    let port = sidecar.port();
-    if window.label() != MAIN_WINDOW_LABEL
-        || url.scheme() != "http"
-        || url.host_str() != Some("127.0.0.1")
-        || port.is_none()
-        || url.port_or_known_default() != port
-        || url.path() != "/"
-        || url.query().is_some()
-    {
-        return Err("仅允许白板主窗口管理方案".into());
-    }
-    Ok(())
+    require_main_window(window, sidecar).map_err(|_| "仅允许白板主窗口管理方案".into())
 }
 
 #[tauri::command]

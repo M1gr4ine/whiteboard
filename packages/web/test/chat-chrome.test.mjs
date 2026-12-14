@@ -104,4 +104,28 @@ test('chat keeps the session title and sidebar control while the activity ears f
       assert.doesNotMatch(html, /wb-folder-ear-strip/);
     }
   }
+
+  const draggingHtml = renderToStaticMarkup(React.createElement(GroupChatPane, {
+    runDetail: {
+      run: { runId: 'chrome-drop', projectId: 'test', workspaceCwd: 'F:/repo', title: '拖入文件测试', status: 'running', nextSeq: 1 },
+      preset: { mode: 'swarm', name: '主导人智能编排', stages: [], coordinatorRoleId: 'tech-lead' },
+      members: [member], posts: [], stages: [], activeDecisions: [],
+    },
+    roles: [], providers: [], theme: 'dark', reducedMotion: true,
+    desktopDragOver: { active: true, count: 2 },
+    onPostMessage: never, onEditPost: never, onRetractPost: never,
+    onUndoRetract: never, onPullBoard: never, onAnswerDecision: never,
+  }));
+  assert.match(draggingHtml, /data-testid="chat-drop-overlay"[^>]*data-active="true"/);
+  assert.match(draggingHtml, /松开将 2 个项目加入当前会话/);
+
+  const { resolveAttachmentUrl } = await server.ssrLoadModule('/src/components/chat/AttachmentGallery.tsx');
+  assert.equal(
+    resolveAttachmentUrl('run_a', { id: 'att_111111111111', kind: 'image', label: 'shot.png', relPath: 'docs/shot.png' }, 3),
+    '/api/runs/run_a/attachments/att_111111111111?postSeq=3',
+  );
+  assert.equal(
+    resolveAttachmentUrl('run_a', { id: 'att_222222222222', kind: 'file', label: 'App.tsx', relPath: 'src/App.tsx' }, 3),
+    null,
+  );
 });

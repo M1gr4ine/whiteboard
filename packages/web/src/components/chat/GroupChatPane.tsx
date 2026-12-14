@@ -23,6 +23,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Upload,
 } from 'lucide-react';
 import type {
   AnswerCardResponse,
@@ -47,6 +48,7 @@ import {
   type SwarmTabId,
 } from '../swarm';
 import { safeStorage } from '../../api/safeStorage';
+import { extractBrowserDroppedFiles } from '../../api/desktopDrop';
 import { AttachmentGallery } from './AttachmentGallery';
 import { BriefMessageRow } from './BriefMessageRow';
 import { ChatComposer } from './ChatComposer';
@@ -156,6 +158,8 @@ export interface GroupChatPaneProps {
   onRequestHistory?: () => Promise<void>;
   jumpTarget?: { seq: number; nonce: number } | null;
   optimizeVisibleRows?: boolean;
+  desktopDragOver?: { active: boolean; count: number } | null;
+  pendingDesktopDrop?: { dropId: string; runId: string; nonce: number } | null;
 }
 
 const readingPositions = new Map<string, { seq: number; offset: number }>();
@@ -209,6 +213,8 @@ export function GroupChatPane({
   onRequestHistory,
   jumpTarget,
   optimizeVisibleRows = true,
+  desktopDragOver = null,
+  pendingDesktopDrop = null,
 }: GroupChatPaneProps) {
   const osReducedMotion = useReducedMotion();
   const effectiveReducedMotion = Boolean(reducedMotion || osReducedMotion);
@@ -256,6 +262,15 @@ export function GroupChatPane({
   const [recentlyPulledRoleIds, setRecentlyPulledRoleIds] = useState<
     Set<string>
   >(() => new Set());
+  const [browserDragOver, setBrowserDragOver] = useState(false);
+  const [pendingDroppedFiles, setPendingDroppedFiles] = useState<{
+    runId: string;
+    files: File[];
+    ignoredDirCount: number;
+    nonce: number;
+  } | null>(null);
+  const browserDragDepthRef = useRef(0);
+  const browserDropNonceRef = useRef(0);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const activeRunRef = useRef(run.runId);
@@ -735,6 +750,23 @@ export function GroupChatPane({
     return cleaned.split('\n').find((line) => line.trim().length > 0) ?? cleaned;
   }, [specPost]);
 
+  useEffect(() => {
+    browserDragDepthRef.current = 0;
+    setBrowserDragOver(false);
+  }, [run.runId]);
+
+  useEffect(() => {
+    const resetDrag = () => {
+      browserDragDepthRef.current = 0;
+      setBrowserDragOver(false);
+    };
+    window.addEventListener('blur', resetDrag);
+    return () => window.removeEventListener('blur', resetDrag);
+  }, []);
+
+  const isPaneDragOver = Boolean(desktopDragOver?.active || browserDragOver);
+  const draggedItemCount = desktopDragOver?.active ? desktopDragOver.count : 0;
+
   return (
     <MotionConfig
       reducedMotion={effectiveReducedMotion ? 'always' : 'user'}
@@ -746,8 +778,91 @@ export function GroupChatPane({
           color: 'var(--md-sys-color-on-surface)',
         }}
       >
-        {/* Center Conversation Column */}
-        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Center Conversation Column — supports pane-wide drag-and-drop */}
+        <div
+          onDragEnter={(e) => {
+            if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+            e.preventDefault();
+            browserDragDepthRef.current += 1;
+            setBrowserDragOver(true);
+          }}
+          onDragOver={(e) => {
+            if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }}
+          onDragLeave={(e) => {
+            if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+            e.preventDefault();
+            browserDragDepthRef.current = Math.max(0, browserDragDepthRef.current - 1);
+            if (browserDragDepthRef.current === 0) {
+              setBrowserDragOver(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+            e.preventDefault();
+            browserDragDepthRef.current = 0;
+            setBrowserDragOver(false);
+            const { files, ignoredDirCount } = extractBrowserDroppedFiles(e.dataTransfer);
+            if (files.length > 0 || ignoredDirCount > 0) {
+              browserDropNonceRef.current += 1;
+              setPendingDroppedFiles({
+                runId: run.runId,
+                files,
+                ignoredDirCount,
+                nonce: browserDropNonceRef.current,
+              });
+            }
+          }}
+          className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        >
+          {/* Pure-GPU Pane-Wide File Drop Overlay (opacity + scale ONLY — zero blur/filter) */}
+          <div
+            aria-hidden={!isPaneDragOver}
+            data-testid="chat-drop-overlay"
+            data-active={isPaneDragOver ? 'true' : 'false'}
+            className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center p-6"
+            style={{
+              backgroundColor: isLight
+                ? 'rgb(247 249 255 / 0.84)'
+                : 'rgb(16 20 23 / 0.84)',
+              opacity: isPaneDragOver ? 1 : 0,
+              transition: effectiveReducedMotion ? 'none' : 'opacity 140ms ease',
+            }}
+          >
+            <div
+              className="flex max-w-[440px] flex-col items-center gap-2 rounded-[24px] px-7 py-6 text-center"
+              style={{
+                backgroundColor: 'var(--md-sys-color-primary-container)',
+                color: 'var(--md-sys-color-on-primary-container)',
+                border: '2px dashed var(--md-sys-color-primary)',
+                boxShadow: 'var(--md-sys-elevation-level2)',
+                transform: isPaneDragOver ? 'scale(1)' : 'scale(0.97)',
+                transition: effectiveReducedMotion
+                  ? 'none'
+                  : 'transform 160ms cubic-bezier(0.2, 0.9, 0.2, 1)',
+              }}
+            >
+              <div
+                className="flex h-11 w-11 items-center justify-center rounded-full"
+                style={{
+                  backgroundColor: 'var(--md-sys-color-primary)',
+                  color: 'var(--md-sys-color-on-primary)',
+                }}
+              >
+                <Upload size={20} />
+              </div>
+              <div className="text-[15px] font-medium">
+                {draggedItemCount > 0
+                  ? `松开将 ${draggedItemCount} 个项目加入当前会话`
+                  : '松开即可加入当前会话'}
+              </div>
+              <p className="text-[12.5px] opacity-85">
+                工作区文件自动引用路径 · 外部图片/文件自动导入附件（最多 8 个，单个 ≤ 10 MB）
+              </p>
+            </div>
+          </div>
           {/* Minimal M3 Top App Bar (56px) */}
           <header
             className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
@@ -1389,7 +1504,11 @@ export function GroupChatPane({
           >
             <ChatComposer
               runId={run.runId}
+              workspaceCwd={run.workspaceCwd}
               pendingDraft={pendingDraft}
+              pendingDesktopDrop={pendingDesktopDrop}
+              pendingDroppedFiles={pendingDroppedFiles}
+              paneDropManaged
               isSwarm={isSwarm}
               isEmptySession={sortedPosts.length === 0}
               postBySeq={postBySeq}
