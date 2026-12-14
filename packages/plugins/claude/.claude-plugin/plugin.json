@@ -1,6 +1,6 @@
 {
   "name": "whiteboard",
-  "version": "1.0.0",
-  "description": "在 Claude Code 中用 /whiteboard 打开当前项目的只读协作看板。",
+  "version": "1.0.1",
+  "description": "输入 @whiteboard 和需求，让当前 Claude Code 会话主导团队并打开实时看板。",
   "author": { "name": "Whiteboard" }
 }

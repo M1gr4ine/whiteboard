@@ -74,10 +74,12 @@ export function App() {
     const runIdParam = params.get('runId');
     const unboundParam = params.get('unbound') === '1';
     const transport = createEmbedTransport();
+    const pinned = transport.mode === 'http' && params.get('bound') === '1';
     return {
       transport,
       initialRunId: runIdParam && runIdParam.trim() ? runIdParam.trim() : null,
-      disableAutoSelectRun: unboundParam || transport.mode === 'mcp-app',
+      disableAutoSelectRun: pinned || unboundParam || transport.mode === 'mcp-app',
+      pinned,
     };
   }, [embedMode]);
 
@@ -552,8 +554,10 @@ export function App() {
               connectionState={state.connectionState}
               isReconnectCatchup={state.isReconnectCatchup}
               embedBinding={state.embedBinding}
-              runs={state.runs}
-              activeRunDetail={state.activeRunDetail}
+              pinned={embedInit.pinned}
+              runs={embedInit.pinned ? [] : state.runs}
+              activeRunDetail={embedInit.pinned && state.activeRunDetail?.run.runId !== embedInit.initialRunId
+                ? null : state.activeRunDetail}
               roles={state.roles}
               providers={state.providers}
               userAvatarUrl={userAvatarUrl}

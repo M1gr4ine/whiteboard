@@ -67,7 +67,7 @@ function getTierMeta(tier: IntegrationSupportTier): {
       };
     case 'compact':
       return {
-        label: '技能 + 只读看板',
+        label: '会话主导 + 实时看板',
         bg: 'var(--md-sys-color-secondary-container)',
         fg: 'var(--md-sys-color-on-secondary-container)',
       };
@@ -395,7 +395,7 @@ export function IntegrationsSettingsPanel({
               className="mt-1 text-[12.5px] leading-relaxed"
               style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
             >
-              完整插件可从对话发起 Swarm 并实时协作。只读看板显示当前项目的任务、帖子和待拍板事项，按需刷新。
+              在宿主里发起协作，当前对话负责派工和验收。看板实时显示成员回报，可以直接发帖和拍板。
             </p>
           </div>
 

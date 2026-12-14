@@ -130,6 +130,12 @@ function packageFiles(client: ClientKind) {
       else throw new Error('插件资产不是实体文件：' + src);
     }
   };
+  if (tiers[client] === 'compact') {
+    const dest = client === 'deepseek' ? 'panel/shared/' : 'shared/';
+    for (const name of ['bridge-client.mjs', 'session-store.mjs', 'native-board.mjs', 'native-tool.mjs']) {
+      files.set(dest + name, fs.readFileSync(path.join(assets, 'shared', name)));
+    }
+  }
   if (client === 'deepseek') {
     files.set('SKILL.md', fs.readFileSync(path.join(assets, 'deepseek/skills/whiteboard/SKILL.md')));
     copy(path.join(assets, 'deepseek/panel'), 'panel/');
@@ -139,6 +145,10 @@ function packageFiles(client: ClientKind) {
     files.set('panel/client.js', Buffer.from(entry.replace('/* @whiteboard/compact-board */', () => reader)));
   } else if (tiers[client] === 'compact') {
     copy(path.join(assets, client), '');
+    if (client === 'claude') {
+      const code = files.get('hooks/register.js')!.toString('utf8');
+      files.set('hooks/register.js', Buffer.from(code.replace('/* @whiteboard/node */ "node"', () => JSON.stringify(process.execPath))));
+    }
     if (client === 'pi') files.delete('workspace-guard.mjs');
     files.set('shared/compact-board.mjs', fs.readFileSync(path.join(assets, 'shared/compact-board.mjs')));
     if (client !== 'claude') {
@@ -149,6 +159,8 @@ function packageFiles(client: ClientKind) {
     copy(path.join(assets, 'shared'), prefix + 'shared/');
     files.delete(prefix + 'shared/compact-board.mjs');
     files.delete(prefix + 'shared/workspace-board.mjs');
+    files.delete(prefix + 'shared/native-board.mjs');
+    files.delete(prefix + 'shared/native-tool.mjs');
     files.set(prefix + 'shared/whiteboard-embed.html', fs.readFileSync(resolveEmbedHtmlPath()));
     if (client === 'codex') files.set(catalogPath, Buffer.from(JSON.stringify({
       name: marketName, interface: { displayName: 'Whiteboard 本地插件' }, plugins: [{ name: 'whiteboard',
@@ -208,10 +220,11 @@ export class AgentIntegrations {
     const version = supported && fs.existsSync(versionFile) ? String(JSON.parse(fs.readFileSync(versionFile, 'utf8')).version) : null;
     const appExe = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs/antigravity/Antigravity.exe');
     let notice = { antigravity: '自动弹栏需要 Antigravity 桌面版 ≥ 2.34.0，agy CLI 单独计版本。', codex: '安装不代表当前会话已加载或已信任 Hook。',
-      deepseek: '桌面版和 Web 版支持右侧标签页，需在 DSH 中启用本地插件包。终端版可使用技能。',
-      claude: '支持 Mods 的 Claude Code 可用 /whiteboard 打开原生窗格。',
-      pi: '用 /whiteboard 在输入框上方查看任务。', opencode: '在本机 OpenCode 终端右栏查看任务。' }[client];
-    if (tier === 'compact') notice += ' 只读镜像，手动刷新。不会自动入组或代替用户发帖。';
+      deepseek: '在本机 DSH 桌面或 Web 启用本地插件包，输入 /whiteboard 和需求，自动打开右栏。',
+      claude: '需要支持 Mods 的 Claude Code。输入 @whiteboard 和需求，自动打开实时网页看板。',
+      pi: '在交互终端输入 @whiteboard 和需求，自动打开实时网页看板。',
+      opencode: '在本机主会话输入 @whiteboard 和需求，自动打开实时网页看板。' }[client];
+    if (tier === 'compact') notice += ' 由当前会话主导，成员回报送回本对话。';
     if (client === 'antigravity' && appExe && fs.existsSync(appExe)) {
       const appVersion = await this.desktopVersion(appExe);
       if (appVersion) notice = '已检测桌面版 ' + appVersion + '。' + notice;
@@ -221,11 +234,11 @@ export class AgentIntegrations {
       codex: [...(manual ? ['使用支持 plugin add 的 Codex CLI：', 'codex plugin marketplace add "' + target + '"', 'codex plugin add ' + pluginId] : []),
         '重开主会话并按提示信任 Hook；用 $whiteboard:whiteboard（或 @Whiteboard）发起协作，也可在右上角 Open -> Whiteboard 打开侧边看板。'],
       antigravity: ['重启宿主，调用 /whiteboard 技能。'],
-      claude: ['在 Claude Code 中重载插件，按提示信任 Whiteboard Mod，运行 /whiteboard。', '也可单次加载：claude --plugin-dir "' + target + '"'],
-      deepseek: ['在 DSH 插件管理中从本地路径安装并启用 whiteboard-dsh，再从右侧栏新标签页打开 Whiteboard。', path.join(target, 'panel'),
+      claude: ['重载插件并信任 Whiteboard Mod。输入 @whiteboard 和需求，或用 /whiteboard 重开本会话看板。', '也可单次加载：claude --plugin-dir "' + target + '"'],
+      deepseek: ['在 DSH 插件管理中安装或更新下面的本地包并启用，重启后输入 /whiteboard 和需求。', path.join(target, 'panel'),
         '卸载前请先在 DSH 插件管理中移除该插件包。'],
-      pi: ['执行 /reload 后用 /whiteboard 选择或刷新任务，/whiteboard close 收起。'],
-      opencode: ['重新打开本地会话，在右栏点击 Whiteboard 刷新或切换任务，或用 /whiteboard <runId> 选择任务。'],
+      pi: ['执行 /reload 后输入 @whiteboard 和需求，/whiteboard 重开看板，/whiteboard close 收起提示。'],
+      opencode: ['重开本地会话后输入 @whiteboard 和需求。单独输入 @whiteboard 重开看板。'],
     };
     return { client, displayName: names[client], cliAvailable: !!p?.version, configDirDetected: fs.existsSync(config),
       detectedPath: p?.path ?? (client === 'antigravity' && appExe && fs.existsSync(appExe) ? appExe : null),

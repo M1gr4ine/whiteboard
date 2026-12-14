@@ -1,6 +1,6 @@
 [package]
 name = "whiteboard-desktop"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "白板 (Whiteboard) standalone Windows desktop shell"
 

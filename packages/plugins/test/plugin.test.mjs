@@ -68,7 +68,8 @@ test('compact boards show only the selected run, omit attachments and neutralize
   await mkdir(dir);
   const first = path.join(dir, 'run-run_one.md');
   await writeFile(first, mirror('run_one').replaceAll('\n', '\r\n'));
-  const { board } = await workspaceBoard(cwd);
+  assert.equal((await workspaceBoard(cwd)).board, undefined);
+  const { board } = await workspaceBoard(cwd, 'run_one');
   assert.deepEqual(board.tasks, ['进行中 · 接口 @astra']);
   assert.deepEqual(board.decisions, ['待拍板 #4 选择上线时间']);
   assert.deepEqual(boardLines(board, 1), ['联调 · 等待拍板', ...board.decisions, ...board.tasks, board.posts[0]]);
@@ -110,7 +111,15 @@ test('DSH registers a session-scoped tab and rejects stale pages and cross-works
   const reader = (await read('shared/compact-board.mjs')).replace(/^export /gm, '');
   const script = (await read('deepseek/panel/client.js')).replace('/* @whiteboard/compact-board */', () => reader);
   let module, slot, tab;
-  runInNewContext(script, { window: { __ModuleLoader__: { load: value => { module = value; } } } });
+  const sources = new Map();
+  const requests = [], opened = [];
+  runInNewContext(script, {
+    window: { __ModuleLoader__: { load: value => { module = value; } } }, crypto, EventTarget, CustomEvent,
+    fetch: async (path, init) => {
+      requests.push([path, init.body]);
+      return Response.json({ url: 'http://127.0.0.1:4111/?mode=embed&bound=1&runId=run_demo' });
+    },
+  });
   const plugin = module.factory(name => { assert.equal(name, 'react'); return {}; });
   const cwd = 'C:\\我的项目';
   const absolutePath = cwd + '\\.whiteboard\\run-run_one.md';
@@ -139,6 +148,8 @@ test('DSH registers a session-scoped tab and rejects stale pages and cross-works
   };
   plugin.apply({
     remote: { workspaceFiles: files }, effect: setup => setup(),
+    inputTriggers: { registerSource: value => sources.set(value.trigger, value) },
+    sidebarRight: { openTabIn: (...args) => opened.push(args) },
     sidebarRightTabs: { register: value => { tab = value; } },
     slots: { inject: (name, fn) => { assert.equal(name, 'sidebar.right.pane.tab'); return fn(); },
       register: (value, component) => { slot = value; assert.equal(typeof component, 'function'); } },
@@ -147,14 +158,24 @@ test('DSH registers a session-scoped tab and rejects stale pages and cross-works
   assert.equal(slot.key, tab.id);
   const { readBoard } = slot.inject('active');
   const { signal } = new AbortController();
-  const result = await readBoard(cwd, undefined, signal);
+  const session = { sessionId: 'active' };
+  const command = sources.get('/');
+  const picked = sources.get('@').onPick().text;
+  assert.equal(picked, '/whiteboard ');
+  await command.matchEnter(session, '普通对话提到 /whiteboard 不启动', signal);
+  assert.equal(requests.length, 0);
+  await command.matchEnter(session, picked + '实现导出\n保留换行', signal);
+  assert.deepEqual(requests, [['/whiteboard/session?sessionId=active', '实现导出\n保留换行']]);
+  assert.deepEqual(opened, [['active', 'whiteboard']]);
+  assert.equal((await readBoard(cwd, undefined, signal)).board, undefined);
+  const result = await readBoard(cwd, 'run_one', signal);
   assert.deepEqual(Array.from(result.board.posts), compactBoard('run_one', mirror('run_one')).posts);
   assert.deepEqual(offsets.slice(0, 3), [1, 6, 11]);
-  await assert.rejects(readBoard('C:\\other', undefined, signal), /Whiteboard/);
+  await assert.rejects(readBoard('C:\\other', 'run_one', signal), /Whiteboard/);
   assert.equal((await readBoard(cwd, 'run_other', signal)).board, undefined);
-  await assert.rejects(readBoard(cwd, undefined, AbortSignal.abort()), /abort/i);
+  await assert.rejects(readBoard(cwd, 'run_one', AbortSignal.abort()), /abort/i);
   files.read = async () => ({ ok: true, value: { ...metadata, version: 'changed', text: '', eof: true } });
-  await assert.rejects(readBoard(cwd, undefined, signal), /变化/);
+  await assert.rejects(readBoard(cwd, 'run_one', signal), /变化/);
 });
 
 test('managed Pi restricts tool calls by role, workspace, protected paths and links', async t => {

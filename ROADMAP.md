@@ -1,6 +1,6 @@
 # 白板（Whiteboard）演进路线图
 
-> 当前版本：v1.0.0 · 最后核对：2026-12-13
+> 当前版本：v1.0.1 · 最后核对：2026-12-14
 
 ## 当前待办（Next）
 
@@ -12,6 +12,11 @@
 - [ ] **[P2] HUD 通知**（`packages/web` · `apps/desktop`）：任务完成、等待拍板、阻塞或失败时提供可选提示音和状态提醒，支持直接跳转到对应会话。
 
 ## 已完成（Shipped）
+
+### v1.0.1
+
+- [x] **[feat] 宿主会话直接主导协作**（`packages/plugins` · `packages/server` · `packages/web`）：Claude Code、DSH、Pi、OpenCode 从当前对话发起任务，按原生会话绑定并接收回报，DSH 自动打开右栏，终端自动打开可发帖和拍板的网页看板。
+- [x] **[fix] 隔离未绑定会话的看板内容**（`packages/plugins` · `packages/web`）：未绑定的对话不再自动展示工作区中唯一的旧任务，失效链接也不会跳到其他任务。
 
 ### v1.0.0
 

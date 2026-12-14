@@ -51,6 +51,7 @@ import { exportMarkdown } from '../../api/exportMarkdown';
 import type { SwarmPlanEdit } from '@whiteboard/protocol';
 
 export interface EmbeddedBoardViewProps {
+  pinned?: boolean;
   hasOlder?: boolean;
   onRequestHistory?: () => Promise<void>;
   onEditPlan?: (edit: SwarmPlanEdit) => Promise<void>;
@@ -114,6 +115,7 @@ export function EmbeddedBoardView({
   connectionState,
   isReconnectCatchup = false,
   embedBinding,
+  pinned,
   runs,
   activeRunDetail,
   roles,
@@ -361,13 +363,13 @@ export function EmbeddedBoardView({
           </div>
 
           <h2 className="mt-3.5 text-[14.5px] font-semibold">
-            当前会话尚未绑定白板任务
+            {pinned ? '当前会话的任务已不可用' : '当前会话尚未绑定白板任务'}
           </h2>
           <p
             className="mt-1.5 max-w-[320px] text-[12.5px] leading-relaxed"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
           >
-            {embedBinding?.message ||
+            {pinned ? '请回到发起任务的对话重新打开看板。' : embedBinding?.message ||
               '打开侧边栏不会自动创建后台会话。请在主对话中调用白板技能（whiteboard_start_swarm）启动 Swarm 协作，负责人将自动绑定为当前会话模型。'}
           </p>
 

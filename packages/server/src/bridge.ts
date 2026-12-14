@@ -165,6 +165,7 @@ export class LocalBridge {
         unread = candidates.filter(p => !held.has(p.seq));
       }
       return { attached: true, runId: member.runId, runStatus: detail.run.status, stageEpoch: detail.run.stageEpoch,
+        awaitingExternalSeq: current.awaitingExternalSeq,
         unreadCount: unread.length, unreadSummaries: unread.slice(0, 12).map(p => ({ seq: p.seq, summary: (p.summary || p.body).slice(0, 280) })),
         workingRoles: detail.members.filter(m => m.sessionState === 'working').map(m => m.roleId), activeDecisions: detail.activeDecisions };
     });

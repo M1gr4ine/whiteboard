@@ -2,7 +2,7 @@ import { lstat, readdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { boardIds, compactBoard, maxMirrorBytes } from './compact-board.mjs';
 
-export async function workspaceBoard(cwd, selected) {
+export async function workspaceBoard(cwd, id) {
   if (!cwd || !path.isAbsolute(cwd)) throw new Error('当前会话缺少本地工作区。');
   const dir = path.join(cwd, '.whiteboard');
   let entries;
@@ -14,7 +14,6 @@ export async function workspaceBoard(cwd, selected) {
     throw error;
   }
   const ids = boardIds(entries.filter(e => e.isFile()).map(e => ({ name: e.name, kind: 'file' })));
-  const id = selected || (ids.length === 1 ? ids[0] : null);
   if (!id || !ids.includes(id)) return { ids };
   const file = path.join(dir, 'run-' + id + '.md');
   const stat = await lstat(file);
