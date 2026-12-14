@@ -28,7 +28,13 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   const reply = result => send({id,result});
   if (method === 'initialize' && process.env.MOCK_HANG !== '1') reply({});
   else if (method === 'model/list') reply(params.cursor ? {data:[{model:'b',displayName:'B',isDefault:false}],nextCursor:null} : {data:[{model:'a',displayName:'A',isDefault:true,supportedReasoningEfforts:['low',{reasoningEffort:'high',description:'Higher effort'}],defaultReasoningEffort:'high'}],nextCursor:'next'});
-  else if (method === 'windowsSandbox/readiness') reply({status:process.env.MOCK_READINESS || 'ready'});
+  else if (method === 'windowsSandbox/readiness') {
+    const file = process.env.MOCK_READINESS_FILE;
+    const status = file && require('node:fs').existsSync(file)
+      ? require('node:fs').readFileSync(file, 'utf8').trim()
+      : (process.env.MOCK_READINESS || 'ready');
+    reply({status});
+  }
   else if (method === 'config/read') reply({config:{mcp_servers:{foreign:{command:'forbidden'}}}});
   else if (method === 'thread/start' || method === 'thread/resume') {
     const readOnly = params.sandbox === 'read-only';
@@ -190,6 +196,31 @@ test('unavailable Windows sandbox retains discovered models', { skip: process.pl
     assert.match(capability.availabilityReason ?? '', /updateRequired/);
     assert.deepEqual(capability.models.map(model => model.id), ['a', 'b']);
     await assert.rejects(driver.startSession({ workspaceCwd: dir, model: 'a', sandboxMode: 'read-only' }), /updateRequired/);
+  } finally {
+    await driver.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Codex readiness reprobe reconnects and clears availabilityReason once Windows sandbox becomes ready', { skip: process.platform !== 'win32' }, async () => {
+  await mkdir(root, { recursive: true });
+  const dir = await mkdtemp(join(root, 'readiness-recover-'));
+  const script = join(dir, 'server.cjs');
+  const flag = join(dir, 'readiness.txt');
+  await writeFile(script, mock);
+  await writeFile(flag, 'updateRequired');
+  const driver = new CodexAppServerDriver({ command: process.execPath, args: [script], env: { ...process.env, MOCK_READINESS_FILE: flag } });
+  try {
+    const initial = await driver.detectCapabilities();
+    assert.equal(initial.available, false);
+    assert.match(initial.availabilityReason ?? '', /updateRequired/);
+
+    await writeFile(flag, 'ready');
+    const recovered = await driver.detectCapabilities();
+    assert.equal(recovered.available, true);
+    assert.equal(recovered.availabilityReason, undefined);
+    const sessionId = await driver.startSession({ workspaceCwd: dir, model: 'a', sandboxMode: 'read-only' });
+    assert.ok(sessionId);
   } finally {
     await driver.close();
     await rm(dir, { recursive: true, force: true });

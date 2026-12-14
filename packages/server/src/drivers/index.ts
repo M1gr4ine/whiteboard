@@ -47,6 +47,7 @@ export function mergeProviderCapabilities(
     return {
       ...fallback,
       ...live,
+      availabilityReason: live.available ? undefined : live.availabilityReason,
       defaultModel,
       requiresHoldConfirmForCustomModel:
         live.requiresHoldConfirmForCustomModel ?? false,

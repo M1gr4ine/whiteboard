@@ -181,24 +181,29 @@ export class HostAgentTransport implements DoorbellTransport {
     return this.engine.recoverRun(runId, this.hostedBindings(runId).map(binding => binding.participantKey));
   }
 
+  async probeProviderCapability(client: ClientKind, timeoutMs = 25_000): Promise<ProviderCapability | null> {
+    const driver = this.drivers.get(client);
+    if (!driver) return null;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        driver.detectCapabilities(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${driver.client} capability probe timed out`)), timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } catch (error) {
+      return { client: driver.client, displayName: driver.client, available: false,
+        availabilityReason: error instanceof Error ? error.message : String(error), atStart: false, perMessage: false, defaultModel: '', models: [] };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async discoverProviderCapabilities(timeoutMs = 25_000): Promise<ProviderCapability[]> {
-    return Promise.all([...this.drivers.values()].map(async driver => {
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        return await Promise.race([
-          driver.detectCapabilities(),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`${driver.client} capability probe timed out`)), timeoutMs);
-            timer.unref();
-          }),
-        ]);
-      } catch (error) {
-        return { client: driver.client, displayName: driver.client, available: false,
-          availabilityReason: error instanceof Error ? error.message : String(error), atStart: false, perMessage: false, defaultModel: '', models: [] };
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    }));
+    const results = await Promise.all([...this.drivers.keys()].map(client => this.probeProviderCapability(client, timeoutMs)));
+    return results.filter((item): item is ProviderCapability => item !== null);
   }
 
   spawnSession(p: Delivery): Promise<DeliveryResult> { return this.dispatch(p); }

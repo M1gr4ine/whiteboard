@@ -364,3 +364,99 @@ test('expired lease refreshes paused recovery through HTTP SSE without another m
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test('server reprobes stale unavailable provider on dispatch and surfaces persistent unavailability', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-provider-reprobe-'));
+  const dbPath = path.join(cwd, 'test.sqlite');
+  let codexReady = false;
+  let probeCount = 0;
+  let startedSessions = 0;
+  const finishTurns: Array<() => void> = [];
+  const driver: AgentDriver = {
+    client: 'codex',
+    async listModels() { return ['mock']; },
+    async detectCapabilities(): Promise<ProviderCapability> {
+      probeCount++;
+      return {
+        client: 'codex',
+        displayName: 'Codex',
+        available: codexReady,
+        ...(codexReady ? {} : { availabilityReason: 'Codex Windows sandbox unavailable: updateRequired' }),
+        defaultModel: 'mock',
+        models: [{ id: 'mock', label: 'Mock', client: 'codex', isDefault: true }],
+        atStart: true,
+        perMessage: true,
+      };
+    },
+    async startSession() {
+      startedSessions++;
+      return `reprobed-${startedSessions}`;
+    },
+    async sendTurn() {
+      const completion = new Promise<DriverTurnCompletion>(resolve => {
+        finishTurns.push(() => resolve({ turnId: `turn-${startedSessions}`, text: 'done' }));
+      });
+      return { completion };
+    },
+    async close() { finishTurns.forEach(fn => fn()); },
+  };
+  const server = await startWhiteboardServer({
+    dbPath,
+    appDataDir: path.join(cwd, 'app-data'),
+    port: 0,
+    autoSeed: false,
+    drivers: [driver],
+    discoverModelsOnStart: true,
+  });
+  try {
+    installLegacyPresets(server.engine);
+    let deadline = Date.now() + 5000;
+    while (server.engine.listModels({ client: 'codex' }).providers[0]?.available !== false && Date.now() < deadline) {
+      await delay(15);
+    }
+    assert.equal(server.engine.listModels({ client: 'codex' }).providers[0]?.available, false);
+    const initialProbes = probeCount;
+
+    // 1. Dispatch while Codex is still unavailable -> reprobes, reports visible error and system post
+    const failedRun = server.engine.startRun({
+      title: 'still unavailable',
+      requirement: 'test unavailable notice',
+      project: cwd,
+      presetId: 'quick-fix',
+      rolesOverride: { backend: { client: 'codex', model: 'mock' } },
+    }).run;
+    deadline = Date.now() + 5000;
+    while (!server.engine.store.getMember(failedRun.runId, 'backend')?.statusReason && Date.now() < deadline) {
+      await delay(15);
+    }
+    assert.ok(probeCount > initialProbes, 'dispatch must reprobe stale unavailable provider');
+    assert.match(server.engine.store.getMember(failedRun.runId, 'backend')!.statusReason!, /updateRequired/);
+    assert.ok(server.engine.store.listPosts(failedRun.runId).some(p => p.authorRole === 'system' && p.body.includes('updateRequired')));
+    const failedDetail = await (await fetch(`${server.url}/api/runs/${failedRun.runId}`)).json() as RunDetail;
+    assert.equal(failedDetail.run.canRecover, true);
+    assert.equal(startedSessions, 0);
+
+    // 2. Once Codex becomes ready, a new dispatch (or retry) auto-reprobes, clears availabilityReason, and spawns cleanly
+    codexReady = true;
+    const recoveredRun = server.engine.startRun({
+      title: 'auto recovered',
+      requirement: 'test auto recovery',
+      project: cwd,
+      presetId: 'quick-fix',
+      rolesOverride: { backend: { client: 'codex', model: 'mock' } },
+    }).run;
+    deadline = Date.now() + 5000;
+    while (startedSessions < 2 && Date.now() < deadline) {
+      await delay(15);
+    }
+    assert.equal(startedSessions, 2, 'reprobe success must wake both the new run and the pending earlier run');
+    const codexProvider = server.engine.listModels({ client: 'codex' }).providers[0]!;
+    assert.equal(codexProvider.available, true);
+    assert.equal(codexProvider.availabilityReason, undefined);
+    assert.equal(server.engine.store.getMember(recoveredRun.runId, 'backend')!.statusReason, null);
+    assert.equal(server.engine.store.getMember(failedRun.runId, 'backend')!.statusReason, null);
+  } finally {
+    await server.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

@@ -154,7 +154,8 @@ export class WorkspaceBoardMirror {
     const teamLine = members
       .map(m => {
         const st = m.sessionState === 'working' ? 'working' : m.materialization === 'standby' ? 'standby' : m.sessionState ?? 'idle';
-        return `@${m.roleId}(${st}${m.currentActivity ? `: ${m.currentActivity}` : ''})`;
+        const note = m.currentActivity || (m.statusReason ? `异常: ${m.statusReason}` : '');
+        return `@${m.roleId}(${st}${note ? `: ${note}` : ''})`;
       })
       .join(' · ');
     const swarmLines = isSwarm && run.swarmPlan

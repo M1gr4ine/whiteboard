@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { publishInstance } from './instance.js';
 import { BoardEngine, type DoorbellTransport } from '@whiteboard/engine';
+import type { ClientKind, ProviderCapability } from '@whiteboard/protocol';
 import {
   isExecutedDirectly,
   resolveLocalOfferedProjects,
@@ -49,6 +50,7 @@ export async function startWhiteboardServer(
   const config = resolveServerConfig(overrides);
 
   let hostRuntime: HostAgentTransport | null = null;
+  let refreshProvider: (client: ClientKind) => Promise<ProviderCapability | null> = async () => null;
   const useHostDrivers =
     overrides.transport === undefined &&
     process.env.WHITEBOARD_DISABLE_HOST_DRIVERS !== '1' &&
@@ -76,6 +78,7 @@ export async function startWhiteboardServer(
               }
               return hostRuntime.enqueueDoorbell(payload);
             },
+            reprobeProvider: (client) => refreshProvider(client),
           }
         : null;
 
@@ -100,9 +103,30 @@ export async function startWhiteboardServer(
   let usage: UsageByClient = {};
   let usagePending: Promise<void> | undefined;
   let modelsPending: Promise<void> | undefined;
+  const providerProbes = new Map<ClientKind, Promise<ProviderCapability | null>>();
   const readUsage = overrides.collectUsage ?? (useHostDrivers && !overrides.drivers ? collectProviderUsage : undefined);
   const publishProviders = () => {
     if (!closed) engine.updateProviderCapabilities(applyProviderUsage(capabilities, usage));
+  };
+  refreshProvider = async (client: ClientKind): Promise<ProviderCapability | null> => {
+    if (closed || !hostRuntime) return null;
+    const inFlight = providerProbes.get(client);
+    if (inFlight) return inFlight;
+    const task = (async () => {
+      if (modelsPending) {
+        await modelsPending;
+        return capabilities.find(p => p.client === client) ?? null;
+      }
+      const probed = await hostRuntime.probeProviderCapability(client);
+      if (!probed || closed) return probed;
+      capabilities = mergeProviderCapabilities([probed], capabilities);
+      publishProviders();
+      return capabilities.find(p => p.client === client) ?? probed;
+    })().finally(() => {
+      if (providerProbes.get(client) === task) providerProbes.delete(client);
+    });
+    providerProbes.set(client, task);
+    return task;
   };
   const refreshUsage = async () => {
     if (!readUsage || closed) return;
@@ -161,7 +185,7 @@ export async function startWhiteboardServer(
     if (hostRuntime) {
       await hostRuntime.close();
     }
-    await Promise.allSettled([modelsPending, usagePending]);
+    await Promise.allSettled([modelsPending, usagePending, ...providerProbes.values()]);
     await httpServer.close();
     engine.close();
   };

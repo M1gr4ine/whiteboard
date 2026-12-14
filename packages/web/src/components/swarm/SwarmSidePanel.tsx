@@ -268,7 +268,7 @@ export function SwarmSidePanel({
   );
 
   const activeMemberCount = useMemo(() => {
-    const woken = members.filter((m) => m.materialization !== 'standby').length;
+    const woken = members.filter((m) => m.materialization !== 'standby' || Boolean(m.statusReason?.trim())).length;
     return woken > 0 ? woken : members.length;
   }, [members]);
 

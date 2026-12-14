@@ -419,3 +419,147 @@ test('doorbell recovery uses zero idle timers and arms a one-shot timer only whi
   await engine.doorbell.drain();
   assert.equal(engine.doorbell.hasScheduledRecoveryTimer(), false, 'completed delivery must disarm timer back to zero');
 });
+
+test('unavailable provider reprobes on demand once across concurrent roles and wakes them when ready', async t => {
+  const spawns: DoorbellDeliveryPayload[] = [];
+  let reprobeCalls = 0;
+  let resolveReprobe!: (cap: import('@whiteboard/protocol').ProviderCapability) => void;
+  const transport: DoorbellTransport = {
+    spawnSession(payload) {
+      spawns.push(payload);
+      return { participantKey: `${payload.client}:${payload.roleId}-1`, initialState: 'working' };
+    },
+    enqueueDoorbell() {},
+    reprobeProvider(client) {
+      assert.equal(client, 'codex');
+      reprobeCalls++;
+      return new Promise(resolve => { resolveReprobe = resolve; });
+    },
+  };
+  const engine = new BoardEngine({
+    dbPath: ':memory:',
+    transport,
+    providerCapabilities: [
+      { client: 'antigravity', displayName: 'Antigravity', atStart: true, perMessage: true, defaultModel: 'gemini-4-neon', available: true, models: [] },
+      { client: 'codex', displayName: 'Codex', atStart: true, perMessage: true, defaultModel: 'gpt-6.3-astra', available: false, availabilityReason: 'Codex Windows sandbox unavailable: updateRequired', models: [] },
+    ],
+  });
+  t.after(() => engine.close());
+  const { run } = engine.startRun({
+    title: 'reprobe ready',
+    requirement: 'dispatch codex roles',
+    presetId: 'swarm-auto',
+    rolesOverride: {
+      'tech-lead': { client: 'antigravity', model: 'gemini-4-neon' },
+      advisor: { client: 'codex', model: 'gpt-6.3-astra' },
+      backend: { client: 'codex', model: 'gpt-6.3-astra' },
+    },
+  });
+  const lead = engine.store.getMember(run.runId, 'tech-lead')!;
+  engine.observeSession({ participantKey: lead.participantKey!, client: 'antigravity', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  const dispatched = engine.post({
+    runId: run.runId,
+    asRoleId: 'tech-lead',
+    text: 'Dispatch @advisor and @backend',
+    mentions: ['@advisor', '@backend'],
+  }, { participantKey: lead.participantKey!, roleId: 'tech-lead', client: 'antigravity' });
+  assert.ok(dispatched.posted);
+  await Promise.resolve();
+  assert.equal(reprobeCalls, 1, 'concurrent roles on the same client must share one reprobe');
+  assert.deepEqual(spawns.filter(s => s.client === 'codex'), []);
+
+  resolveReprobe({ client: 'codex', displayName: 'Codex', atStart: true, perMessage: true, defaultModel: 'gpt-6.3-astra', available: true, models: [] });
+  await engine.doorbell.drain();
+
+  assert.deepEqual(spawns.filter(s => s.client === 'codex').map(s => s.roleId).sort(), ['advisor', 'backend']);
+  assert.equal(engine.store.getMember(run.runId, 'advisor')!.statusReason, null);
+  assert.equal(engine.store.getMember(run.runId, 'backend')!.statusReason, null);
+  assert.ok(!engine.store.listPosts(run.runId).some(p => p.authorRole === 'system'));
+});
+
+test('confirmed unavailable provider reports member status, posts once, wakes swarm coordinator, and recovers on retry', async t => {
+  const spawns: DoorbellDeliveryPayload[] = [];
+  const wakes: DoorbellDeliveryPayload[] = [];
+  let reprobeCalls = 0;
+  let codexAvailable = false;
+  const transport: DoorbellTransport = {
+    spawnSession(payload) {
+      spawns.push(payload);
+      return { participantKey: `${payload.client}:${payload.roleId}-1`, initialState: 'working' };
+    },
+    enqueueDoorbell(payload) {
+      wakes.push(payload);
+    },
+    async reprobeProvider(client) {
+      assert.equal(client, 'codex');
+      reprobeCalls++;
+      return {
+        client: 'codex',
+        displayName: 'Codex',
+        atStart: true,
+        perMessage: true,
+        defaultModel: 'gpt-6.3-astra',
+        available: codexAvailable,
+        ...(codexAvailable ? {} : { availabilityReason: 'Codex Windows sandbox unavailable: updateRequired' }),
+        models: [],
+      };
+    },
+  };
+  const engine = new BoardEngine({
+    dbPath: ':memory:',
+    transport,
+    providerCapabilities: [
+      { client: 'antigravity', displayName: 'Antigravity', atStart: true, perMessage: true, defaultModel: 'gemini-4-neon', available: true, models: [] },
+      { client: 'codex', displayName: 'Codex', atStart: true, perMessage: true, defaultModel: 'gpt-6.3-astra', available: false, availabilityReason: 'Codex Windows sandbox unavailable: updateRequired', models: [] },
+    ],
+  });
+  t.after(() => engine.close());
+  const { run } = engine.startRun({
+    title: 'reprobe unavailable',
+    requirement: 'dispatch codex roles',
+    presetId: 'swarm-auto',
+    rolesOverride: {
+      'tech-lead': { client: 'antigravity', model: 'gemini-4-neon' },
+      advisor: { client: 'codex', model: 'gpt-6.3-astra' },
+      backend: { client: 'codex', model: 'gpt-6.3-astra' },
+    },
+  });
+  const lead = engine.store.getMember(run.runId, 'tech-lead')!;
+  engine.observeSession({ participantKey: lead.participantKey!, client: 'antigravity', state: 'idle', openRequestCount: 0, activeSubagentCount: 0 });
+  const dispatched = engine.post({
+    runId: run.runId,
+    asRoleId: 'tech-lead',
+    text: 'Dispatch @advisor and @backend',
+    mentions: ['@advisor', '@backend'],
+    waitFor: ['advisor', 'backend'],
+  }, { participantKey: lead.participantKey!, roleId: 'tech-lead', client: 'antigravity' });
+  assert.ok(dispatched.posted);
+  await engine.doorbell.drain();
+
+  assert.equal(reprobeCalls, 1);
+  assert.match(engine.store.getMember(run.runId, 'advisor')!.statusReason ?? '', /updateRequired/);
+  assert.match(engine.store.getMember(run.runId, 'backend')!.statusReason ?? '', /updateRequired/);
+  const systemPosts = engine.store.listPosts(run.runId).filter(p => p.authorRole === 'system');
+  assert.equal(systemPosts.length, 1);
+  assert.match(systemPosts[0].body, /advisor/);
+  assert.match(systemPosts[0].body, /backend/);
+  assert.match(systemPosts[0].body, /updateRequired/);
+  assert.deepEqual(systemPosts[0].mentions, ['@user', '@tech-lead']);
+  assert.equal(wakes.filter(w => w.roleId === 'tech-lead').length, 1, 'available swarm coordinator must be notified');
+  assert.equal(engine.store.db.prepare('SELECT COUNT(*) AS n FROM board_swarm_wait WHERE run_id = ?').get(run.runId)!.n, 0, 'swarm wait must be released');
+
+  // Unrelated recover must not re-probe or spam duplicate system notices
+  engine.doorbell.recover();
+  await engine.doorbell.drain();
+  assert.equal(reprobeCalls, 1);
+  assert.equal(engine.store.listPosts(run.runId).filter(p => p.authorRole === 'system').length, 1);
+
+  // Once Codex becomes ready, user retry reprobes immediately and wakes pending Codex roles
+  codexAvailable = true;
+  engine.retryRunMember(run.runId, 'advisor');
+  await engine.doorbell.drain();
+  assert.equal(reprobeCalls, 2);
+  assert.deepEqual(spawns.filter(s => s.client === 'codex').map(s => s.roleId).sort(), ['advisor', 'backend']);
+  assert.equal(engine.store.getMember(run.runId, 'advisor')!.statusReason, null);
+  assert.equal(engine.store.getMember(run.runId, 'backend')!.statusReason, null);
+});

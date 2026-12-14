@@ -98,6 +98,7 @@ import {
   type DoorbellTransport,
   type DoorbellNotifyOutcome,
   type SessionLiveState,
+  type UnavailableOutboxItem,
 } from './doorbell.js';
 import {
   BoardStore,
@@ -418,6 +419,8 @@ export class BoardEngine {
       onHold: (record, outcome) => this.createDoorbellDecision(record, outcome),
       onManualDeliveryFailure: (record, token, participantKey, message) =>
         this.recordTurnFailure(record.runId, record.roleId, participantKey, message, { eventId: record.eventId, token }),
+      onProviderUnavailable: (runId, client, reason, items) =>
+        this.recordProviderUnavailable(runId, client, reason, items),
       platform: options.platform ?? process.platform,
       providers: this.providerCapabilities,
       now: this.now,
@@ -3323,6 +3326,95 @@ export class BoardEngine {
     this.store.afterCommit(() => { if (wake) this.doorbell.recover(runId, wake); });
   }
 
+  private recordProviderUnavailable(
+    runId: string,
+    client: ClientKind,
+    reason: string,
+    items: UnavailableOutboxItem[],
+  ): void {
+    if (!items.length) return;
+    let wake: string | null = null;
+    const now = this.now();
+    const events = this.store.withWriteTransaction((): BoardDeltaEvent[] => {
+      const run = this.store.getRun(runId);
+      if (!run || run.status !== 'running') {
+        for (const item of items) {
+          if (item.token) this.store.releaseOutboxLease(item.record.eventId, item.token, now);
+        }
+        return [];
+      }
+      const provider = this.providerCapabilities.find(p => p.client === client);
+      const providerLabel = provider?.displayName ?? client;
+      const cleanReason = reason.trim() || '客户端当前不可用';
+      const statusReason = `${providerLabel} 不可用：${cleanReason}`;
+      const globalRevision = this.store.nextGlobalRevision();
+      const base = { runId, globalRevision, timestampMs: now };
+      const changes: BoardDeltaEvent[] = [];
+      const blockedRoleIds: string[] = [];
+
+      for (const item of items) {
+        const member = this.store.getMember(runId, item.record.roleId);
+        if (!member || member.effectiveClient !== client || member.participantKey !== item.participantKey) {
+          if (item.token) this.store.releaseOutboxLease(item.record.eventId, item.token, now);
+          continue;
+        }
+        if (item.token && !this.store.markOutboxFailed(item.record.eventId, item.token, now)) {
+          continue;
+        }
+        if (!blockedRoleIds.includes(member.roleId)) blockedRoleIds.push(member.roleId);
+        if (member.statusReason !== statusReason) {
+          const updated = this.store.updateMember(runId, member.roleId, { statusReason, updatedAtMs: now });
+          changes.push(this.store.appendChange(runId, { ...base, type: 'MemberUpdated', member: stripStoredMemberMeta(updated) }, now));
+        }
+      }
+      if (!blockedRoleIds.length) return changes;
+
+      const members = this.store.listMembers(runId);
+      const preset = this.requirePreset(runId);
+      const releasedCoordinator = this.releaseSwarmWait(run);
+      const swarmCoordinator = preset.mode === 'swarm' ? resolveSwarmCoordinatorRoleId(preset, members) : null;
+      const candidateCoordinator = releasedCoordinator ?? swarmCoordinator;
+      const coordinatorMember = candidateCoordinator ? members.find(m => m.roleId === candidateCoordinator) : null;
+      const coordinator =
+        coordinatorMember &&
+        !blockedRoleIds.includes(coordinatorMember.roleId) &&
+        coordinatorMember.effectiveClient !== client
+          ? coordinatorMember.roleId
+          : null;
+
+      const otherAffected = members
+        .filter(m => m.effectiveClient === client && !blockedRoleIds.includes(m.roleId) && !m.templateRoleId)
+        .map(m => m.roleId);
+      const roleList = blockedRoleIds.join('、');
+      const alsoAffected = otherAffected.length
+        ? `（同属 ${providerLabel} 的岗位 ${otherAffected.join('、')} 暂不可用）`
+        : '';
+      const body = `无法唤醒岗位 ${roleList}：${providerLabel} 当前不可用（${cleanReason}）${alsoAffected}。修复后可在设置页刷新客户端状态，或点击成员重试。`;
+
+      const seq = run.nextSeq;
+      const post: StoredBoardPost = {
+        runId, seq, rootSeq: seq, globalRevision, stageEpoch: run.stageEpoch, authorKey: 'system', authorRole: 'system',
+        kind: 'status', body, mentions: coordinator ? ['@user', '@' + coordinator] : ['@user'],
+        explicitMentions: true,
+        replyToSeq: null, supersedesSeq: null, supersededBySeq: null, statusTag: null, decision: null,
+        attachments: [], status: 'active', priorStatus: null, retractedAtMs: null, expiresAtMs: null,
+        expireAfterStageId: null, expireAfterStageEpoch: null, callId: null, createdAtMs: now, updatedAtMs: now,
+      };
+      this.store.insertPost(post);
+      if (coordinator) {
+        this.queueDoorbells(run, [coordinator], seq, true);
+        wake = coordinator;
+      }
+      const changedRun = this.store.updateRun(runId, { nextSeq: seq + 1, updatedAtMs: now, unread: true });
+      const { canRecover, interruptedReason } = this.summarizeRun(changedRun, now, members, preset).card;
+      changes.push(this.store.appendChange(runId, { ...base, type: 'PostCreated', post }, now));
+      changes.push(this.store.appendChange(runId, { ...base, type: 'RunUpdated', run: { ...changedRun, canRecover, interruptedReason } }, now));
+      return changes;
+    });
+    for (const event of events) this.emit(event);
+    this.store.afterCommit(() => { if (wake) this.doorbell.recover(runId, wake); });
+  }
+
   createWorkflowPreset(req: CreateWorkflowPresetRequest): WorkflowPresetMutationResponse {
     return this.saveWorkflow('create', req);
   }
@@ -4083,7 +4175,7 @@ export class BoardEngine {
         continue;
       }
 
-      if (outcome.status === 'deferred' && outcome.reason === 'swarm_wait') continue;
+      if (outcome.status === 'deferred' && (outcome.reason === 'swarm_wait' || outcome.reason === 'provider_unavailable')) continue;
       if (outcome.status === 'skipped') continue;
       if (options.emitFlights) {
         const timestampMs = this.now();

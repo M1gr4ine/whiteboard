@@ -51,6 +51,13 @@ export interface DoorbellTransport {
   ): Promise<DeliveryResult> | DeliveryResult;
   enqueueDoorbell(payload: DoorbellDeliveryPayload): Promise<void | 'skip' | 'retry'> | void | 'skip' | 'retry';
   hasActiveTurn?(runId: string): boolean;
+  reprobeProvider?(client: ClientKind): Promise<ProviderCapability | null>;
+}
+
+export interface UnavailableOutboxItem {
+  record: OutboxRecord;
+  token?: string;
+  participantKey: string | null;
 }
 
 export interface SessionLiveState {
@@ -163,6 +170,7 @@ export interface DoorbellManagerOptions {
   isStillTargeted?: (record: OutboxRecord, seq: number) => boolean;
   onHold?: (record: OutboxRecord, outcome: DoorbellNotifyOutcome) => void;
   onManualDeliveryFailure?: (record: OutboxRecord, token: string, participantKey: string | null, message: string) => void;
+  onProviderUnavailable?: (runId: string, client: ClientKind, reason: string, items: UnavailableOutboxItem[]) => void;
 }
 
 function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
@@ -188,6 +196,10 @@ export class DoorbellManager {
   private readonly isStillTargeted: DoorbellManagerOptions['isStillTargeted'];
   private readonly onHold?: DoorbellManagerOptions['onHold'];
   private readonly onManualDeliveryFailure?: DoorbellManagerOptions['onManualDeliveryFailure'];
+  private readonly onProviderUnavailable?: DoorbellManagerOptions['onProviderUnavailable'];
+  private readonly providerProbes = new Map<ClientKind, Promise<void>>();
+  private readonly pendingUnavailable = new Map<ClientKind, Map<string, { record: OutboxRecord; participantKey: string | null }>>();
+  private readonly unavailableReported = new Map<string, { runId: string; client: ClientKind; signature: string }>();
   private timer?: ReturnType<typeof setTimeout>;
   private timerDueAtMs: number | null = null;
   private recoveryStarted = false;
@@ -199,6 +211,7 @@ export class DoorbellManager {
     this.onHold = options.onHold;
     this.isStillTargeted = options.isStillTargeted;
     this.onManualDeliveryFailure = options.onManualDeliveryFailure;
+    this.onProviderUnavailable = options.onProviderUnavailable;
     this.hasHostTransport = options.transport !== null;
     this.transport = options.transport ?? new InMemoryDoorbellTransport();
     this.platform = options.platform ?? process.platform;
@@ -217,6 +230,15 @@ export class DoorbellManager {
     this.providers.clear();
     for (const p of providers) {
       this.providers.set(p.client, p);
+      if (p.available !== false) {
+        this.clearUnavailableForClient(p.client);
+      }
+    }
+  }
+
+  private clearUnavailableForClient(client: ClientKind): void {
+    for (const [eventId, entry] of this.unavailableReported) {
+      if (entry.client === client) this.unavailableReported.delete(eventId);
     }
   }
 
@@ -338,6 +360,14 @@ export class DoorbellManager {
   clearPendingForRun(runId: string): void {
     for (const member of this.store.listMembers(runId)) {
       if (member.participantKey) this.observedSessions.delete(`${runId}/${member.participantKey}`);
+    }
+    for (const [eventId, entry] of this.unavailableReported) {
+      if (entry.runId === runId) this.unavailableReported.delete(eventId);
+    }
+    for (const queue of this.pendingUnavailable.values()) {
+      for (const [eventId, item] of queue) {
+        if (item.record.runId === runId) queue.delete(eventId);
+      }
     }
   }
 
@@ -486,6 +516,40 @@ export class DoorbellManager {
       };
       const provider = this.providers.get(member.effectiveClient);
       if (provider && provider.available === false) {
+        const signature = `${record.targetSeq}:${record.kind}`;
+        const reported = this.unavailableReported.get(eventId);
+        const alreadyReported = record.kind !== 'manual_retry' && reported?.client === member.effectiveClient && reported.signature === signature;
+        if (!demo && !alreadyReported && this.transport.reprobeProvider) {
+          this.store.releaseOutboxLease(eventId, token, now);
+          return {
+            outcome: { status: 'deferred', reason: 'provider_unavailable' } as DoorbellNotifyOutcome,
+            reprobe: { client: member.effectiveClient, record, participantKey: member.participantKey },
+          };
+        }
+        if (!demo && !alreadyReported) {
+          const reason = provider.availabilityReason || '客户端当前不可用';
+          if (record.kind === 'manual_retry') {
+            return {
+              outcome: { status: 'deferred', reason: 'provider_unavailable' } as DoorbellNotifyOutcome,
+              unavailableNow: {
+                client: member.effectiveClient,
+                reason,
+                signature,
+                item: { record, token, participantKey: member.participantKey },
+              },
+            };
+          }
+          this.store.releaseOutboxLease(eventId, token, now);
+          return {
+            outcome: { status: 'deferred', reason: 'provider_unavailable' } as DoorbellNotifyOutcome,
+            unavailableNow: {
+              client: member.effectiveClient,
+              reason,
+              signature,
+              item: { record, participantKey: member.participantKey },
+            },
+          };
+        }
         return defer({status:'deferred',reason:'provider_unavailable'});
       }
       const defaultModel = provider?.defaultModel ?? 'default';
@@ -535,6 +599,18 @@ export class DoorbellManager {
       return {token, payload, countBudget, targetSeq, demo, change: this.appendRunChange(runId, now)};
     });
     if ('change' in claim && claim.change) this.emit(claim.change);
+    if ('reprobe' in claim && claim.reprobe) {
+      this.scheduleProviderReprobe(claim.reprobe);
+      return claim.outcome;
+    }
+    if ('unavailableNow' in claim && claim.unavailableNow) {
+      const { client, reason, signature, item } = claim.unavailableNow;
+      if (item.record.kind !== 'manual_retry') {
+        this.unavailableReported.set(eventId, { runId, client, signature });
+      }
+      this.onProviderUnavailable?.(runId, client, reason, [item]);
+      return claim.outcome;
+    }
     if (claim.outcome) {
       if (claim.outcome.status === 'deferred' && claim.outcome.reason === 'awaiting_external') {
         this.scheduleNextRecovery();
@@ -573,6 +649,7 @@ export class DoorbellManager {
       const now = this.now();
       const changes = this.store.withWriteTransaction(():BoardDeltaEvent[] => {
         if (!this.store.markOutboxDelivered(eventId,token,now)) return [];
+        this.unavailableReported.delete(eventId);
         if (result === 'skip') {
           const change = this.appendRunChange(runId, now);
           return change ? [change] : [];
@@ -616,6 +693,81 @@ export class DoorbellManager {
       requeue();
       return {status:'deferred',reason:'transport_or_ack_failed'};
     }
+  }
+
+  private scheduleProviderReprobe(entry: { client: ClientKind; record: OutboxRecord; participantKey: string | null }): void {
+    const { client, record, participantKey } = entry;
+    let queue = this.pendingUnavailable.get(client);
+    if (!queue) {
+      queue = new Map();
+      this.pendingUnavailable.set(client, queue);
+    }
+    queue.set(record.eventId, { record, participantKey });
+    if (this.providerProbes.has(client)) return;
+
+    const task = Promise.resolve()
+      .then(() => this.transport.reprobeProvider!(client))
+      .catch((error): ProviderCapability => ({
+        client,
+        displayName: this.providers.get(client)?.displayName ?? client,
+        atStart: false,
+        perMessage: false,
+        defaultModel: '',
+        available: false,
+        availabilityReason: error instanceof Error ? error.message : String(error),
+        models: [],
+      }))
+      .then((probed) => {
+        const waiting = [...(this.pendingUnavailable.get(client)?.values() ?? [])];
+        this.pendingUnavailable.delete(client);
+        if (this.providerProbes.get(client) === task) this.providerProbes.delete(client);
+        if (this.closed) return;
+
+        const live = probed ?? this.providers.get(client);
+        if (live && live.available !== false) {
+          this.providers.set(client, live);
+          this.clearUnavailableForClient(client);
+          this.recover();
+          return;
+        }
+        if (live) this.providers.set(client, live);
+        const reason = live?.availabilityReason || '客户端当前不可用';
+        const now = this.now();
+        const stillPendingByRun = new Map<string, UnavailableOutboxItem[]>();
+        for (const item of waiting) {
+          const current = this.store.getOutboxRecord(item.record.eventId);
+          if (!current || current.status !== 'pending') continue;
+          const run = this.store.getRun(current.runId);
+          const member = this.store.getMember(current.runId, current.roleId);
+          if (!run || run.status !== 'running' || !member || member.effectiveClient !== client) continue;
+          let token: string | undefined;
+          if (current.kind === 'manual_retry') {
+            if (!this.onProviderUnavailable) continue;
+            token = this.store.leaseOutboxRecord(current.eventId, now + 60_000, now) ?? undefined;
+            if (!token) continue;
+          } else {
+            this.unavailableReported.set(current.eventId, {
+              runId: current.runId,
+              client,
+              signature: `${current.targetSeq}:${current.kind}`,
+            });
+          }
+          const list = stillPendingByRun.get(current.runId) ?? [];
+          list.push({ record: current, token, participantKey: member.participantKey });
+          stillPendingByRun.set(current.runId, list);
+        }
+        for (const [waitingRunId, items] of stillPendingByRun) {
+          this.onProviderUnavailable?.(waitingRunId, client, reason, items);
+        }
+        this.scheduleNextRecovery();
+      });
+
+    this.providerProbes.set(client, task);
+    this.inFlight.add(task);
+    void task.finally(() => {
+      this.inFlight.delete(task);
+      if (this.providerProbes.get(client) === task) this.providerProbes.delete(client);
+    });
   }
 
   resolveDeliveryModel(

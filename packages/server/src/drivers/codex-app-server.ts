@@ -356,6 +356,9 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   async detectCapabilities(): Promise<ProviderCapability> {
+    if (process.platform === 'win32' && !this.options.command && this.followsStore) {
+      await findCodex(this.options.env ?? process.env).catch(() => undefined);
+    }
     let models: Model[];
     try {
       models = await this.withConnection(rpc => this.models(rpc));
@@ -368,6 +371,9 @@ export class CodexAppServerDriver implements AgentDriver {
       await this.withConnection(rpc => this.checkReadiness(rpc));
     } catch (error) {
       availabilityReason = error instanceof Error ? error.message : String(error);
+      if (!this.turns.size && !this.loaded.size && !this.inFlight.size) {
+        await this.rpc?.close().catch(() => {});
+      }
     }
     return {
       client: this.client, displayName: 'Codex', atStart: true, perMessage: true,
