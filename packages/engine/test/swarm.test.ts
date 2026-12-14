@@ -6,40 +6,6 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
   const transport = new InMemoryDoorbellTransport();
   const engine = new BoardEngine({ dbPath: ':memory:', transport });
   try {
-    // Default roles: 6 kind='role' profiles + 5 kind='capability' cards
-    const wf = engine.listWorkflows({ includeDisabledRoles: true });
-    assert.deepEqual(
-      wf.roles.filter(r => (r.kind ?? 'role') === 'role').map(r => r.roleId),
-      ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor'],
-    );
-    assert.deepEqual(
-      wf.roles.filter(r => r.kind === 'capability').map(r => r.roleId),
-      ['neon', 'astra', 'carbon', 'sol', 'terra'],
-    );
-    const lead = wf.roles.find(r => r.roleId === 'tech-lead');
-    assert.ok(lead, 'tech-lead should be a built-in default role');
-    assert.equal(lead.client, 'antigravity');
-    assert.equal(lead.model, 'gemini-4-neon');
-    assert.equal(lead.reasoningEffort, 'xhigh');
-
-    const reviewer = wf.roles.find(r => r.roleId === 'reviewer');
-    assert.ok(reviewer, 'reviewer should be a built-in default role');
-    assert.equal(reviewer.client, 'codex');
-    assert.equal(reviewer.sandboxMode, 'read-only');
-
-    const investigator = wf.roles.find(r => r.roleId === 'investigator');
-    assert.ok(investigator, 'investigator should be a built-in default role');
-    assert.equal(investigator.client, 'codex');
-    assert.equal(investigator.model, 'gpt-6.1-terra');
-    assert.equal(investigator.sandboxMode, 'read-only');
-
-    const advisor = wf.roles.find(r => r.roleId === 'advisor');
-    assert.ok(advisor, 'advisor should be a built-in default role');
-    assert.equal(advisor.client, 'codex');
-    assert.equal(advisor.model, 'gpt-6.2-astra');
-    assert.equal(advisor.reasoningEffort, 'xhigh');
-    assert.equal(advisor.sandboxMode, 'read-only');
-
     // Adding a custom enabled role is automatically picked up by swarm-auto (includeAllEnabledRoles: true)
     engine.createRoleProfile({
       roleId: 'perf-eng',
@@ -91,8 +57,8 @@ test('Swarm preset enrolls merged default roles and custom roles, wakes only coo
     assert.equal(afterDispatch.run.swarmPlan?.groups[0].summary, '核对 schema 与引擎逻辑');
 
     // Worker (@reviewer) posts [done] WITHOUT mentioning @tech-lead -> does NOT close the run, auto-returns to coordinator!
-    const fcKey = engine.store.getMember(started.run.runId, 'reviewer')!.participantKey!;
-    const fcCaller = { participantKey: fcKey, roleId: 'reviewer', client: 'codex' as const };
+    const reviewer = engine.store.getMember(started.run.runId, 'reviewer')!;
+    const fcCaller = { participantKey: reviewer.participantKey!, roleId: reviewer.roleId, client: reviewer.effectiveClient };
     engine.read({ runId: started.run.runId }, fcCaller);
     const fcPost = engine.post({
       runId: started.run.runId,

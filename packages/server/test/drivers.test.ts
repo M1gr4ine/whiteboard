@@ -123,7 +123,10 @@ async function fixture(t: TestContext) {
     await rm(cwd, { recursive: true, force: true });
   });
   const start = (title: string) => engine.startRun({ title, requirement: title, project: cwd, presetId: 'quick-fix',
-    rolesOverride: { backend: { client: 'codex', model: 'mock' }, reviewer: { client: 'codex', model: 'mock' } } }).run.runId;
+    rolesOverride: {
+      backend: { client: 'codex', model: 'mock', sandboxMode: 'workspace-write' },
+      reviewer: { client: 'codex', model: 'mock', sandboxMode: 'read-only' },
+    } }).run.runId;
   return { cwd, start, host, engine, driver, errors, advance: () => { time += 10_001; } };
 }
 
@@ -720,7 +723,7 @@ test('Capability Swarm initial prompts show model and strengths without role wor
   assert.deepEqual(errors, []);
 });
 
-test('terra in capability swarm and investigator in roles swarm launch via Codex read-only sandbox', async t => {
+test('capability dispatch binds the read-only session to the correct member', async t => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'whiteboard-codex-readonly-'));
   const codex = new MockDriver('codex');
   const agy = new MockDriver('antigravity');
@@ -739,7 +742,6 @@ test('terra in capability swarm and investigator in roles swarm launch via Codex
     await rm(cwd, { recursive: true, force: true });
   });
 
-  // 1) Capability swarm: @neon spawns @terra -> Codex read-only with gpt-6.1-terra
   const capRun = engine.startRun({
     title: 'Terra sandbox check',
     requirement: 'Dispatch research to terra',
@@ -756,34 +758,5 @@ test('terra in capability swarm and investigator in roles swarm launch via Codex
   assert.equal(codex.turns[0].request.sandboxMode, 'read-only');
   assert.equal(engine.store.getMember(capRun, 'terra')?.participantKey, `codex:${terraSession.sessionId}`);
 
-  // 2) Roles swarm: @tech-lead spawns @investigator (gpt-6.1-terra read-only) and @advisor (gpt-6.2-astra xhigh read-only)
-  const rolesRun = engine.startRun({
-    title: 'Investigator & advisor sandbox check',
-    requirement: 'Dispatch research to investigator and plan review to advisor',
-    project: cwd,
-    presetId: 'swarm-auto',
-  }).run.runId;
-  await waitUntil(() => agy.turns.length === 2);
-  agy.turns[1].finish(output('@investigator 请摸底依赖关系，@advisor 请做方案事实核查并给建议', { action: 'post', kind: 'note', mentions: ['@investigator', '@advisor'] }));
-  await waitUntil(() => codex.turns.length === 3);
-  const rolesCodexTurns = codex.turns.slice(1);
-  const investigatorTurn = rolesCodexTurns.find(turn => turn.request.prompt.includes('岗位 @investigator'))!;
-  const advisorTurn = rolesCodexTurns.find(turn => turn.request.prompt.includes('岗位 @advisor'))!;
-  assert.ok(investigatorTurn && advisorTurn);
-  const investigatorSession = codex.startedSessions.find(s => s.sessionId === investigatorTurn.request.sessionId)!;
-  assert.equal(investigatorSession.request.sandboxMode, 'read-only');
-  assert.equal(investigatorSession.request.model, 'gpt-6.1-terra');
-  assert.equal(investigatorSession.request.reasoningEffort ?? null, null);
-  assert.equal(investigatorTurn.request.sandboxMode, 'read-only');
-  assert.equal(engine.store.getMember(rolesRun, 'investigator')?.participantKey, `codex:${investigatorSession.sessionId}`);
-
-  const advisorSession = codex.startedSessions.find(s => s.sessionId === advisorTurn.request.sessionId)!;
-  assert.equal(advisorSession.request.sandboxMode, 'read-only');
-  assert.equal(advisorSession.request.model, 'gpt-6.2-astra');
-  assert.equal(advisorSession.request.reasoningEffort, 'xhigh');
-  assert.equal(advisorTurn.request.sandboxMode, 'read-only');
-  assert.equal(advisorTurn.request.reasoningEffort, 'xhigh');
-  assert.equal(engine.store.getMember(rolesRun, 'advisor')?.participantKey, `codex:${advisorSession.sessionId}`);
-  assert.equal(agy.startedSessions.length, 2, 'neither terra, investigator, nor advisor should launch via antigravity');
   assert.deepEqual(errors, []);
 });

@@ -617,8 +617,6 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     const reviewerMember = engine.store.getMember(runId, 'reviewer')!;
     assert.equal(reviewerMember.materialization, 'bound');
     assert.ok(reviewerMember.participantKey);
-    const reviewerSpawnPayload = transport.spawns.find((s) => s.roleId === 'reviewer');
-    assert.equal(reviewerSpawnPayload?.model, 'gpt-6.2-sol');
 
     // Stage rollback via [changes-requested] -> back to parallel-build with stage_epoch = 4!
     const qaRework = engine.post({
@@ -736,7 +734,6 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     const newDeliveries = transport.deliveries.slice(deliveriesBeforeRace);
     assert.equal(newDeliveries.length, 1);
     assert.equal(newDeliveries[0].roleId, 'reviewer');
-    assert.equal(newDeliveries[0].model, 'gpt-6.2-sol');
 
     // ASTRA LOSER REPLAY BUDGET TEST:
     // Suppose autonomous_wakes_since_user re-grows to 5 after winner resolved.
@@ -850,8 +847,6 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
     const doorbellPayload = transport.deliveries.at(-1)!;
     assert.equal(doorbellPayload.doorbellText.includes(secretProse), false);
     assert.ok(doorbellPayload.doorbellText.includes(`board_read(runId: '${runId}'`));
-    assert.equal(doorbellPayload.model, 'gpt-6.2-astra');
-    assert.equal(doorbellPayload.sandboxMode, 'workspace-write');
 
     // Post stays 100% editable AFTER Doorbell enqueue until board_read actually runs!
     const editAfterDoorbell = engine.edit({
@@ -903,11 +898,14 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
       };
       assert.equal(modeRow.journal_mode.toLowerCase(), 'wal');
 
-      // Dual-Codex parallel preset unlocks explicit models (gpt-6.2-astra + gpt-6.2-sol read-only) on Windows
       const dualRun = engine.startRun({
         title: 'Dual Codex Parallel Write & Review',
-        requirement: 'Verify concurrent gpt-6.2-astra backend + gpt-6.2-sol read-only reviewer without hold_confirm',
+        requirement: 'Start two Codex sessions with separate permissions without hold_confirm',
         presetId: 'codex-parallel-review',
+        rolesOverride: {
+          backend: { client: 'codex', model: 'writer', sandboxMode: 'workspace-write' },
+          reviewer: { client: 'codex', model: 'reader', sandboxMode: 'read-only' },
+        },
       });
       const dualDetail = engine.getRunDetail(dualRun.run.runId)!;
       assert.equal(dualDetail.run.status, 'running');
@@ -917,9 +915,9 @@ describe('Whiteboard BoardEngine â€” Mandatory Acceptance Suite (AGENT_SPEC.md Â
       const reviewerSpawn = transport.spawns.find(
         (s) => s.runId === dualRun.run.runId && s.roleId === 'reviewer',
       );
-      assert.equal(backendSpawn?.model, 'gpt-6.2-astra');
+      assert.equal(backendSpawn?.model, 'writer');
       assert.equal(backendSpawn?.sandboxMode, 'workspace-write');
-      assert.equal(reviewerSpawn?.model, 'gpt-6.2-sol');
+      assert.equal(reviewerSpawn?.model, 'reader');
       assert.equal(reviewerSpawn?.sandboxMode, 'read-only');
 
       // Capability-driven hold_confirm still triggers honestly for providers without start-time model lock

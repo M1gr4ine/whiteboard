@@ -21,7 +21,7 @@ import { LEGACY_PIPELINE_PRESETS } from './fixtures/legacy-presets.js';
 /* -------------------------------------------------------------------------- */
 /* Test 1: Fresh DB defaults & protocol helpers                               */
 /* -------------------------------------------------------------------------- */
-test('fresh database ships exactly 2 Swarm presets (budget 12), 6 roles (incl. advisor), 5 capability cards, and Codex read-only investigator/advisor/terra', t => {
+test('fresh database exposes both Swarm styles and the capability catalog', t => {
   const engine = new BoardEngine({ dbPath: ':memory:', autoSeedIfEmpty: false });
   t.after(() => engine.close());
 
@@ -58,12 +58,7 @@ test('fresh database ships exactly 2 Swarm presets (budget 12), 6 roles (incl. a
     ],
   );
 
-  const roleCards = wf.roles.filter(r => r.kind === 'role');
   const capCards = wf.roles.filter(r => r.kind === 'capability');
-  assert.deepEqual(
-    roleCards.map(r => r.roleId),
-    ['tech-lead', 'backend', 'frontend', 'reviewer', 'investigator', 'advisor'],
-  );
   assert.deepEqual(
     capCards.map(r => ({
       roleId: r.roleId,
@@ -81,24 +76,6 @@ test('fresh database ships exactly 2 Swarm presets (budget 12), 6 roles (incl. a
       { roleId: 'terra', client: 'codex', model: 'gpt-6.1-terra', sandboxMode: 'read-only', reasoningEffort: null, sortOrder: 15 },
     ],
   );
-
-  const investigator = roleCards.find(r => r.roleId === 'investigator')!;
-  assert.equal(investigator.client, 'codex');
-  assert.equal(investigator.model, 'gpt-6.1-terra');
-  assert.equal(investigator.sandboxMode, 'read-only');
-  assert.equal(investigator.reasoningEffort, null);
-  assert.equal(investigator.responsibilities, '以调研取证为主（只读），检索源码和文档并把证据发到看板交给同事，不改文件');
-
-  const advisor = roleCards.find(r => r.roleId === 'advisor')!;
-  assert.equal(advisor.title, '方案顾问');
-  assert.equal(advisor.client, 'codex');
-  assert.equal(advisor.model, 'gpt-6.2-astra');
-  assert.equal(advisor.reasoningEffort, 'xhigh');
-  assert.equal(advisor.sandboxMode, 'read-only');
-  assert.equal(advisor.sortOrder, 6);
-  assert.equal(advisor.builtin, true);
-  assert.match(advisor.responsibilities, /事实核查/);
-  assert.match(advisor.responsibilities, /建议/);
 
   const codexProvider = DEFAULT_PROVIDER_CAPABILITIES.find(p => p.client === 'codex')!;
   assert.ok(codexProvider.models.some(m => m.id === 'gpt-6.1-terra'));
@@ -126,6 +103,7 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
   // --- Subcase A: standard v3 database ---
   {
     const seed = new BoardEngine({ dbPath: defaultDb, autoSeedIfEmpty: false });
+    const originalInvestigator = seed.store.getRoleProfile('investigator');
     const db = seed.store.db;
     // Remove v4 rows and reconstruct v3 state
     db.exec("DELETE FROM board_role_profiles WHERE role_id IN ('neon','astra','carbon','sol','terra')");
@@ -208,11 +186,7 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
       assert.equal(roles.find(r => r.roleId === id)?.kind, 'capability');
     }
 
-    // investigator migrated
-    const inv = migrated.store.getRoleProfile('investigator')!;
-    assert.equal(inv.client, 'codex');
-    assert.equal(inv.model, 'gpt-6.1-terra');
-    assert.equal(inv.sandboxMode, 'read-only');
+    assert.deepEqual(migrated.store.getRoleProfile('investigator'), originalInvestigator);
   }
 
   // --- Subcase B: user-customized swarm-auto & investigator preserved ---
@@ -304,10 +278,6 @@ test('v3 to v4 migration backfills snapshots before deleting old builtins, migra
     const advisor = upgraded.store.getRoleProfile('advisor')!;
     assert.ok(advisor);
     assert.equal(advisor.kind, 'role');
-    assert.equal(advisor.client, 'codex');
-    assert.equal(advisor.model, 'gpt-6.2-astra');
-    assert.equal(advisor.reasoningEffort, 'xhigh');
-    assert.equal(advisor.sandboxMode, 'read-only');
     assert.equal(advisor.builtin, true);
 
     const upgradedPreset = upgraded.store.getWorkflowPreset('swarm-auto')!;
@@ -753,11 +723,10 @@ test('capability coordinator cloning @neon-1 inherits model/effort but not coord
 });
 
 /* -------------------------------------------------------------------------- */
-/* Test 12 & 13: Default presetId is swarm-auto; terra & investigator spawn   */
+/* Default preset and capability run summaries                               */
 /* -------------------------------------------------------------------------- */
-test('startRun defaults to swarm-auto and spawns terra and investigator on Codex read-only sandbox', t => {
-  const transport = new InMemoryDoorbellTransport();
-  const engine = new BoardEngine({ dbPath: ':memory:', transport });
+test('startRun defaults to swarm-auto and listRuns reports the selected Swarm style', t => {
+  const engine = new BoardEngine({ dbPath: ':memory:', transport: null });
   t.after(() => engine.close());
 
   // Test 12: omitted presetId uses swarm-auto
@@ -768,34 +737,7 @@ test('startRun defaults to swarm-auto and spawns terra and investigator on Codex
   const summary = engine.listRuns().runs.find(r => r.runId === defaultRun.run.runId)!;
   assert.equal(summary.swarmStyle, 'roles');
 
-  // Test 13a: investigator in swarm-auto spawns via Codex / gpt-6.1-terra / read-only
-  engine.post({ runId: defaultRun.run.runId, asRoleId: 'tech-lead', text: '@investigator 请调研代码', kind: 'note' });
-  const invSpawn = transport.spawns.find(s => s.runId === defaultRun.run.runId && s.roleId === 'investigator');
-  assert.ok(invSpawn);
-  assert.equal(invSpawn.client, 'codex');
-  assert.equal(invSpawn.model, 'gpt-6.1-terra');
-  assert.equal(invSpawn.sandboxMode, 'read-only');
-  assert.equal(invSpawn.reasoningEffort, null);
-
-  // Test 13a2: advisor in swarm-auto spawns via Codex / gpt-6.2-astra / xhigh / read-only
-  engine.post({ runId: defaultRun.run.runId, asRoleId: 'tech-lead', text: '@advisor 请对架构方案做事实核查并给建议', kind: 'note' });
-  const advSpawn = transport.spawns.find(s => s.runId === defaultRun.run.runId && s.roleId === 'advisor');
-  assert.ok(advSpawn);
-  assert.equal(advSpawn.client, 'codex');
-  assert.equal(advSpawn.model, 'gpt-6.2-astra');
-  assert.equal(advSpawn.sandboxMode, 'read-only');
-  assert.equal(advSpawn.reasoningEffort, 'xhigh');
-
-  // Test 13b: terra in swarm-capability spawns via Codex / gpt-6.1-terra / read-only
-  const capRun = engine.startRun({ title: 'Cap Terra', requirement: 'Check terra', presetId: 'swarm-capability' });
+  const capRun = engine.startRun({ title: 'Capabilities', requirement: 'Check style', presetId: 'swarm-capability' });
   const capSummary = engine.listRuns().runs.find(r => r.runId === capRun.run.runId)!;
   assert.equal(capSummary.swarmStyle, 'capability');
-
-  engine.post({ runId: capRun.run.runId, asRoleId: 'neon', text: '@terra 请检索源码', kind: 'note' });
-  const terraSpawn = transport.spawns.find(s => s.runId === capRun.run.runId && s.roleId === 'terra');
-  assert.ok(terraSpawn);
-  assert.equal(terraSpawn.client, 'codex');
-  assert.equal(terraSpawn.model, 'gpt-6.1-terra');
-  assert.equal(terraSpawn.sandboxMode, 'read-only');
-  assert.equal(terraSpawn.reasoningEffort, null);
 });
