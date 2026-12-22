@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { WorkspaceStyleContext } from '../workspaceStyle';
+import { FolderBeam } from './AgentActivity';
 import {
   AlertCircle,
   Check,
@@ -89,18 +91,20 @@ export function LiveWorkingFolderStack({
   const [focusedRoleId, setFocusedRoleId] = useState<string | null>(null);
   const [locked, setLocked] = useState(false);
   const lockedEntryRef = useRef<(typeof entries)[number] | null>(null);
-  const [collapsed, setCollapsed] = useState(() => collapsedByRun.get(runDetail.run.runId) ?? false);
+  const dialogue = useContext(WorkspaceStyleContext) === 'dialogue';
+  const [collapseOverride, setCollapseOverride] = useState(() => collapsedByRun.get(runDetail.run.runId));
+  const collapsed = collapseOverride ?? dialogue;
   const prevRunIdRef = useRef<string>(runDetail.run.runId);
   const setUserCollapsed = (value: boolean) => {
     collapsedByRun.set(runDetail.run.runId, value);
-    setCollapsed(value);
+    setCollapseOverride(value);
   };
 
   // Reset collapse & focus cleanly when switching sessions or restarting after full idle
   useEffect(() => {
     if (prevRunIdRef.current !== runDetail.run.runId) {
       prevRunIdRef.current = runDetail.run.runId;
-      setCollapsed(collapsedByRun.get(runDetail.run.runId) ?? false);
+      setCollapseOverride(collapsedByRun.get(runDetail.run.runId));
       setFocusedRoleId(entries[0]?.member.roleId ?? null);
       setLocked(false);
       lockedEntryRef.current = null;
@@ -256,6 +260,9 @@ export function LiveWorkingFolderStack({
                   />
                 </span>
 
+                {dialogue && collapsed && (
+                  <span className="ml-1.5 max-w-[122px] truncate text-xs font-medium">{roleName}</span>
+                )}
                 <span
                   className="wb-folder-ear-label"
                   data-open={showOpenEar ? 'true' : 'false'}
@@ -290,6 +297,7 @@ export function LiveWorkingFolderStack({
       {/* Top-Down Collapsible Docked Folder Body — folds straight down into Composer top edge */}
       <div
         className="wb-folder-dock-accordion"
+        inert={collapsed}
         data-collapsed={collapsed ? 'true' : 'false'}
       >
         <div className="wb-folder-dock-inner">
@@ -301,6 +309,9 @@ export function LiveWorkingFolderStack({
               borderColor: 'var(--md-sys-color-outline-variant)',
             }}
           >
+            {activeIsLive && !collapsed && (
+              <FolderBeam isLight={isLight} reducedMotion={reducedMotion} />
+            )}
             <div
               key={activeEntry.member.roleId}
               className="wb-folder-switch space-y-2"

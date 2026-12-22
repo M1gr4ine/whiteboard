@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -9,6 +10,7 @@ import {
   type SetStateAction,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { ProcessingGlow } from './AgentActivity';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowUp,
@@ -263,13 +265,26 @@ export function ChatComposer({
     return () => window.removeEventListener('mousedown', handlePointerDown);
   }, [mentionMenuOpen]);
 
-  // Auto-resize textarea cleanly up to 5 lines
-  useEffect(() => {
+  // Reflow long drafts when the side panels change the available line width.
+  const fitDraft = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(expanded ? 420 : 136, Math.max(24, el.scrollHeight))}px`;
-  }, [text, expanded]);
+  }, [expanded]);
+  useLayoutEffect(fitDraft, [fitDraft, text, isEmptySession, supersedeTarget]);
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === el.clientWidth) return;
+      width = el.clientWidth;
+      fitDraft();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fitDraft]);
 
   // 150ms debounced workspace file search when `@` menu is open
   const mentionQuery = atTrigger?.query ?? '';
@@ -1239,9 +1254,9 @@ export function ChatComposer({
                 }
               }
         }
-        className="relative overflow-hidden rounded-[24px] px-3.5 py-2.5"
+        className="wb-composer-surface relative overflow-hidden rounded-[24px] px-3.5 py-2.5"
         style={{
-          backgroundColor: 'var(--md-sys-color-surface-container-high)',
+          backgroundColor: 'var(--wb-composer-bg, var(--md-sys-color-surface-container-high))',
           border: `1px solid ${
             isDragOver && !paneDropManaged
               ? 'var(--md-sys-color-primary)'
@@ -1249,9 +1264,11 @@ export function ChatComposer({
                 ? 'var(--md-sys-color-outline)'
                 : 'var(--md-sys-color-outline-variant)'
           }`,
-          transition: 'border-color 150ms ease',
         }}
       >
+        {(sending || isUploading || isWorking) && (
+          <ProcessingGlow isLight={isLight} reducedMotion={reducedMotion} />
+        )}
         {/* Pure-Opacity Drag Overlay (ZERO filter / backdrop-filter blur) */}
         {!paneDropManaged && (
           <div
@@ -1461,7 +1478,7 @@ export function ChatComposer({
           </span>
         </div>}
         {/* Input Row */}
-        <div className="flex items-end gap-1.5">
+        <div className="wb-composer-row relative flex items-end gap-1.5">
           <button
             type="button"
             data-testid="composer-attach-btn"
@@ -1479,6 +1496,7 @@ export function ChatComposer({
           <button
             type="button"
             onClick={handleToggleAtButton}
+            aria-expanded={mentionMenuOpen}
             className="m3-interactive flex h-9 w-9 shrink-0 items-center justify-center rounded-[18px]"
             style={{
               backgroundColor: mentionMenuOpen
@@ -1557,10 +1575,11 @@ export function ChatComposer({
               supersedeTarget
                 ? '输入更新后的简报内容…'
                 : isEmptySession
-                  ? '描述你的需求，Enter 发送（支持 @提及成员或文件、粘贴/拖入文件）…'
-                  : '输入消息，@ 提及成员或文件，支持粘贴/拖入文件…'
+                  ? '描述需求，按 Enter 发送…'
+                  : '输入消息，@ 提及成员或文件…'
             }
-            className="wb-plain-input min-h-[24px] flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
+            aria-label="输入消息，可 @ 提及成员或文件，支持粘贴或拖入文件"
+            className="wb-plain-input min-h-[24px] min-w-0 flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-[1.5] outline-none focus:outline-none focus-visible:outline-none"
             style={{
               color: 'var(--md-sys-color-on-surface)',
               maxHeight: expanded ? 420 : 136,
@@ -1621,7 +1640,7 @@ export function ChatComposer({
               data-testid="chat-stop-run"
               disabled={stopping}
               onClick={() => void handleStop()}
-              className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-60"
+              className="wb-compose-action m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-60"
               style={{
                 backgroundColor: 'var(--md-sys-color-error-container)',
                 color: 'var(--md-sys-color-on-error-container)',
@@ -1641,7 +1660,7 @@ export function ChatComposer({
               data-testid="chat-recover-run"
               disabled={recovering}
               onClick={() => void handleRecover()}
-              className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-60"
+              className="wb-compose-action m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-60"
               style={{
                 backgroundColor: 'var(--md-sys-color-primary-container)',
                 color: 'var(--md-sys-color-on-primary-container)',
@@ -1664,7 +1683,7 @@ export function ChatComposer({
               data-testid="chat-send-message"
               disabled={sending || isUploading || hasFailedAttachment || !hasSendableContent}
               onClick={() => void handleSubmit()}
-              className="m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-40"
+              className="wb-compose-action m3-interactive inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[18px] px-4 text-[13px] font-medium disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--md-sys-color-primary)',
                 color: 'var(--md-sys-color-on-primary)',

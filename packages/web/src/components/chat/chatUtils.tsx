@@ -76,7 +76,8 @@ export function ChatAvatar({
 
   return (
     <div
-      className={`relative inline-flex shrink-0 items-center justify-center rounded-full ${className}`}
+      className={`wb-avatar relative inline-flex shrink-0 items-center justify-center rounded-full ${className}`}
+      data-portrait={!hasCustomImage && !monogram || undefined}
       style={{
         width: frameSize,
         height: frameSize,
@@ -121,6 +122,7 @@ export function ChatAvatar({
           </span>
         ) : (
           <AgentBotAvatar
+            memberName={name}
             client={client}
             size={botSize}
             activity={activity}
@@ -203,7 +205,9 @@ export function getMemberBotActivity(
 
   if (doneInActiveStage) return 'done';
 
-  if (member.sessionState === 'working') {
+  // A pause can arrive before the individual idle events.
+  if (member.sessionState === 'working' &&
+      (runDetail.run.status === 'running' || runDetail.run.status === 'waiting_decision')) {
     return 'working';
   }
 

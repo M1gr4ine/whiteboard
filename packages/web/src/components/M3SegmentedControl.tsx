@@ -33,10 +33,10 @@ export function M3SegmentedControl<T extends string>({
   size = 'md',
   testId,
 }: M3SegmentedControlProps<T>) {
-  const selectedIndex = Math.max(
-    0,
-    options.findIndex((opt) => opt.value === value),
-  );
+  const selectedIndex = options.findIndex((opt) => opt.value === value);
+  const tabStop = selectedIndex >= 0 && !options[selectedIndex].disabled
+    ? selectedIndex
+    : options.findIndex((opt) => !opt.disabled);
   const heightClass = size === 'sm' ? 'h-9 text-[12px]' : 'h-10 text-[12.5px]';
   const count = Math.max(1, options.length);
 
@@ -45,14 +45,16 @@ export function M3SegmentedControl<T extends string>({
     idx: number,
   ) => {
     if (disabled) return;
-    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    if (!['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
     e.preventDefault();
-    const dir = e.key === 'ArrowRight' ? 1 : -1;
+    const dir = ['ArrowLeft', 'ArrowUp', 'End'].includes(e.key) ? -1 : 1;
+    const start = e.key === 'Home' ? -1 : e.key === 'End' ? options.length : idx;
     for (let step = 1; step <= options.length; step++) {
-      const nextIdx = (idx + dir * step + options.length) % options.length;
+      const nextIdx = (start + dir * step + options.length) % options.length;
       const nextOpt = options[nextIdx];
       if (!nextOpt.disabled) {
-        onChange(nextOpt.value);
+        e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIdx]?.focus();
+        if (nextOpt.value !== value) onChange(nextOpt.value);
         break;
       }
     }
@@ -63,21 +65,22 @@ export function M3SegmentedControl<T extends string>({
       role="radiogroup"
       aria-label={ariaLabel}
       data-testid={testId}
-      className="relative grid w-full overflow-hidden border"
+      className="wb-segments relative grid w-full border"
       style={{
         gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))`,
-        borderRadius: '20px',
+        borderRadius: 'var(--md-sys-shape-corner-full)',
         backgroundColor: 'var(--md-sys-color-surface-container-low)',
-        borderColor: 'var(--md-sys-color-outline)',
+        borderColor: 'var(--md-sys-color-outline-variant)',
         opacity: disabled ? 0.55 : 1,
       }}
     >
       {/* GPU-composited sliding tonal selection indicator (`transform` only) */}
       <span
         aria-hidden="true"
-        className="m3-segmented-thumb pointer-events-none absolute inset-y-0 left-0"
+        className="m3-segmented-thumb pointer-events-none absolute inset-y-0 left-0 rounded-full"
         style={{
           width: `${100 / count}%`,
+          opacity: selectedIndex < 0 ? 0 : 1,
           transform: `translateX(${selectedIndex * 100}%)`,
           backgroundColor: 'var(--md-sys-color-secondary-container)',
         }}
@@ -91,6 +94,7 @@ export function M3SegmentedControl<T extends string>({
             key={opt.value}
             type="button"
             role="radio"
+            tabIndex={idx === tabStop ? 0 : -1}
             aria-checked={selected}
             data-testid={opt.testId}
             disabled={optDisabled}
@@ -103,10 +107,7 @@ export function M3SegmentedControl<T extends string>({
             onKeyDown={(e) => handleKeyDown(e, idx)}
             className={`relative z-10 inline-flex items-center justify-center gap-1.5 px-3 font-medium whitespace-nowrap disabled:cursor-not-allowed ${heightClass}`}
             style={{
-              borderLeft:
-                idx > 0
-                  ? '1px solid var(--md-sys-color-outline-variant)'
-                  : undefined,
+              borderRadius: 'inherit',
               color: selected
                 ? 'var(--md-sys-color-on-secondary-container)'
                 : 'var(--md-sys-color-on-surface)',
@@ -117,7 +118,8 @@ export function M3SegmentedControl<T extends string>({
               aria-hidden="true"
               className="m3-segmented-check inline-flex shrink-0 items-center justify-center overflow-hidden"
               style={{
-                width: selected ? '13px' : '0px',
+                position: selected ? 'relative' : 'absolute',
+                width: '13px',
                 opacity: selected ? 1 : 0,
                 transform: selected ? 'scale(1)' : 'scale(0.6)',
               }}

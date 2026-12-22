@@ -73,6 +73,8 @@ import {
 import { CapabilityBetaBadge } from './CapabilityBetaBadge';
 import { IntegrationsSettingsPanel } from './IntegrationsSettingsPanel';
 import { M3SegmentedControl } from './M3SegmentedControl';
+import { M3Switch } from './M3Switch';
+import type { WorkspaceStyle } from './workspaceStyle';
 import {
   WorkflowSettingsPanel,
   type WorkflowPresetDraftInput,
@@ -98,6 +100,8 @@ export interface SettingsViewProps {
   hudPrefs: HudPrefs;
   userAvatarUrl: string | null;
   onThemeChange: (theme: 'dark' | 'light') => void;
+  workspaceStyle: WorkspaceStyle;
+  onWorkspaceStyleChange: (style: WorkspaceStyle) => void;
   onReducedMotionChange: (reduced: boolean) => void;
   onHudPrefsChange: (next: HudPrefs) => void;
   onUserAvatarChange: (dataUrl: string | null) => void;
@@ -151,6 +155,8 @@ export function SettingsView({
   hudPrefs,
   userAvatarUrl,
   onThemeChange,
+  workspaceStyle,
+  onWorkspaceStyleChange,
   onReducedMotionChange,
   onHudPrefsChange,
   onUserAvatarChange,
@@ -2241,12 +2247,33 @@ export function SettingsView({
                     className="mb-3 text-[13px] font-medium"
                     style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                   >
+                    工作台样式
+                  </div>
+                  <M3SegmentedControl<WorkspaceStyle>
+                    ariaLabel="工作台样式"
+                    testId="workspace-style"
+                    value={workspaceStyle}
+                    options={[
+                      { value: 'm3', label: '原版 M3', testId: 'workspace-style-m3' },
+                      { value: 'dialogue', label: '对话', testId: 'workspace-style-dialogue' },
+                    ]}
+                    onChange={onWorkspaceStyleChange}
+                  />
+                  <p className="mt-2 text-[12px]" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                    {workspaceStyle === 'dialogue'
+                      ? '对话使用独立的成员头像和简洁消息列表。自定义头像优先显示。'
+                      : '原版 M3 使用客户端图标、圆角气泡和分层面板。'}
+                  </p>
+                </div>
+                <div>
+                  <div className="mb-3 text-[13px] font-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                     主题
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <button
                       type="button"
                       data-testid="theme-option-dark"
+                      aria-pressed={theme === 'dark'}
                       onClick={() => onThemeChange('dark')}
                       className="m3-interactive flex items-center justify-between border px-4 py-3.5 text-left"
                       style={{
@@ -2275,6 +2302,7 @@ export function SettingsView({
                     <button
                       type="button"
                       data-testid="theme-option-light"
+                      aria-pressed={theme === 'light'}
                       onClick={() => onThemeChange('light')}
                       className="m3-interactive flex items-center justify-between border px-4 py-3.5 text-left"
                       style={{
@@ -2844,51 +2872,5 @@ function PlanArchiveSettingsPanel() {
         </p>
       )}
     </section>
-  );
-}
-
-function M3Switch({
-  checked,
-  disabled,
-  label,
-  testId,
-  onToggle,
-}: {
-  checked: boolean;
-  disabled?: boolean;
-  label: string;
-  testId?: string;
-  onToggle: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      data-testid={testId}
-      disabled={disabled}
-      onClick={onToggle}
-      className="relative inline-flex h-7 w-12 shrink-0 items-center border transition-colors disabled:opacity-50"
-      style={{
-        borderRadius: '14px',
-        backgroundColor: checked
-          ? 'var(--md-sys-color-primary)'
-          : 'var(--md-sys-color-surface-container-highest)',
-        borderColor: checked
-          ? 'var(--md-sys-color-primary)'
-          : 'var(--md-sys-color-outline)',
-      }}
-    >
-      <span
-        className="inline-block h-5 w-5 rounded-full transition-transform duration-150"
-        style={{
-          backgroundColor: checked
-            ? 'var(--md-sys-color-on-primary)'
-            : 'var(--md-sys-color-outline)',
-          transform: checked ? 'translateX(22px)' : 'translateX(3px)',
-        }}
-      />
-    </button>
   );
 }

@@ -1,6 +1,13 @@
 import type { ClientKind } from "@whiteboard/protocol";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useContext, type ComponentProps, type ComponentType, type ReactNode } from "react";
+import { WorkspaceStyleContext } from "../components/workspaceStyle";
 import { HUDArtwork } from "./HUDArtwork";
+
+type PortraitProps = ComponentProps<typeof import("./DialoguePortrait").default> & { fallback: ReactNode };
+const DialoguePortrait = lazy<ComponentType<PortraitProps>>(() => import("./DialoguePortrait").catch((error) => {
+  console.error("Failed to load member portrait", error);
+  return { default: ({ fallback }: PortraitProps) => fallback };
+}));
 
 const BotMark = lazy(() =>
   import("./BotMark").then(
@@ -15,6 +22,7 @@ const BotMark = lazy(() =>
 export type AgentBotActivity = "idle" | "working" | "waiting" | "done";
 
 export interface AgentBotAvatarProps {
+  memberName?: string;
   client: ClientKind | string;
   size?: number;
   activity?: AgentBotActivity;
@@ -32,6 +40,7 @@ export function resolveBotSource(client: ClientKind | string): string {
 }
 
 export function AgentBotAvatar({
+  memberName,
   client,
   size = 28,
   activity = "idle",
@@ -43,8 +52,22 @@ export function AgentBotAvatar({
   className,
 }: AgentBotAvatarProps) {
   const source = resolveBotSource(client);
+  const workspaceStyle = useContext(WorkspaceStyleContext);
 
   const artwork = <HUDArtwork source={source} size={size} light={light} className={className} />;
+  if (workspaceStyle === "dialogue" && memberName) {
+    return (
+      <Suspense fallback={artwork}>
+        <DialoguePortrait
+          fallback={artwork}
+          name={memberName}
+          size={size}
+          light={light}
+          animate={activity === "working" && !reducedMotion}
+        />
+      </Suspense>
+    );
+  }
   if (reducedMotion || activity !== "working") return artwork;
 
   return (

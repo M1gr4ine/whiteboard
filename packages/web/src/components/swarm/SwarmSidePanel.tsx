@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PanelRightClose } from 'lucide-react';
 import type {
   MemberLiveActivity,
@@ -31,6 +31,7 @@ const SIDE_WIDTH_STORAGE_KEY = 'whiteboard.swarmSideWidth';
 const DEFAULT_SIDE_WIDTH = 440;
 const MIN_SIDE_WIDTH = 340;
 const MAX_SIDE_WIDTH = 620;
+const MIN_CHAT_WIDTH = 500;
 
 function readInitialSideWidth(projectId: string): number {
   if (typeof window === 'undefined') return DEFAULT_SIDE_WIDTH;
@@ -133,9 +134,12 @@ export function SwarmSidePanel({
   }, [activeTab, localReader, run.runId, hasOlder, onRequestHistory, requestHistory]);
   const [boardFilter, setBoardFilter] =
     useState<BoardFilterState>(DEFAULT_BOARD_FILTER);
-  const [panelWidth, setPanelWidth] = useState<number>(() =>
+  const [preferredWidth, setPanelWidth] = useState<number>(() =>
     isEmbedded ? DEFAULT_SIDE_WIDTH : readInitialSideWidth(run.projectId),
   );
+  const panelRef = useRef<HTMLElement>(null);
+  const [maxWidth, setMaxWidth] = useState(MAX_SIDE_WIDTH);
+  const panelWidth = Math.min(preferredWidth, maxWidth);
   const [isDragging, setIsDragging] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
     !isEmbedded && typeof window !== 'undefined'
@@ -211,6 +215,20 @@ export function SwarmSidePanel({
     return () => window.removeEventListener('resize', onResize);
   }, [isEmbedded]);
 
+  // Measure the workspace after the project rail. Do not overwrite the user's
+  // preferred width when a window shrinks or the rail is expanded.
+  useLayoutEffect(() => {
+    const host = panelRef.current?.parentElement;
+    if (!host || isEmbedded || isNarrowViewport || typeof ResizeObserver === 'undefined') return;
+    const measure = () => setMaxWidth(
+      Math.max(MIN_SIDE_WIDTH, Math.min(MAX_SIDE_WIDTH, host.clientWidth - MIN_CHAT_WIDTH)),
+    );
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [isEmbedded, isNarrowViewport]);
+
   // Drag-resize handler on left edge (docked mode only)
   const handleResizeStart = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -220,30 +238,14 @@ export function SwarmSidePanel({
       const startW = panelWidth;
       setIsDragging(true);
 
-      const onMove = (ev: MouseEvent) => {
-        const delta = startX - ev.clientX;
-        const maxAllowed = Math.min(
-          MAX_SIDE_WIDTH,
-          Math.max(MIN_SIDE_WIDTH, window.innerWidth - 520),
-        );
-        const next = Math.min(
-          maxAllowed,
-          Math.max(MIN_SIDE_WIDTH, Math.round(startW + delta)),
-        );
-        setPanelWidth(next);
-      };
+      const draggedWidth = (ev: MouseEvent) =>
+        Math.min(maxWidth, Math.max(MIN_SIDE_WIDTH, Math.round(startW + startX - ev.clientX)));
+      const onMove = (ev: MouseEvent) => setPanelWidth(draggedWidth(ev));
 
       const onUp = (ev: MouseEvent) => {
         setIsDragging(false);
-        const delta = startX - ev.clientX;
-        const maxAllowed = Math.min(
-          MAX_SIDE_WIDTH,
-          Math.max(MIN_SIDE_WIDTH, window.innerWidth - 520),
-        );
-        const finalW = Math.min(
-          maxAllowed,
-          Math.max(MIN_SIDE_WIDTH, Math.round(startW + delta)),
-        );
+        const finalW = draggedWidth(ev);
+        setPanelWidth(finalW);
         safeStorage.setItem(`${SIDE_WIDTH_STORAGE_KEY}.${run.projectId}`, String(finalW));
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
@@ -252,7 +254,7 @@ export function SwarmSidePanel({
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
     },
-    [isEmbedded, panelWidth, run.projectId],
+    [isEmbedded, maxWidth, panelWidth, run.projectId],
   );
 
   const boardCount = useMemo(
@@ -459,6 +461,7 @@ export function SwarmSidePanel({
 
   const asideBody = (
     <aside
+      ref={panelRef}
       data-testid="swarm-overview-panel"
       aria-label="协作编排侧边栏"
       style={{
@@ -468,7 +471,7 @@ export function SwarmSidePanel({
           : isNarrowViewport
             ? 'min(440px, 92vw)'
             : `${panelWidth}px`,
-        backgroundColor: 'var(--md-sys-color-surface-container-low)',
+        backgroundColor: 'var(--wb-inspector-bg, var(--md-sys-color-surface-container-low))',
         borderColor: 'var(--md-sys-color-outline-variant)',
       }}
       className={`relative flex flex-col overflow-hidden ${
@@ -483,12 +486,12 @@ export function SwarmSidePanel({
           role="separator"
           aria-orientation="vertical"
           aria-label="调整侧边栏宽度"
-          tabIndex={0} aria-valuenow={panelWidth} aria-valuemin={MIN_SIDE_WIDTH} aria-valuemax={MAX_SIDE_WIDTH}
+          tabIndex={0} aria-valuenow={panelWidth} aria-valuemin={MIN_SIDE_WIDTH} aria-valuemax={maxWidth}
           onKeyDown={e => {
             if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home') return;
             e.preventDefault();
             const width = e.key === 'Home' ? DEFAULT_SIDE_WIDTH : Math.max(MIN_SIDE_WIDTH,
-              Math.min(MAX_SIDE_WIDTH, window.innerWidth - 520, panelWidth + (e.key === 'ArrowLeft' ? 20 : -20)));
+              Math.min(maxWidth, panelWidth + (e.key === 'ArrowLeft' ? 20 : -20)));
             setPanelWidth(width);
             safeStorage.setItem(`${SIDE_WIDTH_STORAGE_KEY}.${run.projectId}`, String(width));
           }}
@@ -572,7 +575,7 @@ export function SwarmSidePanel({
       <div
         role="tablist"
         aria-label="协作视图切换"
-        className={`flex shrink-0 items-center gap-5 border-b px-4 ${
+        className={`wb-inspector-tabs flex shrink-0 items-center gap-5 border-b px-4 ${
           isEmbedded ? 'pt-1' : ''
         }`}
         style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
@@ -589,7 +592,7 @@ export function SwarmSidePanel({
               tabIndex={active ? 0 : -1}
               onClick={() => chooseTab(tab.id)}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
-              className="relative flex items-center gap-1.5 pb-2.5 pt-1.5 text-[12.5px] transition-colors"
+              className="relative flex items-center gap-1.5 pb-2.5 pt-1.5 text-[12.5px]"
               style={{
                 color: active
                   ? 'var(--md-sys-color-on-surface)'
@@ -614,7 +617,7 @@ export function SwarmSidePanel({
               {active && (
                 <span
                   aria-hidden="true"
-                  className="absolute bottom-0 left-0 right-0 h-[2px] rounded-t-full"
+                  className="wb-tab-marker absolute bottom-0 left-0 right-0 h-[2px] rounded-t-full"
                   style={{ backgroundColor: 'var(--md-sys-color-on-surface)' }}
                 />
               )}

@@ -363,15 +363,16 @@ export function Sidebar({
         <button
           type="button"
           data-testid={`sidebar-session-${run.runId}`}
+          aria-current={isActive ? 'page' : undefined}
           onClick={() => onSelectRun(run.runId)}
           title={
             run.swarmStyle === 'capability'
               ? `${run.title} · 能力编排（Beta 测试功能）`
               : run.title
           }
-          className="m3-interactive flex w-full items-center justify-between gap-2 px-3 py-2 pr-8 text-left"
+          className="wb-session m3-interactive flex w-full items-center justify-between gap-2 px-3 py-2 pr-8 text-left"
           style={{
-            borderRadius: '20px',
+            borderRadius: 'var(--wb-nav-radius, 20px)',
             backgroundColor: isActive
               ? 'var(--md-sys-color-secondary-container)'
               : 'transparent',
@@ -469,7 +470,7 @@ export function Sidebar({
 
   return (
     <aside
-      className="flex h-full w-[260px] shrink-0 flex-col select-none border-r"
+      className="wb-projects flex h-full w-[260px] shrink-0 flex-col select-none border-r"
       style={{
         backgroundColor: 'var(--md-sys-color-surface-container-low)',
         borderColor: 'var(--md-sys-color-outline-variant)',
@@ -478,7 +479,7 @@ export function Sidebar({
       data-testid="sidebar"
     >
       {/* Top Header: 白板 + 新建 */}
-      <div className="flex h-14 shrink-0 items-center justify-between px-4">
+      <div className="wb-brand-row flex h-14 shrink-0 items-center justify-between px-4">
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src={whiteboardIconUrl}
@@ -493,7 +494,8 @@ export function Sidebar({
             className="text-[15px] font-semibold tracking-tight"
             style={{ color: 'var(--md-sys-color-on-surface)' }}
           >
-            白板
+            <span className="wb-brand-original">白板</span>
+            <span className="wb-brand-dialogue">Whiteboard</span>
           </span>
         </div>
 
@@ -501,19 +503,19 @@ export function Sidebar({
           type="button"
           data-testid="new-session-button"
           onClick={() => onOpenNewSession()}
-          className="m3-interactive inline-flex h-8 items-center gap-1 px-3 text-[12.5px] font-medium"
+          className="wb-new m3-interactive inline-flex h-9 items-center gap-1.5 px-3.5 text-[13px] font-medium"
           style={{
-            borderRadius: '16px',
-            backgroundColor: 'var(--md-sys-color-primary-container)',
-            color: 'var(--md-sys-color-on-primary-container)',
+            borderRadius: 'var(--wb-nav-radius, 18px)',
+            backgroundColor: 'var(--md-sys-color-primary)',
+            color: 'var(--md-sys-color-on-primary)',
           }}
         >
-          <Plus size={14} strokeWidth={2.2} />
-          <span>新建</span>
+          <Plus size={16} strokeWidth={2.2} />
+          <span>新建<span className="wb-brand-dialogue">协作</span></span>
         </button>
       </div>
 
-      <div className="mx-3 mb-2 flex items-center gap-2">
+      <div className="wb-find-row mx-3 mb-2 flex items-center gap-2">
         <button onClick={onFind} type="button" className="m3-interactive flex flex-1 items-center gap-2 rounded-2xl px-3 py-2 text-xs"
           style={{ background: 'var(--md-sys-color-surface-container-high)', color: 'var(--md-sys-color-on-surface-variant)' }}>
           <Search size={14} /> 快捷查找 <kbd className="ml-auto">Ctrl K</kbd>
@@ -711,9 +713,8 @@ export function Sidebar({
         )}
       </nav>
 
-      {/* Bottom Bar: ONLY HUD & 设置 */}
       <div
-        className="grid shrink-0 grid-cols-2 gap-2 border-t p-3"
+        className="wb-nav-actions grid shrink-0 grid-cols-2 gap-2 border-t p-3"
         style={{ borderColor: 'var(--md-sys-color-outline-variant)' }}
       >
         <button
@@ -741,6 +742,7 @@ export function Sidebar({
         <button
           type="button"
           data-testid="sidebar-settings-button"
+          aria-current={isSettingsActive ? 'page' : undefined}
           onClick={onOpenSettings}
           className="m3-interactive flex h-10 items-center justify-center gap-2 text-[13px] font-medium"
           style={{

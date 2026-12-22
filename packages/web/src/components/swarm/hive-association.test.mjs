@@ -97,7 +97,7 @@ test('member fallback uses the latest valid evidence without inventing task prog
     const lead = { ...m, roleId: 'tech-lead', sessionState: 'idle' };
     const post = (seq, statusTag, extra = {}) => ({ seq, authorRole: 'frontend', statusTag,
       body: statusTag ?? '更新', mentions: [], status: 'active', supersededBySeq: null, ...extra });
-    const base = { run: { runId: 'r', swarmPlan: null }, preset: { mode: 'swarm', coordinatorRoleId: 'tech-lead' },
+    const base = { run: { runId: 'r', status: 'running', swarmPlan: null }, preset: { mode: 'swarm', coordinatorRoleId: 'tech-lead' },
       members: [lead, m], posts: [], stages: [], activeDecisions: [] };
     const groups = (posts, member = m) => deriveThreadGroups({ ...base, posts, members: [lead, member] }, []);
     for (const posts of [[post(2, 'done'), post(3, 'blocked')], [post(3, 'blocked'), post(2, 'done')]]) {
@@ -108,6 +108,10 @@ test('member fallback uses the latest valid evidence without inventing task prog
       assert.equal(group.totalCount, 0);
     }
     assert.equal(groups([post(2, 'done')])[0].status, 'in_progress');
+    for (const status of ['paused', 'completed', 'archived']) {
+      const stopped = deriveThreadGroups({ ...base, run: { ...base.run, status } }, []);
+      assert.equal(stopped[0].status, 'pending', 'a stale working member cannot imply active work');
+    }
     assert.equal(groups([post(2, 'done')], { ...m, sessionState: 'idle' })[0].status, 'done');
     assert.equal(groups([post(2, 'done')], { ...m, sessionState: 'idle', materialization: 'needs_attention' })[0].status, 'pending');
     assert.equal(groups([post(2, 'done')], { ...m, sessionState: 'idle', executionMode: 'external', awaitingExternalSeq: 4 })[0].status, 'pending');

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AlertTriangle, PanelLeftOpen, Plus, Upload, X } from 'lucide-react';
 import { QuickFind } from './components/QuickFind';
+import { readWorkspaceStyle, saveWorkspaceStyle, WorkspaceStyleContext, type WorkspaceStyle } from './components/workspaceStyle';
 import { exportMarkdown } from './api/exportMarkdown';
 import type { BoardPostRequest, BoardStartRunRequest, DemoAction } from '@whiteboard/protocol';
 import {
@@ -127,6 +128,11 @@ export function App() {
   });
 
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [workspaceStyle, setWorkspaceStyle] = useState(readWorkspaceStyle);
+  const changeWorkspaceStyle = (style: WorkspaceStyle) => {
+    saveWorkspaceStyle(style);
+    setWorkspaceStyle(style);
+  };
   const [reducedMotion, setReducedMotion] = useState<boolean>(
     readInitialReducedMotion,
   );
@@ -723,6 +729,7 @@ export function App() {
         ) : (
           <motion.div
             key={mainEnterSeq}
+            data-workspace-style={workspaceStyle}
             initial={
               reducedMotion || mainEnterSeq === 0
                 ? false
@@ -739,6 +746,7 @@ export function App() {
             }}
             className="flex h-full w-full overflow-hidden"
           >
+            <WorkspaceStyleContext.Provider value={workspaceStyle}>
             {/* Left M3 Navigation Drawer (Projects + Nested Sessions + HUD & 设置) */}
             {finding && <QuickFind runs={state.runs} detail={state.activeRunDetail} requestHistory={requestHistory}
               hasOlder={hasOlder} select={navigate} close={() => setFinding(false)} />}
@@ -800,6 +808,8 @@ export function App() {
                   hudPrefs={hudPrefs}
                   userAvatarUrl={userAvatarUrl}
                   onThemeChange={setTheme}
+                  workspaceStyle={workspaceStyle}
+                  onWorkspaceStyleChange={changeWorkspaceStyle}
                   onReducedMotionChange={setReducedMotion}
                   onHudPrefsChange={handleHudPrefsChange}
                   onUserAvatarChange={handleUserAvatarChange}
@@ -923,6 +933,7 @@ export function App() {
               onOpenWorkflowSettings={handleOpenWorkflowSettings}
               onStartRun={handleStartRunDialog}
             />
+            </WorkspaceStyleContext.Provider>
           </motion.div>
         )}
 

@@ -417,7 +417,7 @@ function BriefMessageRowInner({
 
                     {/* Message Column */}
                     <div
-                      className={`min-w-0 ${
+                      className={`wb-brief-column min-w-0 ${
                         isUserPost
                           ? 'flex max-w-[78%] flex-col items-end'
                           : 'flex max-w-[86%] flex-1 flex-col items-start'
@@ -425,7 +425,7 @@ function BriefMessageRowInner({
                     >
                       {/* Quiet Header: Speaker Name + Relative Time + at most ONE status chip */}
                       <div
-                        className={`mb-1 flex flex-wrap items-center gap-2 px-0.5 ${
+                        className={`wb-brief-meta mb-1 flex flex-wrap items-center gap-2 px-0.5 ${
                           isUserPost ? 'flex-row-reverse' : 'flex-row'
                         }`}
                       >
@@ -527,6 +527,7 @@ function BriefMessageRowInner({
 
                       {/* Clean Human Brief Bubble */}
                       <div
+                        data-author={isUserPost ? 'user' : 'agent'}
                         className={`relative overflow-hidden px-4 py-2.5 text-[14px] leading-[1.6] ${
                           isUserPost
                             ? 'rounded-[18px] rounded-tr-[6px]'
@@ -535,13 +536,13 @@ function BriefMessageRowInner({
                         style={{
                           backgroundColor: isUserPost
                             ? 'var(--md-sys-color-primary-container)'
-                            : 'var(--md-sys-color-surface-container-low)',
+                            : 'var(--wb-brief-bg, var(--md-sys-color-surface-container-low))',
                           color: isUserPost
                             ? 'var(--md-sys-color-on-primary-container)'
                             : 'var(--md-sys-color-on-surface)',
                           border: isUserPost
                             ? 'none'
-                            : '1px solid var(--md-sys-color-outline-variant)',
+                            : 'var(--wb-brief-border, 1px solid var(--md-sys-color-outline-variant))',
                         }}
                       >
                         {/* Read sheen sweep (`360ms` GPU opacity gradient) when Pull-Horizon passes */}
@@ -725,7 +726,7 @@ function BriefMessageRowInner({
                       {/* Quiet Hover/Focus Timeliness Actions (`编辑`/`撤回` -> swaps to `更新`) */}
                       {canShowHoverActions && (
                         <div
-                          className={`mt-1 flex items-center gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover:opacity-100 ${
+                          className={`wb-brief-actions mt-1 flex items-center gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover:opacity-100 ${
                             isUserPost ? 'justify-end' : 'justify-start'
                           }`}
                         >

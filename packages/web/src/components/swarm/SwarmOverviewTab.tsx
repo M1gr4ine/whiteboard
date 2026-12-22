@@ -79,6 +79,7 @@ export function SwarmOverviewTab({
 }: SwarmOverviewTabProps) {
   const isLight = theme === 'light';
   const { run, preset, members, posts } = runDetail;
+  const canExecute = run.status === 'running' || run.status === 'waiting_decision';
   const isSwarm = preset?.mode === 'swarm';
   const isCapabilityRun = isCapabilityWorkflow(preset);
 
@@ -458,7 +459,7 @@ export function SwarmOverviewTab({
                         className="shrink-0"
                         style={{
                           color:
-                            t.status === 'in_progress'
+                            canExecute && t.status === 'in_progress'
                               ? 'var(--md-sys-color-primary)'
                               : 'var(--md-sys-color-on-surface-variant)',
                         }}
@@ -561,12 +562,13 @@ export function SwarmOverviewTab({
           <div className="space-y-2">
             {[...threads].filter((group) => group.source === 'member' || showCompleted || group.status !== 'done')
               .sort((a, b) => Number(b.status === 'blocked') - Number(a.status === 'blocked')).map((group) => {
+              const inProgress = canExecute && group.status === 'in_progress';
               const dotColor =
                 group.status === 'done'
                   ? 'var(--m3-status-done)'
                   : group.status === 'blocked'
                     ? 'var(--md-sys-color-error)'
-                    : group.status === 'in_progress'
+                    : inProgress
                       ? 'var(--md-sys-color-primary)'
                       : 'var(--md-sys-color-outline)';
 
@@ -585,7 +587,7 @@ export function SwarmOverviewTab({
                   style={{
                     backgroundColor: 'var(--md-sys-color-surface-container)',
                     borderColor:
-                      group.status === 'in_progress'
+                      inProgress
                         ? 'color-mix(in srgb, var(--md-sys-color-primary) 50%, var(--md-sys-color-outline-variant))'
                         : 'var(--md-sys-color-outline-variant)',
                   }}
@@ -594,7 +596,7 @@ export function SwarmOverviewTab({
                     <div className="flex min-w-0 items-center gap-2">
                       <span
                         className={`h-[7px] w-[7px] shrink-0 rounded-full ${
-                          group.status === 'in_progress' && !reducedMotion
+                          inProgress && !reducedMotion
                             ? 'wb-animate-breathe'
                             : ''
                         }`}
@@ -614,7 +616,9 @@ export function SwarmOverviewTab({
                       >
                         {group.source === 'member' && group.status === 'done'
                           ? '最近报告已完成'
-                          : getGroupStatusLabel(group.status)}
+                          : group.status === 'in_progress' && !canExecute
+                            ? run.status === 'paused' ? '已暂停' : '未完成'
+                            : getGroupStatusLabel(group.status)}
                       </span>
                     </div>
 

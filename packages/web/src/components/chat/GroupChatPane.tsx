@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { WorkingStatus } from './AgentActivity';
 import {
   AnimatePresence,
   LayoutGroup,
@@ -699,22 +700,40 @@ export function GroupChatPane({
     return () => window.cancelAnimationFrame(rafId);
   }, [run.runId, latestSeq, onLoadSeq]);
 
-  // Keep latest message visible when bottom-docked LiveWorkingFolderStack / Composer resizes viewport
-  useEffect(() => {
+  // Virtual rows replace placeholders after the initial scroll. Reflow also
+  // changes the content height when the project rail or inspector resizes.
+  // Follow the bottom only if the reader was there before the layout change.
+  useLayoutEffect(() => {
     const container = scrollRef.current;
-    if (!container || typeof ResizeObserver === 'undefined') return;
-    let prevClientHeight = container.clientHeight;
+    const content = streamContentRef.current;
+    const rows = rowsHostRef.current;
+    if (!container || !content || !rows || typeof ResizeObserver === 'undefined') return;
+    const bottom = () => container.scrollHeight - container.clientHeight;
+    let previousBottom = bottom();
+    let lastRow = rows.lastElementChild;
+    let pinned = !readingPositions.has(run.runId) && Math.abs(previousBottom - container.scrollTop) <= 2;
+    const trackScroll = () => {
+      // A browser scroll event can precede the resize notification.
+      if (bottom() === previousBottom) pinned = Math.abs(previousBottom - container.scrollTop) <= 2;
+    };
     const ro = new ResizeObserver(() => {
-      const nextClientHeight = container.clientHeight;
-      if (nextClientHeight !== prevClientHeight) {
-        prevClientHeight = nextClientHeight;
-        if (wasNearBottomRef.current) {
-          container.scrollTop = container.scrollHeight;
-        }
+      const nextBottom = bottom();
+      // New posts have a separate smooth-scroll and unread-count policy.
+      if (pinned && nextBottom !== previousBottom && lastRow === rows.lastElementChild &&
+          !pendingAnchorRef.current && pendingScrollSeqRef.current === null) {
+        container.scrollTop = nextBottom;
       }
+      previousBottom = nextBottom;
+      lastRow = rows.lastElementChild;
+      trackScroll();
     });
+    container.addEventListener('scroll', trackScroll);
     ro.observe(container);
-    return () => ro.disconnect();
+    ro.observe(content);
+    return () => {
+      container.removeEventListener('scroll', trackScroll);
+      ro.disconnect();
+    };
   }, [run.runId]);
 
   // Auto-scroll smoothly on new messages or snap on reset
@@ -865,20 +884,25 @@ export function GroupChatPane({
           </div>
           {/* Minimal M3 Top App Bar (56px) */}
           <header
-            className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
+            className="wb-chat-header flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
             style={{
               backgroundColor: 'var(--md-sys-color-surface)',
               borderBottom: '1px solid var(--md-sys-color-outline-variant)',
             }}
           >
-            <h1
-              className="min-w-0 flex-[1_1_20rem] truncate text-[16px] font-medium tracking-tight"
-              style={{ color: 'var(--md-sys-color-on-surface)' }}
-              title={run.title}
-              tabIndex={0}
-            >
-              {run.title}
-            </h1>
+            <div className="flex min-w-0 flex-[1_1_12rem] items-center gap-2.5">
+              <h1
+                className="min-w-0 truncate text-[16px] font-semibold tracking-tight"
+                style={{ color: 'var(--md-sys-color-on-surface)' }}
+                title={run.title}
+                tabIndex={0}
+              >
+                {run.title}
+              </h1>
+              {isWorking && (
+                <WorkingStatus count={workingCount} isLight={isLight} reducedMotion={effectiveReducedMotion} />
+              )}
+            </div>
 
             <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
               {onToggleFocus && <button type="button" onClick={onToggleFocus} aria-pressed={focusMode} className="m3-interactive rounded px-2 py-1 text-[12px]" style={{ color: 'var(--md-sys-color-primary)' }}>{focusMode ? '退出专注' : '专注'}</button>}
@@ -900,7 +924,7 @@ export function GroupChatPane({
                 </button>
               )}
               <div
-                className={`${
+                className={`wb-header-members ${
                   sidePanelOpen ? 'hidden xl:flex' : 'flex'
                 } items-center gap-1`}
                 aria-label="参与成员"

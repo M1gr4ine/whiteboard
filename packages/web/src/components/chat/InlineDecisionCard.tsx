@@ -69,7 +69,7 @@ export function InlineDecisionCard({
     ? '补充说明（可选，填写后点击上方选项提交）'
     : decision.category === 'user_gate'
       ? '直接输入修改意见或继续指令…'
-      : '补充说明或直接输入回复…';
+      : '补充说明或回复…';
 
   const chosenLabels = decision.options
     .filter((o) => chosenSet.has(o.id))
@@ -110,11 +110,12 @@ export function InlineDecisionCard({
 
   return (
     <div
-      className="mt-1.5 overflow-hidden rounded-[20px] p-4"
+      className="wb-decision mt-1.5 overflow-hidden rounded-[20px] p-4"
+      data-resolved={isResolved}
       style={{
         backgroundColor: isResolved
           ? 'var(--md-sys-color-surface-container-low)'
-          : 'var(--md-sys-color-surface-container-high)',
+          : 'var(--wb-decision-bg, var(--md-sys-color-surface-container-high))',
         border: '1px solid var(--md-sys-color-outline-variant)',
         boxShadow: isResolved
           ? 'var(--md-sys-elevation-level0)'
@@ -192,7 +193,10 @@ export function InlineDecisionCard({
       ) : null}
 
       {/* Selectable option rows — unchosen options fold cleanly once resolved */}
-      <div className="mt-3 space-y-2">
+      <div
+        className="wb-decision-options mt-3 space-y-2"
+        data-compact={!decision.options.some(option => option.description) && !isResolved}
+      >
         {decision.options.map((opt) => {
           const isChosen = chosenSet.has(opt.id);
           const isMultiSelected = selectedIds.includes(opt.id);
@@ -211,6 +215,8 @@ export function InlineDecisionCard({
               <div className="wb-accordion-inner">
                 <motion.button
                   type="button"
+                  data-recommended={Boolean(opt.recommended && !decision.multiSelect && !isResolved)}
+                  aria-pressed={decision.multiSelect ? isMultiSelected : undefined}
                   disabled={isResolved || Boolean(submittingKey)}
                   whileTap={
                     !isResolved && !reducedMotion ? { scale: 0.985 } : undefined
@@ -337,7 +343,7 @@ export function InlineDecisionCard({
 
       {/* Freeform input / multi-select confirm */}
       {!isResolved && (decision.freeformAllowed || decision.multiSelect) ? (
-        <div className="mt-3 flex items-center gap-2">
+        <div className="mt-3 flex flex-wrap items-center gap-2">
           {decision.freeformAllowed ? (
             <input
               type="text"
@@ -357,7 +363,7 @@ export function InlineDecisionCard({
               }}
               placeholder={freeformPlaceholder}
               aria-label="补充说明或回复"
-              className="wb-plain-input flex-1 rounded-[12px] px-3 py-2 text-[13px] outline-none focus:outline-none focus-visible:outline-none"
+              className="wb-plain-input min-w-0 flex-[1_1_120px] rounded-[12px] px-3 py-2 text-[13px] outline-none focus:outline-none focus-visible:outline-none"
               style={{
                 backgroundColor: 'var(--md-sys-color-surface-container-lowest)',
                 color: 'var(--md-sys-color-on-surface)',

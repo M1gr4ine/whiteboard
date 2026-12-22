@@ -152,6 +152,7 @@ export function SquareBotAvatar({
           </span>
         ) : (
           <AgentBotAvatar
+            memberName={name}
             client={client}
             size={resolvedBotSize}
             activity={activity}
