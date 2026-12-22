@@ -1,14 +1,25 @@
 # 白板（Whiteboard）演进路线图
 
-> 当前版本：v1.0.1 · 最后核对：2026-12-15
+> 当前版本：v1.0.1 · 最后核对：2026-12-22
 
 ## 当前待办（Next）
 
+- [ ] **[P0] 任务依赖 `needs`**（`packages/protocol` · `packages/engine` · `packages/web`）：[按依赖推进](docs/Swarm协作方案.md#任务依赖)主导人已安排的任务，拒绝循环依赖，前置交付齐了自动派下游。
+- [ ] **[P0] 任务完成与最终交付绑定**（`packages/engine` · `packages/web`）：[交付前核对](docs/Swarm协作方案.md#任务完成与最终交付绑定)必做项、复核结果和工作树整合状态，缺项时列明原因，不提请批准也不自动结束。
+- [ ] **[P0] 独立盲审模式**（`packages/engine` · `packages/server` · `packages/web` · `packages/plugins`）：[各想各的](docs/Swarm协作方案.md#各想各的)让指定模型同题独立作答，揭晓前隔离答案，收齐后核对分歧并保留原答。
+- [ ] **[P0] Monitor 防停滞**（`packages/engine` · `packages/server`）：[全队空闲且任务未完](docs/Swarm协作方案.md#monitor-防停滞)时先恢复可推进的工作，再按进展去重提醒负责人，不打断审批或绕过暂停与预算。
+- [ ] **[P1] 任务自动认领与失败回收**（`packages/engine` · `packages/server`）：在主导人按模型特长选定的成员中[认领与改派](docs/Swarm协作方案.md#任务自动认领与失败回收)，一单只给一人，已动过文件的先交接再换人。
+- [ ] **[P1] 结构化交付报告**（`packages/protocol` · `packages/server` · `packages/web`）：[按任务记录](docs/Swarm协作方案.md#结构化交付报告)改动、验证结果和剩余事项，区分成员自报与宿主核实的证据。
+- [ ] **[P1] 轻量跨 Agent 问答**（`packages/plugins`）：[随手问](docs/Swarm协作方案.md#随手问)保留六端原生直连，统一请求号、接手回执、追问、反问和撤回，不建 Run、不发帖。
+- [ ] **[P1] 独立工作树许可**（`packages/server` · `packages/engine` · `packages/web`）：[按本次运行许可](docs/Swarm协作方案.md#独立工作树)为并行成员隔离 Git 工作树，支持续接、整合复测和安全回收，默认共享目录。
+
 ## 规划中（Backlog）
 
+- [ ] **[P1] 任务进度与断点交接**（`packages/protocol` · `packages/server` · `packages/web`）：[任务详情](docs/Swarm协作方案.md#从蜂巢再借几件好用的东西)串起步骤、局部提问、断点交接和返工记录，显示当前卡在哪一步、等谁处理。
 - [ ] **[P1] 外部主协调离线唤醒**（`packages/plugins` · `packages/web`）：待宿主提供后台会话推送接口后，补齐 MCP Apps 侧栏关闭或缺少 `ui/message` 能力时的唤醒。
 - [ ] **[P1] 自动发现任务与配额退避**（`packages/server` · `packages/engine`）：从 `TODO.autoloop.md`、GitHub Issue、PR 检查和定时巡检中发现任务，去重后按配额退避，支持先确认或自动启动。
 - [ ] **[P1] 飞书交互卡片双向同步**（`packages/server` · `packages/protocol`）：通过出站 WebSocket 同步拍板、完成与暂停事件，确保移动端与桌面同时答复时仅首次提交生效。
+- [ ] **[P2] 减少重复上下文与唤醒**（`packages/plugins` · `packages/server` · `packages/engine`）：[协作增强](docs/Swarm协作方案.md#从蜂巢再借几件好用的东西)支持提前只读摸底、增量任务更新、长答按需读取和嵌套提问共享预算。
 - [ ] **[P2] HUD 通知**（`packages/web` · `apps/desktop`）：任务完成、等待拍板、阻塞或失败时提供可选提示音和状态提醒，支持直接跳转到对应会话。
 
 ## 已完成（Shipped）
